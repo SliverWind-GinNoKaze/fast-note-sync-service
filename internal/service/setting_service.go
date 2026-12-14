@@ -203,6 +203,9 @@ func (s *settingService) ModifyCheck(ctx context.Context, uid int64, params *dto
 // ModifyOrCreate creates or modifies configuration
 // ModifyOrCreate 创建或修改配置
 func (s *settingService) ModifyOrCreate(ctx context.Context, uid int64, params *dto.SettingModifyOrCreateRequest, mtimeCheck bool) (bool, *dto.SettingDTO, error) {
+	if !validVaultPath(params.Path) {
+		return false, nil, code.ErrorInvalidPath
+	}
 	params.Path, params.PathHash = normalizePathAndHash(params.Path, params.PathHash)
 	params.Mtime = util.NormalizeTimestampMillis(params.Mtime)
 	params.Ctime = util.NormalizeTimestampMillis(params.Ctime)
@@ -437,6 +440,12 @@ func (s *settingService) List(ctx context.Context, uid int64, params *dto.Settin
 }
 
 func (s *settingService) Rename(ctx context.Context, uid int64, params *dto.SettingRenameRequest) (*dto.SettingDTO, error) {
+	if !validVaultPath(params.NewPath) {
+		return nil, code.ErrorInvalidPath
+	}
+	if params.OldPath != "" && !validVaultPath(params.OldPath) {
+		return nil, code.ErrorInvalidPath
+	}
 	params.NewPath, params.NewPathHash = normalizePathAndHash(params.NewPath, params.NewPathHash)
 	params.OldPath, params.OldPathHash = normalizePathAndHash(params.OldPath, params.OldPathHash)
 	if params.NewPath == "" || params.OldPath == "" {

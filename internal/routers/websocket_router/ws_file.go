@@ -194,6 +194,10 @@ func (h *FileWSHandler) FileUploadCheck(c *pkgapp.WebsocketClient, msg *pkgapp.W
 		c.ToResponse(code.ErrorInvalidParams.WithDetails("ctime is required").WithVault(params.Vault).WithContext(params.Context).WithPath(params.Path), msg.Type)
 		return
 	}
+	if !util.ValidateSafeRelPath(params.Path) {
+		c.ToResponse(code.ErrorInvalidPath)
+		return
+	}
 
 	ctx := c.Context()
 

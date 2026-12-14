@@ -189,6 +189,9 @@ func (s *vaultService) GetOrCreate(ctx context.Context, uid int64, name string) 
 	if err := checkVaultAccess(ctx, name); err != nil {
 		return nil, err
 	}
+	if !util.ValidateVaultName(name) {
+		return nil, code.ErrorInvalidPath
+	}
 	key := fmt.Sprintf("vault_get_or_create_%d_%s", uid, name)
 
 	result, err, _ := s.sf.Do(key, func() (interface{}, error) {
@@ -296,6 +299,9 @@ func (s *vaultService) domainToDTO(vault *domain.Vault) *dto.VaultDTO {
 func (s *vaultService) Create(ctx context.Context, uid int64, name string) (*dto.VaultDTO, error) {
 	if err := checkVaultAccess(ctx, name); err != nil {
 		return nil, err
+	}
+	if !util.ValidateVaultName(name) {
+		return nil, code.ErrorInvalidPath
 	}
 	// Check if already exists
 	// 检查是否已存在
@@ -490,6 +496,9 @@ func (s *vaultService) Delete(ctx context.Context, uid int64, id int64) error {
 // Update updates Vault
 // Update 更新 Vault
 func (s *vaultService) Update(ctx context.Context, uid int64, id int64, name string) (*dto.VaultDTO, error) {
+	if !util.ValidateVaultName(name) {
+		return nil, code.ErrorInvalidPath
+	}
 	// Get existing Vault
 	// 获取现有 Vault
 	vault, err := s.repo.GetByID(ctx, id, uid)
@@ -654,4 +663,3 @@ func (s *vaultService) ForceDeleteDataItem(ctx context.Context, uid int64, vault
 
 	return nil
 }
-

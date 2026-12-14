@@ -98,7 +98,7 @@ func TestNoteService_Migrate_MigratesNoteHistory(t *testing.T) {
 }
 
 // TestNoteService_Migrate_HistoryErrorWarnNotFail 验证历史迁移失败只告警、不阻断整个迁移流程
-//（与 share 迁移失败的处理保持一致）。
+// （与 share 迁移失败的处理保持一致）。
 func TestNoteService_Migrate_HistoryErrorWarnNotFail(t *testing.T) {
 	noteRepo := new(domainmocks.MockNoteRepository)
 	historyRepo := new(domainmocks.MockNoteHistoryRepository)
@@ -149,7 +149,8 @@ func TestNoteService_Rename_MigratesNoteHistory(t *testing.T) {
 	noteRepo.On("Update", mock.Anything, mock.AnythingOfType("*domain.Note"), int64(1)).Return(oldNote, nil)
 	folderSvc.On("EnsurePathFID", mock.Anything, int64(1), int64(1), "").Return(int64(10), nil)
 	noteRepo.On("Create", mock.Anything, mock.AnythingOfType("*domain.Note"), int64(1)).Return(newNote, nil)
-	folderSvc.On("SyncResourceFID", mock.Anything, int64(1), int64(1), mock.Anything, mock.Anything).Return(nil)
+	fidDone := make(chan struct{})
+	folderSvc.On("SyncResourceFID", mock.Anything, int64(1), int64(1), mock.Anything, mock.Anything).Run(func(mock.Arguments) { close(fidDone) }).Return(nil).Once()
 	folderSvc.On("CleanupEmptyAncestors", mock.Anything, int64(1), int64(1), "旧笔记.md").Return(nil)
 
 	linkRepo := new(domainmocks.MockNoteLinkRepository)
@@ -184,6 +185,11 @@ func TestNoteService_Rename_MigratesNoteHistory(t *testing.T) {
 	// 确认 Rename 主流程 stub 全部命中
 	noteRepo.AssertExpectations(t)
 	vaultSvc.AssertExpectations(t)
+	select {
+	case <-fidDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("folder sync did not complete")
+	}
 	folderSvc.AssertExpectations(t)
 }
 

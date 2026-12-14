@@ -80,10 +80,10 @@ type backupService struct {
 	cancel               context.CancelFunc
 	wg                   sync.WaitGroup
 	pendingMu            sync.Mutex
-	uidChangeVersion     map[int64]uint64             // uid -> monotonic change version
-	configConsumedVer    map[int64]uint64             // configID -> last consumed uid change version
-	configForcePending   map[int64]bool               // configID -> explicitly flagged pending (e.g. UpdateConfig)
-	runningTasks         map[int64]runningBackupTask  // key: configID
+	uidChangeVersion     map[int64]uint64            // uid -> monotonic change version
+	configConsumedVer    map[int64]uint64            // configID -> last consumed uid change version
+	configForcePending   map[int64]bool              // configID -> explicitly flagged pending (e.g. UpdateConfig)
+	runningTasks         map[int64]runningBackupTask // key: configID
 	runningMu            sync.Mutex
 	stopped              bool
 	nextRunToken         atomic.Uint64
@@ -814,12 +814,15 @@ func (s *backupService) getVaultName(ctx context.Context, vaultID, uid int64) st
 // 3. 上传到配置的所有存储目标
 func (s *backupService) runArchive(ctx context.Context, config *domain.BackupConfig, tempDir string, startTime time.Time, lastRun time.Time) (int64, int64, error) {
 	uid := config.UID
-	vaultName := s.getVaultName(ctx, config.VaultID, uid)
+	vaultName := util.SanitizeFilenameComponent(s.getVaultName(ctx, config.VaultID, uid))
 	zipName := fmt.Sprintf("backup_%s_%d_%s_%s.zip", config.Type, uid, vaultName, startTime.Format("20060102_150405"))
 	if err := os.MkdirAll(s.backupStagingDir(), 0o755); err != nil {
 		return 0, 0, err
 	}
-	zipPath := filepath.Join(s.backupStagingDir(), zipName)
+	zipPath, err := util.SafeJoin(s.backupStagingDir(), zipName)
+	if err != nil {
+		return 0, 0, err
+	}
 
 	defer os.Remove(zipPath)
 
@@ -868,7 +871,13 @@ func (s *backupService) runArchive(ctx context.Context, config *domain.BackupCon
 			s.logger.Info("Storage is disabled, skipping", zap.Int64("sid", sid))
 			continue
 		}
-		if err := s.uploadArchive(ctx, uid, config.ID, st, zipPath, zipName, config.Type, password, startTime, count, size); err != nil {
+		scopedSt, err := scopeLocalFSStorage(uid, config.VaultID, st)
+		if err != nil {
+			s.logger.Warn("Invalid localfs storage path, skipping", zap.Int64("sid", sid), zap.Error(err))
+			archiveErrors = append(archiveErrors, fmt.Sprintf("storage %d (%s): %v", sid, st.Type, err))
+			continue
+		}
+		if err := s.uploadArchive(ctx, uid, config.ID, scopedSt, zipPath, zipName, config.Type, password, startTime, count, size); err != nil {
 			s.logger.Warn("Archive upload to storage failed", zap.Int64("sid", sid), zap.String("type", st.Type), zap.Error(err))
 			archiveErrors = append(archiveErrors, fmt.Sprintf("storage %d (%s): %v", sid, st.Type, err))
 		}
@@ -913,12 +922,13 @@ func (s *backupService) runSync(ctx context.Context, config *domain.BackupConfig
 			s.logger.Info("Storage is disabled, skipping", zap.Int64("sid", sid))
 			continue
 		}
-		if st.Type == pkgstorage.LOCAL {
-			stCopy := *st
-			stCopy.CustomPath = filepath.Join(strconv.FormatInt(config.UID, 10), strconv.FormatInt(config.VaultID, 10), st.CustomPath)
-			st = &stCopy
+		scopedSt, err := scopeLocalFSStorage(config.UID, config.VaultID, st)
+		if err != nil {
+			s.logger.Warn("Invalid localfs storage path, skipping", zap.Int64("sid", sid), zap.Error(err))
+			syncErrors = append(syncErrors, fmt.Sprintf("storage %d (%s): %v", sid, st.Type, err))
+			continue
 		}
-		if _, err := s.syncFiles(ctx, config.UID, config.VaultID, config.ID, st, startTime, lastRun, config.IncludeVaultName); err != nil {
+		if _, err := s.syncFiles(ctx, config.UID, config.VaultID, config.ID, scopedSt, startTime, lastRun, config.IncludeVaultName); err != nil {
 			s.logger.Warn("Sync to storage failed", zap.Int64("sid", sid), zap.String("type", st.Type), zap.Error(err))
 			syncErrors = append(syncErrors, fmt.Sprintf("storage %d (%s): %v", sid, st.Type, err))
 		}
@@ -1034,7 +1044,7 @@ func (s *backupService) cleanupOldHistory(ctx context.Context, config *domain.Ba
 	for _, history := range oldHistories {
 		remoteDeleted := true
 		if history.Type != "sync" && history.FilePath != "" {
-			remoteDeleted = s.deleteOldBackupFile(ctx, history)
+			remoteDeleted = s.deleteOldBackupFile(ctx, history, config.VaultID)
 		}
 
 		if !remoteDeleted {
@@ -1087,7 +1097,7 @@ func (s *backupService) cleanupOldHistory(ctx context.Context, config *domain.Ba
 	}
 }
 
-func (s *backupService) deleteOldBackupFile(ctx context.Context, history *domain.BackupHistory) bool {
+func (s *backupService) deleteOldBackupFile(ctx context.Context, history *domain.BackupHistory, vaultID int64) bool {
 	st, err := s.storageService.Get(ctx, history.UID, history.StorageID)
 	if err != nil || st == nil || !st.IsEnabled {
 		s.getLogger().Warn("Could not get storage client for cleanup or storage disabled; keeping history record for retry",
@@ -1103,7 +1113,21 @@ func (s *backupService) deleteOldBackupFile(ctx context.Context, history *domain
 	// If FilePath already includes a CustomPath snapshot (contains '/'), clear CustomPath on the
 	// client so changes to the storage's CustomPath do not break deletion of older archives.
 	// Legacy bare filenames (no '/') keep st.CustomPath for backward compatibility.
-	if strings.Contains(deleteKey, "/") {
+	if st.Type == pkgstorage.LOCAL {
+		scoped, err := scopeLocalFSStorage(history.UID, vaultID, st)
+		if err != nil {
+			return false
+		}
+		stCopy = *scoped
+		if strings.Contains(deleteKey, "/") {
+			prefix := path.Join(strconv.FormatInt(history.UID, 10), strconv.FormatInt(vaultID, 10))
+			if !strings.HasPrefix(deleteKey, prefix+"/") {
+				return false
+			}
+			stCopy.CustomPath = prefix
+			deleteKey = strings.TrimPrefix(deleteKey, prefix+"/")
+		}
+	} else if strings.Contains(deleteKey, "/") {
 		stCopy.CustomPath = ""
 		deleteKey = strings.TrimPrefix(deleteKey, "/")
 	}
@@ -1163,7 +1187,10 @@ func (s *backupService) exportArchiveFiles(ctx context.Context, uid, vaultID int
 			return nil
 		}
 
-		destPath := filepath.Join(targetDir, path)
+		destPath, err := util.SafeJoin(targetDir, path)
+		if err != nil {
+			return fmt.Errorf("unsafe backup path %q: %w", path, err)
+		}
 		if err := os.MkdirAll(filepath.Dir(destPath), 0755); err != nil {
 			return err
 		}
@@ -1310,7 +1337,19 @@ func (s *backupService) syncFiles(ctx context.Context, uid, vaultID, configId in
 
 		objName := path
 		if includeVaultName && v != nil {
+			if !util.ValidateVaultName(v.Name) {
+				failedCount++
+				lastSendErr = fmt.Errorf("unsafe vault name %q", v.Name)
+				s.logger.Warn("Sync skipped due to unsafe vault name", zap.String("vault", v.Name))
+				return nil
+			}
 			objName = v.Name + "/" + path
+		}
+		if !util.ValidateSafeRelPath(objName) {
+			failedCount++
+			lastSendErr = fmt.Errorf("unsafe sync path %q", objName)
+			s.logger.Warn("Sync skipped due to unsafe path", zap.String("path", objName))
+			return nil
 		}
 		if isDeleted {
 			if delErr := client.Delete(objName); delErr != nil {
@@ -1513,9 +1552,29 @@ func (s *backupService) processResourceFiles(ctx context.Context, v *domain.Vaul
 	return nil
 }
 
+// scopeLocalFSStorage validates CustomPath for localfs and isolates it under <uid>/<vaultID>.
+// scopeLocalFSStorage 校验 localfs 的 CustomPath 并将其隔离在 <uid>/<vaultID> 子目录下。
+func scopeLocalFSStorage(uid, vaultID int64, st *dto.StorageDTO) (*dto.StorageDTO, error) {
+	if st == nil || st.Type != pkgstorage.LOCAL {
+		return st, nil
+	}
+	if st.CustomPath != "" && !util.ValidateSafeRelPath(st.CustomPath) {
+		return nil, fmt.Errorf("unsafe localfs custom-path %q: %w", st.CustomPath, code.ErrorInvalidPath)
+	}
+	stCopy := *st
+	stCopy.CustomPath = path.Join(strconv.FormatInt(uid, 10), strconv.FormatInt(vaultID, 10), st.CustomPath)
+	return &stCopy, nil
+}
+
 // getStorageClient Get and initialize storage client
 // 获取并初始化存储客户端
 func (s *backupService) getStorageClient(ctx context.Context, uid int64, stDTO *dto.StorageDTO) (pkgstorage.Storager, error) {
+	if stDTO != nil && stDTO.Type == pkgstorage.LOCAL {
+		if s.storageConfig == nil || !s.storageConfig.LocalFS.IsEnabled {
+			return nil, code.ErrorStorageTypeDisabled
+		}
+	}
+
 	if s.storageClientFactory != nil {
 		return s.storageClientFactory(ctx, uid, stDTO)
 	}

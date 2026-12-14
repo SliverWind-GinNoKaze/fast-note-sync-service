@@ -5,6 +5,8 @@
 package service
 
 import (
+	"strings"
+
 	"github.com/haierkeys/fast-note-sync-service/pkg/keyedmutex"
 	"github.com/haierkeys/fast-note-sync-service/pkg/util"
 	"go.uber.org/zap"
@@ -91,4 +93,11 @@ func isStaleOverTombstone(mtime, ctime, deletedUpdatedTimestamp int64) bool {
 		return false
 	}
 	return mtime <= deletedUpdatedTimestamp && ctime <= deletedUpdatedTimestamp
+}
+
+// A single leading slash denotes the vault root in legacy client requests.
+// Check raw segments before normalization can collapse a parent reference.
+// Filesystem operations still require strict relative paths.
+func validVaultPath(p string) bool {
+	return util.ValidatePath(strings.TrimPrefix(p, "/"))
 }
