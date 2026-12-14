@@ -303,6 +303,17 @@ func (h *FolderWSHandler) doFolderSync(c *pkgapp.WebsocketClient, params *dto.Fo
 			for pathHash := range cFoldersKeys {
 				folder := cFolders[pathHash]
 
+				// 墓碑闸门：服务端已删除的目录不得被客户端陈旧上报复活
+				// （增量窗口外的旧墓碑不在 list 中，必须单独查询）。
+				// Tombstone gate: client-reported folders must not revive server-side deletions
+				// (old tombstones fall outside the incremental window, so check explicitly).
+				if deleted, err := folderSvc.IsDeleted(ctx, uid, params.Vault, folder.PathHash); err == nil && deleted {
+					h.App.Logger().Debug("websocket_router.folder.FolderSync.skipDeletedFolder",
+						zap.String(logpkg.FieldTraceID, c.TraceID),
+						zap.String(logpkg.FieldPath, folder.Path))
+					continue
+				}
+
 				newFolder, err := folderSvc.UpdateOrCreate(ctx, uid, &dto.FolderCreateRequest{
 					Vault:    params.Vault,
 					Path:     folder.Path,
