@@ -254,7 +254,7 @@ func (h *FolderWSHandler) doFolderSync(c *pkgapp.WebsocketClient, params *dto.Fo
 
 		if folder.Action == "delete" {
 			_, clientHas := cFolders[folder.PathHash]
-			if clientHas {
+			if clientHas && !(pushOnly && mirrorPush(params.Context)) {
 				delete(cFoldersKeys, folder.PathHash)
 			}
 			// Full sync (LastTime == 0): only emit FolderSyncDelete for folders actually present on the client (#471)

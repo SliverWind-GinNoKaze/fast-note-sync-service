@@ -110,6 +110,9 @@ func (h *NoteWSHandler) NoteModify(c *pkgapp.WebsocketClient, msg *pkgapp.WebSoc
 		return
 	}
 
+	if mirrorPush(params.Context) && updateMode == "Delete" {
+		updateMode = "Create"
+	}
 	switch updateMode {
 	case "UpdateContent", "Create":
 
@@ -117,7 +120,7 @@ func (h *NoteWSHandler) NoteModify(c *pkgapp.WebsocketClient, msg *pkgapp.WebSoc
 
 		// Perform conflict detection when a note with the same name exists on the server
 		// 当服务器存在同名笔记时，进行冲突检测
-		if nodeCheck != nil {
+		if nodeCheck != nil && !mirrorPush(params.Context) {
 			serverHash := nodeCheck.ContentHash
 			baseHash := params.BaseHash
 			contentHash := params.ContentHash
@@ -415,7 +418,7 @@ func (h *NoteWSHandler) NoteModify(c *pkgapp.WebsocketClient, msg *pkgapp.WebSoc
 
 		}
 
-		_, note, err := noteSvc.ModifyOrCreate(ctx, c.User.UID, params, true, checkedNote)
+		_, note, err := noteSvc.ModifyOrCreate(ctx, c.User.UID, params, !mirrorPush(params.Context), checkedNote)
 		if err != nil {
 			h.respondError(c, code.ErrorNoteModifyOrCreateFailed, err, "websocket_router.note.NoteModify.ModifyOrCreate", msg)
 			return
@@ -1080,7 +1083,7 @@ func (h *NoteWSHandler) doNoteSync(c *pkgapp.WebsocketClient, params *dto.NoteSy
 		// lastTime is set after the loop via syncStartTime, do not update here
 		if note.Action == "delete" {
 			_, clientHas := cNotes[note.PathHash]
-			if clientHas {
+			if clientHas && !(pushOnly && mirrorPush(params.Context)) {
 				delete(cNotesKeys, note.PathHash)
 			}
 			// Full sync (LastTime == 0): only emit NoteSyncDelete for notes actually present on the client (#471)
@@ -1108,7 +1111,11 @@ func (h *NoteWSHandler) doNoteSync(c *pkgapp.WebsocketClient, params *dto.NoteSy
 				if note.ContentHash == cNote.ContentHash && note.Mtime == cNote.Mtime {
 					continue
 				} else if note.ContentHash != cNote.ContentHash {
-					if cNote.Mtime < note.Mtime {
+					if pullOnly && mirrorPull(params.Context) {
+						queueNoteModify(note)
+						continue
+					}
+					if cNote.Mtime < note.Mtime && !(pushOnly && mirrorPush(params.Context)) {
 						switch strategy {
 						case "ignoreTimeMerge", "manualMerge":
 							if pullOnly && hasWritePermission {
@@ -1151,7 +1158,7 @@ func (h *NoteWSHandler) doNoteSync(c *pkgapp.WebsocketClient, params *dto.NoteSy
 							continue
 						}
 						if hasWritePermission {
-							if shouldTrackDiffMerge(strategy) {
+							if shouldTrackDiffMerge(strategy) && !mirrorPush(params.Context) {
 								c.DiffMergePathsMu.Lock()
 								c.DiffMergePaths[note.Path] = pkgapp.DiffMergeEntry{CreatedAt: time.Now()}
 								c.DiffMergePathsMu.Unlock()
@@ -1208,7 +1215,7 @@ func (h *NoteWSHandler) doNoteSync(c *pkgapp.WebsocketClient, params *dto.NoteSy
 				continue
 			}
 
-			if shouldTrackDiffMerge(strategy) {
+			if shouldTrackDiffMerge(strategy) && !mirrorPush(params.Context) {
 				c.DiffMergePathsMu.Lock()
 				c.DiffMergePaths[note.Path] = pkgapp.DiffMergeEntry{CreatedAt: time.Now()}
 				c.DiffMergePathsMu.Unlock()

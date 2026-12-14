@@ -63,6 +63,23 @@ func (h *FileHandler) List(c *gin.Context) {
 	// Get UID
 	// 获取用户 ID
 	uid := pkgapp.GetUID(c)
+	if c.Query("mirror") == "1" && uid != 0 {
+		rows, err := h.App.GetFileService(h.getClientInfo(c)).ListByLastTime(c.Request.Context(), uid, &dto.FileSyncRequest{Vault: params.Vault})
+		if err != nil {
+			apperrors.ErrorResponse(c, err)
+			return
+		}
+		items := make([]gin.H, 0, len(rows))
+		for _, row := range rows {
+			if row.Action != "delete" {
+				items = append(items, gin.H{"path": row.Path, "revision": row.UpdatedTimestamp, "contentHash": row.ContentHash, "size": row.Size})
+			}
+		}
+		c.Header("Cache-Control", "no-store")
+		response.ToResponse(code.Success.WithData(gin.H{"mirror": 1, "vault": params.Vault, "kind": "file", "items": items}))
+		return
+	}
+
 	if uid == 0 {
 		h.App.Logger().Error("FileHandler.List err uid=0")
 		response.ToResponse(code.ErrorInvalidUserAuthToken)
@@ -301,6 +318,13 @@ func (h *FileHandler) Delete(c *gin.Context) {
 	ctx := c.Request.Context()
 
 	fileSvc := h.App.GetFileService(h.getClientInfo(c))
+	if revision, ok := c.GetQuery("mirrorRevision"); ok {
+		current, getErr := h.App.GetFileService(h.getClientInfo(c)).Get(c.Request.Context(), uid, &dto.FileGetRequest{Vault: params.Vault, Path: params.Path, PathHash: params.PathHash})
+		if getErr != nil || current == nil || current.Path != params.Path || current.Action == "delete" || strconv.FormatInt(current.UpdatedTimestamp, 10) != revision {
+			response.ToResponse(code.ErrorInvalidParams.WithDetails("mirror target changed"))
+			return
+		}
+	}
 	// Execute deletion
 	// 执行删除
 	file, err := fileSvc.Delete(ctx, uid, params)

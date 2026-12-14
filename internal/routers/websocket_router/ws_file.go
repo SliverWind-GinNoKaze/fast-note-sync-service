@@ -497,7 +497,13 @@ func (h *FileWSHandler) FileUploadChunkBinary(c *pkgapp.WebsocketClient, data []
 
 	// Update or create file record (DAO layer will automatically move temp file from SavePath to f_{id} folder)
 	fileService := h.App.GetFileService(c.ClientType(), c.ClientName(), c.ClientVersion())
-	_, fileSvc, err := fileService.UploadComplete(ctx, c.User.UID, svcParams)
+	complete := fileService.UploadComplete
+	if mirrorPush(sessionCtx) {
+		complete = func(ctx context.Context, uid int64, req *dto.FileUpdateRequest) (bool, *dto.FileDTO, error) {
+			return fileService.UpdateOrCreate(ctx, uid, req, false)
+		}
+	}
+	_, fileSvc, err := complete(ctx, c.User.UID, svcParams)
 
 	if err != nil {
 		// Clean up session and temp file on UploadComplete failure to avoid leaking temp files & zombie sessions
@@ -1073,7 +1079,7 @@ func (h *FileWSHandler) doFileSync(c *pkgapp.WebsocketClient, params *dto.FileSy
 
 		if file.Action == "delete" {
 			_, clientHas := cFiles[file.PathHash]
-			if clientHas {
+			if clientHas && !(pushOnly && mirrorPush(params.Context)) {
 				delete(cFilesKeys, file.PathHash)
 			}
 			// Full sync (LastTime == 0): only emit FileSyncDelete for files actually present on the client (#471)
@@ -1108,7 +1114,7 @@ func (h *FileWSHandler) doFileSync(c *pkgapp.WebsocketClient, params *dto.FileSy
 				} else if file.ContentHash != cFile.ContentHash {
 					// Content inconsistent
 					// 内容不一致
-					if file.Mtime > cFile.Mtime {
+					if (pullOnly && mirrorPull(params.Context)) || (file.Mtime > cFile.Mtime && !(pushOnly && mirrorPush(params.Context))) {
 						if pushOnly {
 							continue
 						}

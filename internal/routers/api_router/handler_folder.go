@@ -8,6 +8,7 @@ import (
 	"github.com/haierkeys/fast-note-sync-service/pkg/code"
 	apperrors "github.com/haierkeys/fast-note-sync-service/pkg/errors"
 	"go.uber.org/zap"
+	"strconv"
 )
 
 type FolderHandler struct {
@@ -65,6 +66,23 @@ func (h *FolderHandler) List(c *gin.Context) {
 	}
 
 	uid := pkgapp.GetUID(c)
+	if c.Query("mirror") == "1" && uid != 0 {
+		rows, err := h.App.GetFolderService(h.getClientInfo(c)).ListByUpdatedTimestamp(c.Request.Context(), uid, params.Vault, 0)
+		if err != nil {
+			apperrors.ErrorResponse(c, err)
+			return
+		}
+		items := make([]gin.H, 0, len(rows))
+		for _, row := range rows {
+			if row.Action != "delete" {
+				items = append(items, gin.H{"path": row.Path, "revision": row.UpdatedTimestamp})
+			}
+		}
+		c.Header("Cache-Control", "no-store")
+		response.ToResponse(code.Success.WithData(gin.H{"mirror": 1, "vault": params.Vault, "kind": "folder", "items": items}))
+		return
+	}
+
 	res, err := h.App.GetFolderService(h.getClientInfo(c)).List(c.Request.Context(), uid, params)
 	if err != nil {
 		apperrors.ErrorResponse(c, err)
@@ -123,6 +141,13 @@ func (h *FolderHandler) Delete(c *gin.Context) {
 	}
 
 	uid := pkgapp.GetUID(c)
+	if revision, ok := c.GetQuery("mirrorRevision"); ok {
+		current, getErr := h.App.GetFolderService(h.getClientInfo(c)).Get(c.Request.Context(), uid, &dto.FolderGetRequest{Vault: params.Vault, Path: params.Path, PathHash: params.PathHash})
+		if getErr != nil || current == nil || current.Path != params.Path || current.Action == "delete" || strconv.FormatInt(current.UpdatedTimestamp, 10) != revision {
+			response.ToResponse(code.ErrorInvalidParams.WithDetails("mirror target changed"))
+			return
+		}
+	}
 	_, err := h.App.GetFolderService(h.getClientInfo(c)).Delete(c.Request.Context(), uid, params)
 	if err != nil {
 		apperrors.ErrorResponse(c, err)
