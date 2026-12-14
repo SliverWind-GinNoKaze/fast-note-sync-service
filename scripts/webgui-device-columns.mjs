@@ -1,4 +1,5 @@
-// Add a device-name column to the note history dialog in the compiled WebGUI.
+// Add a device-name column to the note history dialog and the sync log table
+// in the compiled WebGUI.
 // Run after scripts/sync-direction-ui.mjs; use --check to verify without writing.
 import fs from 'node:fs'
 import {createHash} from 'node:crypto'
@@ -31,11 +32,15 @@ const labels = {
 for (const [locale, label] of Object.entries(labels)) {
   const prefix = locale === 'en' ? 'en' : locale
   updateChunk(prefix, source => {
-    const entry = JSON.stringify('ui.history.deviceName') + ':' + JSON.stringify(label)
-    if (source.includes('"ui.history.deviceName"')) return source
-    const anchor = source.match(/"ui\.history\.clientSource":"[^"]*"/)
-    assert.ok(anchor, locale + ' missing ui.history.clientSource')
-    return source.replace(anchor[0], anchor[0] + ',' + entry)
+    const addKey = (key, anchorPattern) => {
+      if (source.includes(JSON.stringify(key))) return
+      const anchor = source.match(anchorPattern)
+      assert.ok(anchor, locale + ' missing anchor ' + anchorPattern)
+      source = source.replace(anchor[0], anchor[0] + ',' + JSON.stringify(key) + ':' + JSON.stringify(label))
+    }
+    addKey('ui.history.deviceName', /"ui\.history\.clientSource":"[^"]*"/)
+    addKey('ui.syncLog.deviceName', /"ui\.syncLog\.client":"[^"]*"/)
+    return source
   })
 }
 
@@ -64,6 +69,26 @@ updateChunk('note-manager', source => {
   }
   assert.ok(source.includes('ui.history.deviceName'))
   assert.ok(source.includes('children:e.clientName||u("ui.common.na")}),a.jsx(ne,{className:"text-muted-foreground",children:e.createdAt?'))
+  return source
+})
+
+updateChunk('sync-log-manager', source => {
+  function replaceOnce(from, to) {
+    assert.equal(source.split(from).length, 2, 'Unexpected WebGUI structure: ' + from.slice(0, 80))
+    source = source.replace(from, to)
+  }
+  if (!source.includes('ui.syncLog.deviceName')) {
+    replaceOnce(
+      'g("ui.syncLog.client")]})}),i.jsx(S,{scope:"col",className:"w-[100px] whitespace-nowrap shrink-0",children:g("ui.syncLog.status")})',
+      'g("ui.syncLog.client")]})}),i.jsx(S,{scope:"col",className:"w-[140px] whitespace-nowrap shrink-0",children:g("ui.syncLog.deviceName")}),i.jsx(S,{scope:"col",className:"w-[100px] whitespace-nowrap shrink-0",children:g("ui.syncLog.status")})'
+    )
+    replaceOnce(
+      'children:e.clientType||e.clientName||g("ui.common.na")})})})}),i.jsx(F,{className:"whitespace-nowrap shrink-0",children:(r=e.status',
+      'children:e.clientType||e.clientName||g("ui.common.na")})})})}),i.jsx(F,{className:"whitespace-nowrap text-muted-foreground shrink-0",children:e.clientName||g("ui.common.na")}),i.jsx(F,{className:"whitespace-nowrap shrink-0",children:(r=e.status'
+    )
+  }
+  assert.ok(source.includes('ui.syncLog.deviceName'))
+  assert.ok(source.includes('children:e.clientName||g("ui.common.na")}),i.jsx(F,{className:"whitespace-nowrap shrink-0",children:(r=e.status'))
   return source
 })
 
