@@ -115,3 +115,14 @@ type SyncLogRepository interface {
 	// DeleteByVaultID 删除指定仓库的所有同步日志
 	DeleteByVaultID(ctx context.Context, vaultID, uid int64) error
 }
+
+// SyncOrigin is the small subset of change metadata visible to resource readers.
+type SyncOrigin struct {
+	Path       string     `json:"path"`
+	ClientName string     `json:"clientName"`
+	Action     string     `json:"action"`
+	CreatedAt  timex.Time `json:"createdAt"`
+}
+type SyncOriginReader interface {
+	LatestOrigins(ctx context.Context, uid, vaultID int64, kind string, hashes []string) ([]SyncOrigin, error)
+}

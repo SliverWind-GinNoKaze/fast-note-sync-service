@@ -239,3 +239,13 @@ func (r *syncLogRepository) DeleteByVaultID(ctx context.Context, vaultID, uid in
 // Ensure syncLogRepository implements domain.SyncLogRepository
 // 确保 syncLogRepository 实现了 domain.SyncLogRepository 接口
 var _ domain.SyncLogRepository = (*syncLogRepository)(nil)
+
+// LatestOrigins returns the device responsible for the latest successful mutation
+// at each requested path. Group by full path because path hashes may collide.
+func (r *syncLogRepository) LatestOrigins(ctx context.Context, uid, vaultID int64, kind string, hashes []string) ([]domain.SyncOrigin, error) {
+	db := r.db(uid).WithContext(ctx)
+	ids := db.Model(&model.SyncLog{}).Select("MAX(id)").Where("uid = ? AND vault_id = ? AND type = ? AND status = 1 AND path_hash IN ?", uid, vaultID, kind, hashes).Group("path")
+	rows := make([]domain.SyncOrigin, 0)
+	err := db.Model(&model.SyncLog{}).Select("path, client_name, action, created_at").Where("id IN (?)", ids).Scan(&rows).Error
+	return rows, err
+}

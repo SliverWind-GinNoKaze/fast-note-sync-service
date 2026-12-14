@@ -120,6 +120,10 @@ func registerAPIRoutes(r *gin.Engine, appContainer *app.App, wss *pkgapp.Websock
 
 			auth.GET("/user/info", userHandler.UserInfo)
 
+			auth.GET("/note/origins", syncLogHandler.Origins(domain.SyncLogTypeNote))
+			auth.GET("/file/origins", syncLogHandler.Origins(domain.SyncLogTypeFile))
+			auth.GET("/folder/origins", syncLogHandler.Origins(domain.SyncLogTypeFolder))
+			auth.GET("/setting/origins", syncLogHandler.Origins(domain.SyncLogTypeSetting))
 			auth.GET("/note", noteHandler.Get)
 			auth.POST("/note", noteHandler.CreateOrUpdate)
 			auth.DELETE("/note", noteHandler.Delete)
