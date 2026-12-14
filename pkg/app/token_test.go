@@ -1,8 +1,12 @@
 package app
 
 import (
+	"fmt"
 	"testing"
 	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/haierkeys/fast-note-sync-service/pkg/util"
 )
 
 func TestTokenManager_ShareGenerateAndParse(t *testing.T) {
@@ -109,14 +113,24 @@ func TestTokenManager_GenerateAndParse(t *testing.T) {
 		t.Errorf("Expected Issuer %s, got %s", cfg.Issuer, parsedUser.Issuer)
 	}
 
-	// 2. 测试过期
-	shortExpiryCfg := cfg
-	shortExpiryCfg.Expiry = -1 * time.Second
-	tmExpired := NewTokenManager(shortExpiryCfg)
-
-	expiredToken, err := tmExpired.Generate(uid, nickname, ip, 1, "test-nonce")
+	// 2. 测试过期（手工签发已过期 JWT 验证 Parse 拒绝）
+	expiredClaims := &UserEntity{
+		UID:      uid,
+		Nickname: nickname,
+		TokenID:  1,
+		Nonce:    "test-nonce",
+		RegisteredClaims: jwt.RegisteredClaims{
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(-10 * time.Second)),
+			IssuedAt:  jwt.NewNumericDate(time.Now().Add(-20 * time.Second)),
+			NotBefore: jwt.NewNumericDate(time.Now().Add(-20 * time.Second)),
+			Issuer:    cfg.Issuer,
+			Subject:   "user-token",
+			ID:        fmt.Sprintf("%d", uid),
+		},
+	}
+	expiredToken, err := jwt.NewWithClaims(jwt.SigningMethodHS256, expiredClaims).SignedString([]byte(cfg.SecretKey + "_" + util.GetMachineID()))
 	if err != nil {
-		t.Fatalf("Generate (expired) failed: %v", err)
+		t.Fatalf("sign expired token failed: %v", err)
 	}
 
 	_, err = tm.Parse(expiredToken)
@@ -140,5 +154,117 @@ func TestTokenManager_GenerateAndParse(t *testing.T) {
 	_, err = tm.Parse(tamperedToken)
 	if err == nil {
 		t.Error("Expected error for tampered user token, but got nil")
+	}
+}
+
+func TestTokenManager_NonPositiveExpiryFallbacks(t *testing.T) {
+	tm := NewTokenManager(TokenConfig{
+		SecretKey:     "secret",
+		ShareTokenKey: "share-secret",
+		Expiry:        -100 * time.Hour,
+		ShareExpiry:   0,
+	})
+
+	tok, err := tm.Generate(42, "alice", "127.0.0.1", 7, "nonce-1")
+	if err != nil {
+		t.Fatalf("Generate failed: %v", err)
+	}
+	parsed, err := tm.Parse(tok)
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	expectedMin := time.Now().Add(364 * 24 * time.Hour)
+	if parsed.ExpiresAt == nil || parsed.ExpiresAt.Time.Before(expectedMin) {
+		t.Fatalf("expected ~365d fallback expiry, got %v", parsed.ExpiresAt)
+	}
+
+	shareTok, err := tm.ShareGenerate(99, 42, nil)
+	if err != nil {
+		t.Fatalf("ShareGenerate failed: %v", err)
+	}
+	shareEntity, err := tm.ShareParse(shareTok)
+	if err != nil {
+		t.Fatalf("ShareParse failed: %v", err)
+	}
+	expectedShareMin := time.Now().Add(29 * 24 * time.Hour)
+	if shareEntity.ExpiresAt.Before(expectedShareMin) {
+		t.Fatalf("expected ~30d fallback share expiry, got %v", shareEntity.ExpiresAt)
+	}
+}
+
+func TestTokenManager_GenerateWithExpiry(t *testing.T) {
+	tm := NewTokenManager(TokenConfig{
+		SecretKey: "secret",
+		Expiry:    365 * 24 * time.Hour,
+	})
+	tme, ok := tm.(TokenManagerWithExpiry)
+	if !ok {
+		t.Fatalf("expected TokenManager to implement TokenManagerWithExpiry")
+	}
+
+	customExpiry := 7 * 24 * time.Hour
+	tok, err := tme.GenerateWithExpiry(101, "bob", "127.0.0.1", 55, "nonce-xyz", customExpiry)
+	if err != nil {
+		t.Fatalf("GenerateWithExpiry failed: %v", err)
+	}
+	parsed, err := tm.Parse(tok)
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	if parsed.UID != 101 || parsed.TokenID != 55 || parsed.Nonce != "nonce-xyz" {
+		t.Fatalf("unexpected parsed claims: %+v", parsed)
+	}
+	expectedExp := time.Now().Add(customExpiry)
+	diff := parsed.ExpiresAt.Time.Sub(expectedExp)
+	if diff < -5*time.Second || diff > 5*time.Second {
+		t.Fatalf("expected exp near %v, got %v", expectedExp, parsed.ExpiresAt.Time)
+	}
+}
+
+func TestTokenManager_ShareGenerateWithExpiry(t *testing.T) {
+	tm := NewTokenManager(TokenConfig{
+		SecretKey:     "secret",
+		ShareTokenKey: "share-secret",
+		ShareExpiry:   30 * 24 * time.Hour,
+	})
+	tme, ok := tm.(TokenManagerWithExpiry)
+	if !ok {
+		t.Fatalf("expected TokenManager to implement TokenManagerWithExpiry")
+	}
+
+	// 1. Permanent share token (zero expiresAt)
+	permTok, err := tme.ShareGenerateWithExpiry(123, 456, nil, time.Time{})
+	if err != nil {
+		t.Fatalf("ShareGenerateWithExpiry(permanent) failed: %v", err)
+	}
+	permEntity, err := tm.ShareParse(permTok)
+	if err != nil {
+		t.Fatalf("ShareParse(permanent) failed: %v", err)
+	}
+	if permEntity.SID != 123 || permEntity.UID != 456 || !permEntity.ExpiresAt.IsZero() {
+		t.Fatalf("unexpected permanent share entity: %+v", permEntity)
+	}
+
+	// 2. Explicit future expiresAt
+	exp := time.Now().Add(2 * time.Hour).Truncate(time.Second)
+	timedTok, err := tme.ShareGenerateWithExpiry(124, 456, nil, exp)
+	if err != nil {
+		t.Fatalf("ShareGenerateWithExpiry(timed) failed: %v", err)
+	}
+	timedEntity, err := tm.ShareParse(timedTok)
+	if err != nil {
+		t.Fatalf("ShareParse(timed) failed: %v", err)
+	}
+	if timedEntity.SID != 124 || timedEntity.UID != 456 || !timedEntity.ExpiresAt.Equal(exp) {
+		t.Fatalf("unexpected timed share entity: got %+v want exp %v", timedEntity, exp)
+	}
+
+	// 3. Explicit past expiresAt is rejected
+	pastTok, err := tme.ShareGenerateWithExpiry(125, 456, nil, time.Now().Add(-10*time.Second))
+	if err != nil {
+		t.Fatalf("ShareGenerateWithExpiry(past) failed: %v", err)
+	}
+	if _, err := tm.ShareParse(pastTok); err == nil {
+		t.Fatal("expected error for expired share token, got nil")
 	}
 }

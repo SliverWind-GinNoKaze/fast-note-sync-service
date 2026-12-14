@@ -4,6 +4,12 @@
 // 本文件保留包级别的通道和消息类型定义
 package service
 
+import (
+	"github.com/haierkeys/fast-note-sync-service/pkg/keyedmutex"
+	"github.com/haierkeys/fast-note-sync-service/pkg/util"
+	"go.uber.org/zap"
+)
+
 // NoteMigrateChannel migration task channel
 // NoteMigrateChannel 迁移任务通道
 var NoteMigrateChannel = make(chan NoteMigrateMsg, 1000)
@@ -27,8 +33,62 @@ type NoteHistoryMsg struct {
 // NoteHistoryChannel 延时任务通道，后台 task 会监听此通道
 var NoteHistoryChannel = make(chan NoteHistoryMsg, 1000)
 
-// NoteHistoryDelayPush pushes note to the delayed processing queue
-// NoteHistoryDelayPush 将笔记推送至延时处理队列
+// NoteHistoryDelayPush pushes note to the delayed processing queue without blocking note writes.
+// NoteHistoryDelayPush 非阻塞将笔记推送至延时处理队列，避免通道满时拖垮所有笔记写入。
 func NoteHistoryDelayPush(noteID int64, uid int64) {
-	NoteHistoryChannel <- NoteHistoryMsg{NoteID: noteID, UID: uid}
+	select {
+	case NoteHistoryChannel <- NoteHistoryMsg{NoteID: noteID, UID: uid}:
+	default:
+		zap.L().Warn("NoteHistoryChannel is full, dropping delayed history task",
+			zap.Int64("noteID", noteID),
+			zap.Int64("uid", uid),
+			zap.Int("capacity", cap(NoteHistoryChannel)),
+		)
+	}
+}
+
+// normalizePathAndHash normalizes a resource path via util.NormalizePath and recomputes
+// pathHash when the path changed during normalization or pathHash is empty.
+// normalizePathAndHash 统一规范化路径并在路径发生变化或哈希为空时重算 PathHash。
+func normalizePathAndHash(rawPath, rawHash string) (string, string) {
+	if rawPath == "" {
+		return rawPath, rawHash
+	}
+	norm := util.NormalizePath(rawPath)
+	if norm == "" {
+		return "", ""
+	}
+	if norm != rawPath || rawHash == "" {
+		return norm, util.EncodeHash32(norm)
+	}
+	return norm, rawHash
+}
+
+// lockTwoKeys acquires two keyedmutex locks in deterministic lexicographical order
+// to avoid deadlocks on concurrent bidirectional renames (A->B and B->A).
+// lockTwoKeys 按字典序锁定两个 key，避免并发双向重命名（A->B 与 B->A）死锁。
+func lockTwoKeys(kmu *keyedmutex.KeyedMutex, k1, k2 string) func() {
+	if k1 == k2 {
+		return kmu.Lock(k1)
+	}
+	if k1 > k2 {
+		k1, k2 = k2, k1
+	}
+	u1 := kmu.Lock(k1)
+	u2 := kmu.Lock(k2)
+	return func() {
+		u2()
+		u1()
+	}
+}
+
+// isStaleOverTombstone reports whether a client upload (mtime, ctime) is older than
+// or equal to a soft-delete tombstone timestamp (all in milliseconds).
+// Only arbitrate when both sides provide a timestamp.
+// isStaleOverTombstone 判断客户端上传时间（mtime、ctime）是否均不晚于软删墓碑时间戳（毫秒）。
+func isStaleOverTombstone(mtime, ctime, deletedUpdatedTimestamp int64) bool {
+	if deletedUpdatedTimestamp <= 0 || (mtime <= 0 && ctime <= 0) {
+		return false
+	}
+	return mtime <= deletedUpdatedTimestamp && ctime <= deletedUpdatedTimestamp
 }

@@ -29,7 +29,7 @@ func registerOpenAPIRoutes(r *gin.Engine, frontendFiles embed.FS) {
 	})
 
 	// Read swagger files from embedded FS
-	swaggerJSON, _ := frontendFiles.ReadFile("docs/swagger.yaml")
+	swaggerJSON, _ := frontendFiles.ReadFile("docs/swagger.json")
 	r.GET("/openapi/", func(c *gin.Context) {
 		c.Redirect(http.StatusMovedPermanently, "/openapi.json")
 	})

@@ -2,6 +2,7 @@ package task
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/haierkeys/fast-note-sync-service/pkg/safe_close"
@@ -53,37 +54,52 @@ func (s *Scheduler) Start() {
 
 // startTask 启动单个任务
 func (s *Scheduler) startTask(task Task) {
+	logger := s.logger
+	if logger == nil {
+		logger = zap.NewNop()
+	}
 
 	s.sc.Attach(func(done func(), closeSignal <-chan struct{}) {
+		// Derive a cancellable loopCtx from closeSignal so both startup and periodic runs
+		// can respond promptly to shutdown signals.
+		// 将 closeSignal 转换为可取消的 loopCtx，传入启动与周期执行，支持优雅关闭。
+		loopCtx, loopCancel := context.WithCancel(context.Background())
+
+		var startupWg sync.WaitGroup
+
+		// LIFO defer order:
+		// 1. startupWg.Wait() runs first (so startup-only long-running tasks like NoteHistoryTask
+		//    stay alive until closeSignal cancels loopCtx and they exit cleanly)
+		// 2. loopCancel() runs second (cleans up the closeSignal bridge goroutine)
+		// 3. done() runs last (signals SafeClose only after all goroutines for this task have exited)
 		defer done()
+		defer loopCancel()
+		defer startupWg.Wait()
+
+		go func() {
+			select {
+			case <-closeSignal:
+				loopCancel()
+			case <-loopCtx.Done():
+			}
+		}()
 
 		// 如果任务需要立即执行
-		// Use a context derived from closeSignal so the task can respond to shutdown signals.
-		// 使用从 closeSignal 派生的 context，使任务能在关闭时正确退出
 		if task.IsStartupRun() {
-			s.logger.Info("task running", zap.String("name", task.Name()), zap.Bool("startupRun", true))
-			taskCtx, taskCancel := context.WithCancel(context.Background())
+			logger.Info("task running", zap.String("name", task.Name()), zap.Bool("startupRun", true))
+			startupWg.Add(1)
 			go func() {
-				// Forward the close signal to the task's context.
-				// 将 closeSignal 转发给任务 context
-				select {
-				case <-closeSignal:
-					taskCancel()
-				case <-taskCtx.Done():
-				}
-			}()
-			go func() {
-				defer taskCancel()
+				defer startupWg.Done()
 				defer func() {
 					if r := recover(); r != nil {
-						s.logger.Error("task startupRun panic",
+						logger.Error("task startupRun panic",
 							zap.String("name", task.Name()),
 							zap.Any("panic", r),
 							zap.Stack("stack"))
 					}
 				}()
-				if err := task.Run(taskCtx); err != nil {
-					s.logger.Error("task running error",
+				if err := task.Run(loopCtx); err != nil {
+					logger.Error("task running error",
 						zap.String("name", task.Name()),
 						zap.Bool("startupRun", true),
 						zap.Error(err))
@@ -105,22 +121,22 @@ func (s *Scheduler) startTask(task Task) {
 				func() {
 					defer func() {
 						if r := recover(); r != nil {
-							s.logger.Error("task loopRun panic",
+							logger.Error("task loopRun panic",
 								zap.String("name", task.Name()),
 								zap.Any("panic", r),
 								zap.Stack("stack"))
 						}
 					}()
-					s.logger.Info("task running", zap.String("name", task.Name()), zap.Bool("loopRun", true))
-					if err := task.Run(context.Background()); err != nil {
-						s.logger.Error("task running error",
+					logger.Info("task running", zap.String("name", task.Name()), zap.Bool("loopRun", true))
+					if err := task.Run(loopCtx); err != nil {
+						logger.Error("task running error",
 							zap.String("name", task.Name()),
 							zap.Bool("loopRun", true),
 							zap.Error(err))
 					}
 				}()
 			case <-closeSignal:
-				s.logger.Info("task stopped", zap.String("name", task.Name()), zap.Bool("loopRun", true))
+				logger.Info("task stopped", zap.String("name", task.Name()), zap.Bool("loopRun", true))
 				return
 			}
 		}

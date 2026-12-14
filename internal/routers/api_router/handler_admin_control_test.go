@@ -206,3 +206,58 @@ func TestAdminControlHandler_UpdateConfig_InvalidExpiry(t *testing.T) {
 	assertResponseCode(t, w, code.ErrorInvalidParams.Code())
 	assert.Contains(t, w.Body.String(), "webguiLoginTokenExpiry format invalid")
 }
+
+func TestAdminControlHandler_UpdateConfig_RejectsInvalidTokenAndShareExpiry(t *testing.T) {
+	cases := []struct {
+		name    string
+		body    string
+		wantMsg string
+	}{
+		{
+			name:    "overflow tokenExpiry",
+			body:    `{"tokenExpiry":"999999999d"}`,
+			wantMsg: "tokenExpiry format invalid",
+		},
+		{
+			name:    "negative tokenExpiry",
+			body:    `{"tokenExpiry":"-10d"}`,
+			wantMsg: "tokenExpiry format invalid",
+		},
+		{
+			name:    "zero tokenExpiry",
+			body:    `{"tokenExpiry":"0d"}`,
+			wantMsg: "tokenExpiry format invalid",
+		},
+		{
+			name:    "garbage tokenExpiry",
+			body:    `{"tokenExpiry":"not-a-duration"}`,
+			wantMsg: "tokenExpiry format invalid",
+		},
+		{
+			name:    "overflow shareTokenExpiry",
+			body:    `{"shareTokenExpiry":"999999999d"}`,
+			wantMsg: "shareTokenExpiry format invalid",
+		},
+		{
+			name:    "negative shareTokenExpiry",
+			body:    `{"shareTokenExpiry":"-5h"}`,
+			wantMsg: "shareTokenExpiry format invalid",
+		},
+		{
+			name:    "zero shareTokenExpiry",
+			body:    `{"shareTokenExpiry":"0"}`,
+			wantMsg: "shareTokenExpiry format invalid",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			handler, _, _ := newTestAdminHandler()
+			c, w := newAdminTestContext("POST", "/api/admin/config", tc.body, 1)
+			handler.UpdateConfig(c)
+			assert.Equal(t, http.StatusOK, w.Code)
+			assertResponseCode(t, w, code.ErrorInvalidParams.Code())
+			assert.Contains(t, w.Body.String(), tc.wantMsg)
+		})
+	}
+}

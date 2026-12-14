@@ -69,7 +69,21 @@ func NewProvider(ctx context.Context, config ProviderConfig) (*Provider, error) 
 }
 
 func (p *Provider) AuthCodeURL(state, nonce, codeVerifier string) string {
-	values := url.Values{}
+	parsed, err := url.Parse(p.metadata.AuthorizationEndpoint)
+	if err != nil {
+		values := url.Values{}
+		values.Set("client_id", p.config.ClientID)
+		values.Set("redirect_uri", p.config.RedirectURL)
+		values.Set("response_type", "code")
+		values.Set("scope", strings.Join(p.config.Scopes, " "))
+		values.Set("state", state)
+		values.Set("nonce", nonce)
+		values.Set("code_challenge", codeChallenge(codeVerifier))
+		values.Set("code_challenge_method", "S256")
+		return p.metadata.AuthorizationEndpoint + "?" + values.Encode()
+	}
+
+	values := parsed.Query()
 	values.Set("client_id", p.config.ClientID)
 	values.Set("redirect_uri", p.config.RedirectURL)
 	values.Set("response_type", "code")
@@ -78,7 +92,8 @@ func (p *Provider) AuthCodeURL(state, nonce, codeVerifier string) string {
 	values.Set("nonce", nonce)
 	values.Set("code_challenge", codeChallenge(codeVerifier))
 	values.Set("code_challenge_method", "S256")
-	return p.metadata.AuthorizationEndpoint + "?" + values.Encode()
+	parsed.RawQuery = values.Encode()
+	return parsed.String()
 }
 
 func (p *Provider) Exchange(ctx context.Context, code, codeVerifier, nonce string) (*Claims, error) {

@@ -7,6 +7,9 @@
 package middleware
 
 import (
+	"crypto/subtle"
+	"strings"
+
 	"github.com/haierkeys/fast-note-sync-service/pkg/app"
 	"github.com/haierkeys/fast-note-sync-service/pkg/code"
 
@@ -27,27 +30,25 @@ func SimpleAuthTokenWithConfig(secretKey string) gin.HandlerFunc {
 
 		response := app.NewResponse(c)
 
-		// Check URL parameter token
-		// 检查 URL 参数 token
+		// Check URL parameter or Authorization header token
+		// 检查 URL 参数或 Authorization 头中的 token
 		var token string
 
 		if s, exist := c.GetQuery("authorization"); exist {
 			token = s
 		} else if s, exist = c.GetQuery("Authorization"); exist {
 			token = s
-		} else if s = c.GetHeader("authorization"); len(s) != 0 {
-			token = s
 		} else if s = c.GetHeader("Authorization"); len(s) != 0 {
-			// Check Authorization: Bearer <token>
-			// 检查 Authorization: Bearer <token>
-			if len(s) > 7 && s[:7] == "Bearer " {
-				token = s[7:]
+			// Support Authorization: Bearer <token> (case-insensitive prefix)
+			// 支持 Authorization: Bearer <token>（前缀大小写不敏感）
+			if len(s) >= 7 && strings.EqualFold(s[:7], "Bearer ") {
+				token = strings.TrimSpace(s[7:])
 			} else {
 				token = s
 			}
 		}
 
-		if token != secretKey {
+		if subtle.ConstantTimeCompare([]byte(token), []byte(secretKey)) != 1 {
 			response.ToResponse(code.ErrorInvalidAuthToken)
 			c.Abort()
 			return

@@ -674,6 +674,7 @@ type NoteSyncRequest struct {
 	MissingNotes  []*NoteSyncDelNote      `protobuf:"bytes,6,rep,name=missingNotes,proto3" json:"missingNotes,omitempty"`
 	BatchIndex    int32                   `protobuf:"varint,7,opt,name=batchIndex,proto3" json:"batchIndex,omitempty"`
 	TotalBatches  int32                   `protobuf:"varint,8,opt,name=totalBatches,proto3" json:"totalBatches,omitempty"`
+	Direction     string                  `protobuf:"bytes,9,opt,name=direction,proto3" json:"direction,omitempty"` // "pull", "push", or empty for bidirectional sync
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -762,6 +763,13 @@ func (x *NoteSyncRequest) GetTotalBatches() int32 {
 		return x.TotalBatches
 	}
 	return 0
+}
+
+func (x *NoteSyncRequest) GetDirection() string {
+	if x != nil {
+		return x.Direction
+	}
+	return ""
 }
 
 type NoteModifyOrCreateRequest struct {
@@ -1894,6 +1902,7 @@ type FileSyncRequest struct {
 	MissingFiles  []*FileSyncDelFile      `protobuf:"bytes,6,rep,name=missingFiles,proto3" json:"missingFiles,omitempty"`
 	BatchIndex    int32                   `protobuf:"varint,7,opt,name=batchIndex,proto3" json:"batchIndex,omitempty"`
 	TotalBatches  int32                   `protobuf:"varint,8,opt,name=totalBatches,proto3" json:"totalBatches,omitempty"`
+	Direction     string                  `protobuf:"bytes,9,opt,name=direction,proto3" json:"direction,omitempty"` // "pull", "push", or empty for bidirectional sync
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1982,6 +1991,13 @@ func (x *FileSyncRequest) GetTotalBatches() int32 {
 		return x.TotalBatches
 	}
 	return 0
+}
+
+func (x *FileSyncRequest) GetDirection() string {
+	if x != nil {
+		return x.Direction
+	}
+	return ""
 }
 
 type FileSyncCheckRequest struct {
@@ -4498,6 +4514,7 @@ type FolderSyncRequest struct {
 	MissingFolders []*FolderSyncDelFolder    `protobuf:"bytes,6,rep,name=missingFolders,proto3" json:"missingFolders,omitempty"`
 	BatchIndex     int32                     `protobuf:"varint,7,opt,name=batchIndex,proto3" json:"batchIndex,omitempty"`
 	TotalBatches   int32                     `protobuf:"varint,8,opt,name=totalBatches,proto3" json:"totalBatches,omitempty"`
+	Direction      string                    `protobuf:"bytes,9,opt,name=direction,proto3" json:"direction,omitempty"` // "pull", "push", or empty for bidirectional sync
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -4586,6 +4603,13 @@ func (x *FolderSyncRequest) GetTotalBatches() int32 {
 		return x.TotalBatches
 	}
 	return 0
+}
+
+func (x *FolderSyncRequest) GetDirection() string {
+	if x != nil {
+		return x.Direction
+	}
+	return ""
 }
 
 type FolderCreateRequest struct {
@@ -5866,7 +5890,7 @@ const file_internal_proto_v1_sync_proto_rawDesc = "" +
 	"\x05ctime\x18\x05 \x01(\x03R\x05ctime\"A\n" +
 	"\x0fNoteSyncDelNote\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x1a\n" +
-	"\bpathHash\x18\x02 \x01(\tR\bpathHash\"\xcd\x02\n" +
+	"\bpathHash\x18\x02 \x01(\tR\bpathHash\"\xeb\x02\n" +
 	"\x0fNoteSyncRequest\x12\x18\n" +
 	"\acontext\x18\x01 \x01(\tR\acontext\x12\x14\n" +
 	"\x05vault\x18\x02 \x01(\tR\x05vault\x12\x1a\n" +
@@ -5877,7 +5901,8 @@ const file_internal_proto_v1_sync_proto_rawDesc = "" +
 	"\n" +
 	"batchIndex\x18\a \x01(\x05R\n" +
 	"batchIndex\x12\"\n" +
-	"\ftotalBatches\x18\b \x01(\x05R\ftotalBatches\"\xf9\x02\n" +
+	"\ftotalBatches\x18\b \x01(\x05R\ftotalBatches\x12\x1c\n" +
+	"\tdirection\x18\t \x01(\tR\tdirection\"\xf9\x02\n" +
 	"\x19NoteModifyOrCreateRequest\x12\x14\n" +
 	"\x05vault\x18\x01 \x01(\tR\x05vault\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x1a\n" +
@@ -5973,7 +5998,7 @@ const file_internal_proto_v1_sync_proto_rawDesc = "" +
 	"\x14NoteDeleteAckMessage\x12\x1a\n" +
 	"\blastTime\x18\x01 \x01(\x03R\blastTime\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x1a\n" +
-	"\bpathHash\x18\x03 \x01(\tR\bpathHash\"\xcd\x02\n" +
+	"\bpathHash\x18\x03 \x01(\tR\bpathHash\"\xeb\x02\n" +
 	"\x0fFileSyncRequest\x12\x18\n" +
 	"\acontext\x18\x01 \x01(\tR\acontext\x12\x14\n" +
 	"\x05vault\x18\x02 \x01(\tR\x05vault\x12\x1a\n" +
@@ -5984,7 +6009,8 @@ const file_internal_proto_v1_sync_proto_rawDesc = "" +
 	"\n" +
 	"batchIndex\x18\a \x01(\x05R\n" +
 	"batchIndex\x12\"\n" +
-	"\ftotalBatches\x18\b \x01(\x05R\ftotalBatches\"\xa8\x01\n" +
+	"\ftotalBatches\x18\b \x01(\x05R\ftotalBatches\x12\x1c\n" +
+	"\tdirection\x18\t \x01(\tR\tdirection\"\xa8\x01\n" +
 	"\x14FileSyncCheckRequest\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x1a\n" +
 	"\bpathHash\x18\x02 \x01(\tR\bpathHash\x12 \n" +
@@ -6182,7 +6208,7 @@ const file_internal_proto_v1_sync_proto_rawDesc = "" +
 	"\x05mtime\x18\x03 \x01(\x03R\x05mtime\"E\n" +
 	"\x13FolderSyncDelFolder\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x1a\n" +
-	"\bpathHash\x18\x02 \x01(\tR\bpathHash\"\xe5\x02\n" +
+	"\bpathHash\x18\x02 \x01(\tR\bpathHash\"\x83\x03\n" +
 	"\x11FolderSyncRequest\x12\x18\n" +
 	"\acontext\x18\x01 \x01(\tR\acontext\x12\x14\n" +
 	"\x05vault\x18\x02 \x01(\tR\x05vault\x12\x1a\n" +
@@ -6195,7 +6221,8 @@ const file_internal_proto_v1_sync_proto_rawDesc = "" +
 	"\n" +
 	"batchIndex\x18\a \x01(\x05R\n" +
 	"batchIndex\x12\"\n" +
-	"\ftotalBatches\x18\b \x01(\x05R\ftotalBatches\"u\n" +
+	"\ftotalBatches\x18\b \x01(\x05R\ftotalBatches\x12\x1c\n" +
+	"\tdirection\x18\t \x01(\tR\tdirection\"u\n" +
 	"\x13FolderCreateRequest\x12\x14\n" +
 	"\x05vault\x18\x01 \x01(\tR\x05vault\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x1a\n" +

@@ -17,13 +17,13 @@ func TestMapOAuthScopesToFNS_scopesGenerateMCP3DRBACScope(t *testing.T) {
 	}
 }
 
-func TestMapOAuthScopesToFNS_vaultReadGrantsNoteRead(t *testing.T) {
+func TestMapOAuthScopesToFNS_vaultReadGrantsVaultReadOnly(t *testing.T) {
 	got, err := MapOAuthScopesToFNS("claude", []string{"vaults:read"})
 	if err != nil {
 		t.Fatalf("MapOAuthScopesToFNS() error = %v", err)
 	}
 
-	want := "p:mcp c:claude f:note_r"
+	want := "p:mcp c:claude f:vault_r"
 	if got != want {
 		t.Fatalf("MapOAuthScopesToFNS() = %q, want %q", got, want)
 	}

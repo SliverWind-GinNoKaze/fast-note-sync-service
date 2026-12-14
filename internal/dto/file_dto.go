@@ -86,14 +86,15 @@ type FileSyncDelFile struct {
 // FileSyncRequest Synchronization request body
 // 同步请求主体
 type FileSyncRequest struct {
-	Context      string                 `json:"context" form:"context" binding:"required" example:"task123"` // Context // 上下文
-	Vault        string                 `json:"vault" form:"vault" binding:"required" example:"MyVault"`     // Vault name // 保险库名称
-	LastTime     int64                  `json:"lastTime" form:"lastTime" example:"1700000000"`               // Last sync time // 最后同步时间
-	BatchIndex   int                    `json:"batchIndex" form:"batchIndex" example:"0"`                    // Current batch index (0-based) // 当前批次索引（0 起）
-	TotalBatches int                    `json:"totalBatches" form:"totalBatches" example:"1"`                // Total batch count // 总批次数
-	Files        []FileSyncCheckRequest `json:"files" form:"files"`                                          // Files to check // 待检查文件列表
-	DelFiles     []FileSyncDelFile      `json:"delFiles" form:"delFiles"`                                    // Files to delete // 待删除文件列表
-	MissingFiles []FileSyncDelFile      `json:"missingFiles" form:"missingFiles"`                            // Missing files // 缺失文件列表
+	Direction    string                 `json:"direction,omitempty" form:"direction" binding:"omitempty,oneof=pull push"` // Empty preserves bidirectional sync.
+	Context      string                 `json:"context" form:"context" binding:"required" example:"task123"`              // Context // 上下文
+	Vault        string                 `json:"vault" form:"vault" binding:"required" example:"MyVault"`                  // Vault name // 保险库名称
+	LastTime     int64                  `json:"lastTime" form:"lastTime" example:"1700000000"`                            // Last sync time // 最后同步时间
+	BatchIndex   int                    `json:"batchIndex" form:"batchIndex" example:"0"`                                 // Current batch index (0-based) // 当前批次索引（0 起）
+	TotalBatches int                    `json:"totalBatches" form:"totalBatches" example:"1"`                             // Total batch count // 总批次数
+	Files        []FileSyncCheckRequest `json:"files" form:"files"`                                                       // Files to check // 待检查文件列表
+	DelFiles     []FileSyncDelFile      `json:"delFiles" form:"delFiles"`                                                 // Files to delete // 待删除文件列表
+	MissingFiles []FileSyncDelFile      `json:"missingFiles" form:"missingFiles"`                                         // Missing files // 缺失文件列表
 }
 
 // FileUploadCompleteRequest Parameters for file upload completion
@@ -138,7 +139,7 @@ type FileRenameRequest struct {
 // FileDTO File Data Transfer Object
 // FileDTO 文件数据传输对象
 type FileDTO struct {
-	ID               int64      `json:"id" form:"id"`                                // File ID // 文件 ID
+	ID               int64      `json:"id" form:"id"`                     // File ID // 文件 ID
 	Action           string     `json:"-"`                                // Action // 动作
 	Path             string     `json:"path" form:"path"`                 // File path // 文件路径
 	PathHash         string     `json:"pathHash" form:"pathHash"`         // Path hash // 路径哈希

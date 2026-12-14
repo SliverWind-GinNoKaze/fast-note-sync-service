@@ -94,6 +94,7 @@ func ShareAuthToken(shareService service.ShareService) gin.HandlerFunc {
 
 		c.Set("share_entity", entity)
 		c.Set("share_token", token)
+		c.Request = c.Request.WithContext(service.WithVerifiedShareEntity(c.Request.Context(), entity))
 		c.Next()
 	}
 }

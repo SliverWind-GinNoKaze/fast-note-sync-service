@@ -3,6 +3,7 @@ package cloudflare_r2
 import (
 	"context"
 	"fmt"
+	"sync"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -24,8 +25,15 @@ func validateAccountID(accountID string) error {
 	return nil
 }
 
-func cacheKey(conf *Config) string {
-	return conf.AccessKeyID + ":" + conf.AccessKeySecret + ":" + conf.AccountID
+type clientCacheKey struct {
+	AccountID       string
+	AccessKeyID     string
+	AccessKeySecret string
+}
+
+type cachedClient struct {
+	s3Client        *s3.Client
+	transferManager *transfermanager.Client
 }
 
 type Config struct {
@@ -42,39 +50,61 @@ type R2 struct {
 	Config          *Config
 }
 
-var clients = make(map[string]*R2)
+var (
+	clientsMu sync.RWMutex
+	clients   = make(map[clientCacheKey]*cachedClient)
+)
 
 func NewClient(conf *Config) (*R2, error) {
-	var accountId = conf.AccountID
-	var accessKeyId = conf.AccessKeyID
-	var accessKeySecret = conf.AccessKeySecret
+	if conf == nil {
+		return nil, errors.New("cloudflare_r2: config is nil")
+	}
 
-	if err := validateAccountID(accountId); err != nil {
+	cfgCopy := *conf
+	if err := validateAccountID(cfgCopy.AccountID); err != nil {
 		return nil, err
 	}
 
-	key := cacheKey(conf)
-	if clients[key] != nil {
-		return clients[key], nil
+	key := clientCacheKey{
+		AccountID:       cfgCopy.AccountID,
+		AccessKeyID:     cfgCopy.AccessKeyID,
+		AccessKeySecret: cfgCopy.AccessKeySecret,
 	}
 
-	cfg, err := config.LoadDefaultConfig(context.TODO(),
-		config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(accessKeyId, accessKeySecret, "")),
-		config.WithRegion("auto"),
-	)
-	if err != nil {
+	clientsMu.RLock()
+	cached := clients[key]
+	clientsMu.RUnlock()
 
-		return nil, errors.Wrap(err, "cloudflare_r2")
+	if cached == nil {
+		cfg, err := config.LoadDefaultConfig(context.TODO(),
+			config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(cfgCopy.AccessKeyID, cfgCopy.AccessKeySecret, "")),
+			config.WithRegion("auto"),
+		)
+		if err != nil {
+			return nil, errors.Wrap(err, "cloudflare_r2")
+		}
+
+		client := s3.NewFromConfig(cfg, func(o *s3.Options) {
+			o.BaseEndpoint = aws.String(fmt.Sprintf("https://%s.r2.cloudflarestorage.com", cfgCopy.AccountID))
+		})
+		candidate := &cachedClient{
+			s3Client:        client,
+			transferManager: transfermanager.New(client),
+		}
+
+		clientsMu.Lock()
+		if existing := clients[key]; existing != nil {
+			cached = existing
+		} else {
+			clients[key] = candidate
+			cached = candidate
+		}
+		clientsMu.Unlock()
 	}
 
-	client := s3.NewFromConfig(cfg, func(o *s3.Options) {
-		o.BaseEndpoint = aws.String(fmt.Sprintf("https://%s.r2.cloudflarestorage.com", accountId))
-	})
-
-	clients[key] = &R2{
-		S3Client:        client,
-		TransferManager: transfermanager.New(client),
-		Config:          conf,
-	}
-	return clients[key], nil
+	return &R2{
+		S3Client:        cached.s3Client,
+		TransferManager: cached.transferManager,
+		Config:          &cfgCopy,
+	}, nil
 }

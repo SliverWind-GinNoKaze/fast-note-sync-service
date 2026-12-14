@@ -2,6 +2,7 @@ package minio
 
 import (
 	"context"
+	"sync"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -11,8 +12,16 @@ import (
 	"github.com/pkg/errors"
 )
 
-func cacheKey(conf *Config) string {
-	return conf.AccessKeyID + ":" + conf.AccessKeySecret + ":" + conf.Endpoint + ":" + conf.Region
+type clientCacheKey struct {
+	Endpoint        string
+	Region          string
+	AccessKeyID     string
+	AccessKeySecret string
+}
+
+type cachedClient struct {
+	s3Client        *s3.Client
+	transferManager *transfermanager.Client
 }
 
 type Config struct {
@@ -30,37 +39,59 @@ type MinIO struct {
 	Config          *Config
 }
 
-var clients = make(map[string]*MinIO)
+var (
+	clientsMu sync.RWMutex
+	clients   = make(map[clientCacheKey]*cachedClient)
+)
 
 func NewClient(conf *Config) (*MinIO, error) {
-	var endpoint = conf.Endpoint
-	var region = conf.Region
-	var accessKeyId = conf.AccessKeyID
-	var accessKeySecret = conf.AccessKeySecret
-
-	key := cacheKey(conf)
-	if clients[key] != nil {
-		return clients[key], nil
+	if conf == nil {
+		return nil, errors.New("minio: config is nil")
 	}
 
-	cfg, err := config.LoadDefaultConfig(context.TODO(),
-		config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(accessKeyId, accessKeySecret, "")),
-		config.WithRegion(region),
-	)
-
-	if err != nil {
-		return nil, errors.Wrap(err, "minio")
+	cfgCopy := *conf
+	key := clientCacheKey{
+		Endpoint:        cfgCopy.Endpoint,
+		Region:          cfgCopy.Region,
+		AccessKeyID:     cfgCopy.AccessKeyID,
+		AccessKeySecret: cfgCopy.AccessKeySecret,
 	}
 
-	client := s3.NewFromConfig(cfg, func(o *s3.Options) {
-		o.UsePathStyle = true
-		o.BaseEndpoint = aws.String(endpoint)
-	})
+	clientsMu.RLock()
+	cached := clients[key]
+	clientsMu.RUnlock()
 
-	clients[key] = &MinIO{
-		S3Client:        client,
-		TransferManager: transfermanager.New(client),
-		Config:          conf,
+	if cached == nil {
+		cfg, err := config.LoadDefaultConfig(context.TODO(),
+			config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(cfgCopy.AccessKeyID, cfgCopy.AccessKeySecret, "")),
+			config.WithRegion(cfgCopy.Region),
+		)
+		if err != nil {
+			return nil, errors.Wrap(err, "minio")
+		}
+
+		client := s3.NewFromConfig(cfg, func(o *s3.Options) {
+			o.UsePathStyle = true
+			o.BaseEndpoint = aws.String(cfgCopy.Endpoint)
+		})
+		candidate := &cachedClient{
+			s3Client:        client,
+			transferManager: transfermanager.New(client),
+		}
+
+		clientsMu.Lock()
+		if existing := clients[key]; existing != nil {
+			cached = existing
+		} else {
+			clients[key] = candidate
+			cached = candidate
+		}
+		clientsMu.Unlock()
 	}
-	return clients[key], nil
+
+	return &MinIO{
+		S3Client:        cached.s3Client,
+		TransferManager: cached.transferManager,
+		Config:          &cfgCopy,
+	}, nil
 }

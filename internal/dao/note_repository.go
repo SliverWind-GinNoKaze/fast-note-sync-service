@@ -80,6 +80,24 @@ func (r *noteRepository) ListByIDs(ctx context.Context, ids []int64, uid int64) 
 	return res, nil
 }
 
+// ListByIDsMeta retrieves note metadata list by ID list without reading disk content files.
+// ListByIDsMeta 根据ID列表获取笔记元数据列表（不读取磁盘正文/快照文件）。
+func (r *noteRepository) ListByIDsMeta(ctx context.Context, ids []int64, uid int64) ([]*domain.Note, error) {
+	if len(ids) == 0 {
+		return []*domain.Note{}, nil
+	}
+	u := r.note(uid).Note
+	ms, err := u.WithContext(ctx).Where(u.ID.In(ids...)).Find()
+	if err != nil {
+		return nil, err
+	}
+	res := make([]*domain.Note, 0, len(ms))
+	for _, m := range ms {
+		res = append(res, r.toDomainMeta(m))
+	}
+	return res, nil
+}
+
 // EnsureFTSIndex ensures FTS index exists (public method, can be called manually)
 // EnsureFTSIndex 确保 FTS 索引存在（公开方法，可手动调用）
 func (r *noteRepository) EnsureFTSIndex(ctx context.Context, uid int64) error {
@@ -264,6 +282,17 @@ func (r *noteRepository) GetByID(ctx context.Context, id, uid int64) (*domain.No
 	return r.toDomain(m, uid)
 }
 
+// GetMetaByID retrieves note metadata by ID without loading content from disk.
+// GetMetaByID 根据ID获取笔记元数据（不读取磁盘正文/快照文件）。
+func (r *noteRepository) GetMetaByID(ctx context.Context, id, uid int64) (*domain.Note, error) {
+	u := r.note(uid).Note
+	m, err := u.WithContext(ctx).Where(u.ID.Eq(id)).First()
+	if err != nil {
+		return nil, err
+	}
+	return r.toDomainMeta(m), nil
+}
+
 // GetByPathHash retrieves note by path hash (excluding deleted)
 // GetByPathHash 根据路径哈希获取笔记（排除已删除）
 func (r *noteRepository) GetByPathHash(ctx context.Context, pathHash string, vaultID, uid int64) (*domain.Note, error) {
@@ -277,6 +306,24 @@ func (r *noteRepository) GetByPathHash(ctx context.Context, pathHash string, vau
 		return nil, err
 	}
 	return r.toDomain(m, uid)
+}
+
+// GetMetaByPathHash retrieves note metadata by path hash without loading content from disk.
+// GetMetaByPathHash 根据路径哈希获取笔记元数据（不读取磁盘正文/快照文件；includeDeleted 为 true 时包含已删除）。
+func (r *noteRepository) GetMetaByPathHash(ctx context.Context, pathHash string, vaultID, uid int64, includeDeleted bool) (*domain.Note, error) {
+	u := r.note(uid).Note
+	q := u.WithContext(ctx).Where(
+		u.VaultID.Eq(vaultID),
+		u.PathHash.Eq(pathHash),
+	)
+	if !includeDeleted {
+		q = q.Where(u.Action.Neq("delete"))
+	}
+	m, err := q.First()
+	if err != nil {
+		return nil, err
+	}
+	return r.toDomainMeta(m), nil
 }
 
 // GetByPathHashIncludeRecycle retrieves note by path hash (optionally including recycle bin)
@@ -378,6 +425,20 @@ func (r *noteRepository) Create(ctx context.Context, note *domain.Note, uid int6
 		// 保存内容到文件
 		folder := r.dao.GetNoteFolderPath(uid, m.ID)
 		if err := r.dao.SaveContentToFile(folder, "content.txt", content); err != nil {
+			r.dao.Logger().Error("failed to save note content file after Create, rolling back DB row",
+				zap.Int64(logger.FieldUID, uid),
+				zap.Int64("noteId", m.ID),
+				zap.String("folder", folder),
+				zap.Error(err),
+			)
+			if _, delErr := u.WithContext(ctx).Where(u.ID.Eq(m.ID)).Delete(); delErr != nil {
+				r.dao.Logger().Error("failed to roll back orphaned note row after SaveContentToFile failure",
+					zap.Int64(logger.FieldUID, uid),
+					zap.Int64("noteId", m.ID),
+					zap.Error(delErr),
+				)
+			}
+			_ = r.dao.RemoveContentFolder(folder)
 			return err
 		}
 
@@ -416,6 +477,14 @@ func (r *noteRepository) Update(ctx context.Context, note *domain.Note, uid int6
 		content := m.Content
 		m.Content = "" // Do not update content in database // 不在数据库更新内容
 
+		// Save content to file atomically before updating DB row so an IO failure
+		// leaves the previous content and DB metadata intact.
+		// 更新数据库行前先原子落盘正文，若写盘失败则中止，避免数据库元数据与正文不一致。
+		folder := r.dao.GetNoteFolderPath(uid, m.ID)
+		if err := r.dao.SaveContentToFile(folder, "content.txt", content); err != nil {
+			return err
+		}
+
 		updateErr = u.WithContext(ctx).Where(
 			u.ID.Eq(m.ID),
 		).Select(
@@ -441,13 +510,6 @@ func (r *noteRepository) Update(ctx context.Context, note *domain.Note, uid int6
 
 		if updateErr != nil {
 			return updateErr
-		}
-
-		// Save content to file
-		// 保存内容到文件
-		folder := r.dao.GetNoteFolderPath(uid, m.ID)
-		if err := r.dao.SaveContentToFile(folder, "content.txt", content); err != nil {
-			return err
 		}
 
 		// 更新 FTS 索引
@@ -643,9 +705,9 @@ func (r *noteRepository) DeletePhysicalByTimeAll(ctx context.Context, timestamp 
 	return nil
 }
 
-// List retrieves note list by page
-// List 分页获取笔记列表
-func (r *noteRepository) List(ctx context.Context, vaultID int64, page, pageSize int, uid int64, keyword string, isRecycle bool, searchMode string, searchContent bool, sortBy string, sortOrder string, paths []string) ([]*domain.Note, error) {
+// listModels runs the shared List query and returns raw *model.Note records.
+// listModels 执行 List/ListMeta 共享的数据库/FTS 查询，返回原始 *model.Note 列表。
+func (r *noteRepository) listModels(ctx context.Context, vaultID int64, page, pageSize int, uid int64, keyword string, isRecycle bool, searchMode string, searchContent bool, sortBy string, sortOrder string, paths []string) ([]*model.Note, error) {
 	u := r.note(uid).Note
 	q := u.WithContext(ctx).Where(
 		u.VaultID.Eq(vaultID),
@@ -663,12 +725,16 @@ func (r *noteRepository) List(ctx context.Context, vaultID int64, page, pageSize
 	var modelList []*model.Note
 	var err error
 
+	applyPage := func(db *gorm.DB) *gorm.DB {
+		if pageSize > 0 {
+			return db.Limit(pageSize).Offset(app.GetPageOffset(page, pageSize))
+		}
+		return db
+	}
+
 	if len(paths) > 0 {
 		// 精确路径列表查询（分享筛选模式），忽略 keyword
-		err = q.UnderlyingDB().Where("path IN ?", paths).
-			Order(orderClause).
-			Limit(pageSize).
-			Offset(app.GetPageOffset(page, pageSize)).
+		err = applyPage(q.UnderlyingDB().Where("path IN ?", paths).Order(orderClause)).
 			Find(&modelList).Error
 	} else if keyword != "" {
 		// 内容搜索模式：使用 Bleve 全文搜索
@@ -676,13 +742,19 @@ func (r *noteRepository) List(ctx context.Context, vaultID int64, page, pageSize
 			// 确保 FTS 索引存在
 			_ = r.EnsureFTSIndex(ctx, uid)
 
-			noteIDs, ftsErr := r.searchFTS(uid, vaultID, keyword, isRecycle, sortBy, sortOrder, pageSize, app.GetPageOffset(page, pageSize))
+			ftsLimit := pageSize
+			ftsOffset := app.GetPageOffset(page, pageSize)
+			if ftsLimit <= 0 {
+				ftsLimit = 10000
+				ftsOffset = 0
+			}
+			noteIDs, ftsErr := r.searchFTS(uid, vaultID, keyword, isRecycle, sortBy, sortOrder, ftsLimit, ftsOffset)
 			if ftsErr != nil {
 				return nil, ftsErr
 			}
 
 			if len(noteIDs) == 0 {
-				return []*domain.Note{}, nil
+				return []*model.Note{}, nil
 			}
 
 			// 根据 FTS 返回的 ID 查询完整笔记，保持 FTS 返回的顺序
@@ -690,22 +762,29 @@ func (r *noteRepository) List(ctx context.Context, vaultID int64, page, pageSize
 		} else {
 			// 路径搜索：使用 LIKE
 			key := "%" + keyword + "%"
-			err = q.UnderlyingDB().Where("path LIKE ?", key).
-				Order(orderClause).
-				Limit(pageSize).
-				Offset(app.GetPageOffset(page, pageSize)).
+			err = applyPage(q.UnderlyingDB().Where("path LIKE ?", key).Order(orderClause)).
 				Find(&modelList).Error
 		}
 	} else {
-		err = q.UnderlyingDB().
-			Order(orderClause).
-			Limit(pageSize).
-			Offset(app.GetPageOffset(page, pageSize)).
+		err = applyPage(q.UnderlyingDB().Order(orderClause)).
 			Find(&modelList).Error
 	}
 
 	if err != nil {
 		return nil, err
+	}
+	return modelList, nil
+}
+
+// List retrieves note list by page
+// List 分页获取笔记列表
+func (r *noteRepository) List(ctx context.Context, vaultID int64, page, pageSize int, uid int64, keyword string, isRecycle bool, searchMode string, searchContent bool, sortBy string, sortOrder string, paths []string) ([]*domain.Note, error) {
+	modelList, err := r.listModels(ctx, vaultID, page, pageSize, uid, keyword, isRecycle, searchMode, searchContent, sortBy, sortOrder, paths)
+	if err != nil {
+		return nil, err
+	}
+	if len(modelList) == 0 {
+		return []*domain.Note{}, nil
 	}
 
 	var list []*domain.Note
@@ -715,7 +794,20 @@ func (r *noteRepository) List(ctx context.Context, vaultID int64, page, pageSize
 			return nil, err
 		}
 		list = append(list, note)
+	}
+	return list, nil
+}
 
+// ListMeta retrieves note metadata list by page without reading disk content files.
+// ListMeta 分页获取笔记元数据列表（不读取磁盘正文/快照文件）。
+func (r *noteRepository) ListMeta(ctx context.Context, vaultID int64, page, pageSize int, uid int64, keyword string, isRecycle bool, searchMode string, searchContent bool, sortBy string, sortOrder string) ([]*domain.Note, error) {
+	modelList, err := r.listModels(ctx, vaultID, page, pageSize, uid, keyword, isRecycle, searchMode, searchContent, sortBy, sortOrder, nil)
+	if err != nil {
+		return nil, err
+	}
+	list := make([]*domain.Note, 0, len(modelList))
+	for _, m := range modelList {
+		list = append(list, r.toDomainMeta(m))
 	}
 	return list, nil
 }
@@ -743,6 +835,29 @@ func (r *noteRepository) ListByPathPrefix(ctx context.Context, pathPrefix string
 			return nil, err
 		}
 		res = append(res, note)
+	}
+	return res, nil
+}
+
+// ListByPathPrefixMeta retrieves note metadata list by path prefix without reading disk content files.
+// ListByPathPrefixMeta 根据路径前缀获取笔记元数据列表（不读取磁盘正文/快照文件）。
+func (r *noteRepository) ListByPathPrefixMeta(ctx context.Context, pathPrefix string, vaultID, uid int64) ([]*domain.Note, error) {
+	u := r.note(uid).Note
+	pattern := pathPrefix + "/%"
+	ms, err := u.WithContext(ctx).Where(
+		u.VaultID.Eq(vaultID),
+		u.Path.Like(pattern),
+		u.Action.Neq("delete"),
+	).Find()
+	if err != nil {
+		return nil, err
+	}
+	res := make([]*domain.Note, 0, len(ms))
+	for _, m := range ms {
+		if !isPathWithinPrefix(m.Path, pathPrefix) {
+			continue
+		}
+		res = append(res, r.toDomainMeta(m))
 	}
 	return res, nil
 }
@@ -949,6 +1064,28 @@ func (r *noteRepository) ListContentUnchanged(ctx context.Context, uid int64) ([
 		}
 		list = append(list, note)
 
+	}
+	return list, nil
+}
+
+// ListContentUnchangedMeta retrieves note metadata list with changed content vs snapshot without reading disk files.
+// ListContentUnchangedMeta 获取内容与快照不一致的笔记元数据列表（不读取磁盘正文/快照文件）。
+func (r *noteRepository) ListContentUnchangedMeta(ctx context.Context, uid int64) ([]*domain.Note, error) {
+	u := r.note(uid).Note
+	var mList []*model.Note
+
+	err := u.WithContext(ctx).UnderlyingDB().Where(
+		"action != ?", "delete",
+	).Where("content_hash != content_last_snapshot_hash").
+		Find(&mList).Error
+
+	if err != nil {
+		return nil, err
+	}
+
+	list := make([]*domain.Note, 0, len(mList))
+	for _, m := range mList {
+		list = append(list, r.toDomainMeta(m))
 	}
 	return list, nil
 }

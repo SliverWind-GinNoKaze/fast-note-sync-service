@@ -42,6 +42,7 @@ type folderService struct {
 	folderRepo     domain.FolderRepository
 	noteRepo       domain.NoteRepository
 	fileRepo       domain.FileRepository
+	noteLinkRepo   domain.NoteLinkRepository
 	vaultService   VaultService
 	sf             *singleflight.Group // Singleflight group for concurrency control // 用于并发控制的 Singleflight 组
 	backupService  BackupService
@@ -53,11 +54,16 @@ type folderService struct {
 	clientVersion  string
 }
 
-func NewFolderService(folderRepo domain.FolderRepository, noteRepo domain.NoteRepository, fileRepo domain.FileRepository, vaultSvc VaultService, backupSvc BackupService, gitSyncSvc GitSyncService, syncLogSvc SyncLogService, pool *workerpool.Pool) FolderService {
+func NewFolderService(folderRepo domain.FolderRepository, noteRepo domain.NoteRepository, fileRepo domain.FileRepository, vaultSvc VaultService, backupSvc BackupService, gitSyncSvc GitSyncService, syncLogSvc SyncLogService, pool *workerpool.Pool, noteLinkRepo ...domain.NoteLinkRepository) FolderService {
+	var linkRepo domain.NoteLinkRepository
+	if len(noteLinkRepo) > 0 {
+		linkRepo = noteLinkRepo[0]
+	}
 	return &folderService{
 		folderRepo:     folderRepo,
 		noteRepo:       noteRepo,
 		fileRepo:       fileRepo,
+		noteLinkRepo:   linkRepo,
 		vaultService:   vaultSvc,
 		backupService:  backupSvc,
 		gitSyncService: gitSyncSvc,
@@ -94,35 +100,67 @@ func (s *folderService) WithClient(clientType, clientName, clientVersion string)
 	return &ns
 }
 
+// resolveActiveFolderIDs returns all active (non-deleted) folder IDs matching pathHash.
+// resolveActiveFolderIDs 返回匹配 pathHash 的所有活跃目录 ID（覆盖历史重复目录记录）。
+func (s *folderService) resolveActiveFolderIDs(ctx context.Context, uid, vaultID int64, pathHash string) ([]int64, error) {
+	folders, err := s.folderRepo.GetAllByPathHash(ctx, pathHash, vaultID, uid)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	ids := make([]int64, 0, len(folders))
+	for _, f := range folders {
+		if f != nil && f.Action != domain.FolderActionDelete {
+			ids = append(ids, f.ID)
+		}
+	}
+	return ids, nil
+}
+
 func (s *folderService) List(ctx context.Context, uid int64, params *dto.FolderListRequest) ([]*dto.FolderDTO, error) {
 	vaultID, err := s.vaultService.MustGetID(ctx, uid, params.Vault)
 	if err != nil {
 		return nil, err
 	}
 
-	if params.Path != strings.Trim(params.Path, "/") && params.Path != "" {
-		return nil, code.ErrorInvalidParams.WithDetails("path cannot be empty")
+	params.Path, params.PathHash = normalizePathAndHash(params.Path, params.PathHash)
+
+	if params.Path == "" {
+		folders, err := s.folderRepo.GetByFID(ctx, 0, vaultID, uid)
+		if err != nil {
+			return nil, code.ErrorDBQuery.WithDetails(err.Error())
+		}
+		res := make([]*dto.FolderDTO, 0, len(folders))
+		for _, f := range folders {
+			res = append(res, s.domainToDTO(f))
+		}
+		return res, nil
 	}
 
-	var fid int64 = 0
-	if params.Path != "" {
-		if params.PathHash == "" {
-			params.PathHash = util.EncodeHash32(params.Path)
-		}
-		f, err := s.folderRepo.GetByPathHash(ctx, params.PathHash, vaultID, uid)
-		if err == nil {
-			fid = f.ID
-		}
-	}
-
-	folders, err := s.folderRepo.GetByFID(ctx, fid, vaultID, uid)
+	fids, err := s.resolveActiveFolderIDs(ctx, uid, vaultID, params.PathHash)
 	if err != nil {
 		return nil, code.ErrorDBQuery.WithDetails(err.Error())
 	}
+	if len(fids) == 0 {
+		return []*dto.FolderDTO{}, nil
+	}
 
-	var res []*dto.FolderDTO
-	for _, f := range folders {
-		res = append(res, s.domainToDTO(f))
+	res := make([]*dto.FolderDTO, 0)
+	seen := make(map[string]bool)
+	for _, fid := range fids {
+		folders, err := s.folderRepo.GetByFID(ctx, fid, vaultID, uid)
+		if err != nil {
+			return nil, code.ErrorDBQuery.WithDetails(err.Error())
+		}
+		for _, f := range folders {
+			if seen[f.PathHash] {
+				continue
+			}
+			seen[f.PathHash] = true
+			res = append(res, s.domainToDTO(f))
+		}
 	}
 	return res, nil
 }
@@ -133,12 +171,9 @@ func (s *folderService) UpdateOrCreate(ctx context.Context, uid int64, params *d
 		return nil, err
 	}
 
-	if params.Path != strings.Trim(params.Path, "/") && params.Path != "" {
+	params.Path, params.PathHash = normalizePathAndHash(params.Path, params.PathHash)
+	if params.Path == "" {
 		return nil, code.ErrorInvalidParams.WithDetails("path cannot be empty")
-	}
-
-	if params.PathHash == "" {
-		params.PathHash = util.EncodeHash32(params.Path)
 	}
 
 	// Unified call to EnsurePathFID
@@ -171,12 +206,9 @@ func (s *folderService) Delete(ctx context.Context, uid int64, params *dto.Folde
 		return nil, err
 	}
 
-	if params.Path != strings.Trim(params.Path, "/") && params.Path != "" {
+	params.Path, params.PathHash = normalizePathAndHash(params.Path, params.PathHash)
+	if params.Path == "" && params.PathHash == "" {
 		return nil, code.ErrorInvalidParams.WithDetails("path cannot be empty")
-	}
-
-	if params.PathHash == "" {
-		params.PathHash = util.EncodeHash32(params.Path)
 	}
 
 	f, err := s.folderRepo.GetByPathHash(ctx, params.PathHash, vaultID, uid)
@@ -213,12 +245,9 @@ func (s *folderService) DeleteTree(ctx context.Context, uid int64, params *dto.F
 		return nil, err
 	}
 
-	params.Path = strings.Trim(params.Path, "/")
+	params.Path, params.PathHash = normalizePathAndHash(params.Path, params.PathHash)
 	if params.Path == "" {
 		return nil, code.ErrorInvalidParams.WithDetails("path cannot be empty")
-	}
-	if params.PathHash == "" {
-		params.PathHash = util.EncodeHash32(params.Path)
 	}
 
 	rootFolders, err := s.folderRepo.GetAllByPathHash(ctx, params.PathHash, vaultID, uid)
@@ -237,7 +266,7 @@ func (s *folderService) DeleteTree(ctx context.Context, uid int64, params *dto.F
 	if err != nil {
 		return nil, code.ErrorFolderListFailed.WithDetails(err.Error())
 	}
-	notes, err := s.noteRepo.ListByPathPrefix(ctx, params.Path, vaultID, uid)
+	notes, err := s.noteRepo.ListByPathPrefixMeta(ctx, params.Path, vaultID, uid)
 	if err != nil {
 		return nil, code.ErrorNoteListFailed.WithDetails(err.Error())
 	}
@@ -254,6 +283,9 @@ func (s *folderService) DeleteTree(ctx context.Context, uid int64, params *dto.F
 		if err := s.noteRepo.UpdateDelete(ctx, n, uid); err != nil {
 			return nil, code.ErrorDBQuery.WithDetails(err.Error())
 		}
+		if s.noteLinkRepo != nil {
+			_ = s.noteLinkRepo.DeleteBySourceNoteID(ctx, n.ID, uid)
+		}
 		if s.syncLogService != nil {
 			s.syncLogService.Log(uid, vaultID, domain.SyncLogTypeNote, domain.SyncLogActionSoftDelete, "", n.Path, n.PathHash, s.clientType, s.clientName, s.clientVersion, n.Size)
 		}
@@ -263,7 +295,7 @@ func (s *folderService) DeleteTree(ctx context.Context, uid int64, params *dto.F
 		f.Action = domain.FileActionDelete
 		f.Rename = 0
 		f.UpdatedTimestamp = now
-		if _, err := s.fileRepo.Update(ctx, f, uid); err != nil {
+		if err := s.fileRepo.UpdateDelete(ctx, f, uid); err != nil {
 			return nil, code.ErrorDBQuery.WithDetails(err.Error())
 		}
 		if s.syncLogService != nil {
@@ -330,20 +362,13 @@ func (s *folderService) Rename(ctx context.Context, uid int64, params *dto.Folde
 		return nil, nil, err
 	}
 
-	if params.Path != strings.Trim(params.Path, "/") && params.Path != "" {
+	params.Path, params.PathHash = normalizePathAndHash(params.Path, params.PathHash)
+	params.OldPath, params.OldPathHash = normalizePathAndHash(params.OldPath, params.OldPathHash)
+	if params.Path == "" {
 		return nil, nil, code.ErrorInvalidParams.WithDetails("path cannot be empty")
 	}
-
-	if params.OldPath != strings.Trim(params.OldPath, "/") && params.OldPath != "" {
+	if params.OldPath == "" {
 		return nil, nil, code.ErrorInvalidParams.WithDetails("oldPath cannot be empty")
-	}
-
-	if params.PathHash == "" {
-		params.PathHash = util.EncodeHash32(params.Path)
-	}
-
-	if params.OldPathHash == "" {
-		params.OldPathHash = util.EncodeHash32(params.OldPath)
 	}
 
 	// Rename renames a folder
@@ -368,7 +393,7 @@ func (s *folderService) Rename(ctx context.Context, uid int64, params *dto.Folde
 	// 1. 判断目标路径是否存在有效文件夹
 	existFolder, _ := s.folderRepo.GetByPathHash(ctx, params.PathHash, vaultID, uid)
 	if existFolder != nil && existFolder.Action != domain.FolderActionDelete {
-		newFolder, err := s.Delete(ctx, uid, &dto.FolderDeleteRequest{
+		deletedOldFolder, err := s.Delete(ctx, uid, &dto.FolderDeleteRequest{
 			Path:     params.OldPath,
 			PathHash: params.OldPathHash,
 			Vault:    params.Vault,
@@ -376,7 +401,7 @@ func (s *folderService) Rename(ctx context.Context, uid int64, params *dto.Folde
 		if err != nil {
 			return nil, nil, err
 		}
-		return s.domainToDTO(oldFolder), newFolder, nil
+		return deletedOldFolder, s.domainToDTO(existFolder), nil
 	}
 
 	// 3. Mark old folder as deleted
@@ -418,13 +443,7 @@ func (s *folderService) Get(ctx context.Context, uid int64, params *dto.FolderGe
 		return nil, err
 	}
 
-	if params.Path != strings.Trim(params.Path, "/") && params.Path != "" {
-		return nil, code.ErrorInvalidParams.WithDetails("path cannot be empty")
-	}
-
-	if params.Path != "" && params.PathHash == "" {
-		params.PathHash = util.EncodeHash32(params.Path)
-	}
+	params.Path, params.PathHash = normalizePathAndHash(params.Path, params.PathHash)
 
 	if params.PathHash == "" {
 		return nil, code.ErrorInvalidParams.WithDetails("path or pathHash is required")
@@ -447,32 +466,38 @@ func (s *folderService) ListNotes(ctx context.Context, uid int64, params *dto.Fo
 		return nil, 0, err
 	}
 
-	if params.Path != strings.Trim(params.Path, "/") && params.Path != "" {
-		return nil, 0, code.ErrorInvalidParams.WithDetails("path cannot be empty")
-	}
+	params.Path, params.PathHash = normalizePathAndHash(params.Path, params.PathHash)
 
-	var fid int64 = 0
-	if params.Path != "" {
-		if params.PathHash == "" {
-			params.PathHash = util.EncodeHash32(params.Path)
+	var notes []*domain.Note
+	var count int64
+	if params.Path == "" {
+		notes, err = s.noteRepo.ListByFID(ctx, 0, vaultID, uid, pager.Page, pager.PageSize, params.SortBy, params.SortOrder)
+		if err != nil {
+			return nil, 0, code.ErrorNoteListFailed.WithDetails(err.Error())
 		}
-		f, err := s.folderRepo.GetByPathHash(ctx, params.PathHash, vaultID, uid)
-		if err == nil {
-			fid = f.ID
+		count, err = s.noteRepo.ListByFIDCount(ctx, 0, vaultID, uid)
+		if err != nil {
+			return nil, 0, code.ErrorNoteListFailed.WithDetails(err.Error())
+		}
+	} else {
+		fids, err := s.resolveActiveFolderIDs(ctx, uid, vaultID, params.PathHash)
+		if err != nil {
+			return nil, 0, code.ErrorNoteListFailed.WithDetails(err.Error())
+		}
+		if len(fids) == 0 {
+			return []*dto.NoteNoContentDTO{}, 0, nil
+		}
+		notes, err = s.noteRepo.ListByFIDs(ctx, fids, vaultID, uid, pager.Page, pager.PageSize, params.SortBy, params.SortOrder)
+		if err != nil {
+			return nil, 0, code.ErrorNoteListFailed.WithDetails(err.Error())
+		}
+		count, err = s.noteRepo.ListByFIDsCount(ctx, fids, vaultID, uid)
+		if err != nil {
+			return nil, 0, code.ErrorNoteListFailed.WithDetails(err.Error())
 		}
 	}
 
-	notes, err := s.noteRepo.ListByFID(ctx, fid, vaultID, uid, pager.Page, pager.PageSize, params.SortBy, params.SortOrder)
-	if err != nil {
-		return nil, 0, code.ErrorNoteListFailed.WithDetails(err.Error())
-	}
-
-	count, err := s.noteRepo.ListByFIDCount(ctx, fid, vaultID, uid)
-	if err != nil {
-		return nil, 0, code.ErrorNoteListFailed.WithDetails(err.Error())
-	}
-
-	var res []*dto.NoteNoContentDTO
+	res := make([]*dto.NoteNoContentDTO, 0, len(notes))
 	for _, n := range notes {
 		res = append(res, &dto.NoteNoContentDTO{
 			ID:               n.ID,
@@ -480,8 +505,12 @@ func (s *folderService) ListNotes(ctx context.Context, uid int64, params *dto.Fo
 			Path:             n.Path,
 			PathHash:         n.PathHash,
 			Version:          n.Version,
+			Size:             n.Size,
 			Ctime:            n.Ctime,
 			Mtime:            n.Mtime,
+			ClientName:       n.ClientName,
+			ClientType:       n.ClientType,
+			ClientVersion:    n.ClientVersion,
 			UpdatedTimestamp: n.UpdatedTimestamp,
 			UpdatedAt:        timex.Time(n.UpdatedAt),
 			CreatedAt:        timex.Time(n.CreatedAt),
@@ -496,32 +525,38 @@ func (s *folderService) ListFiles(ctx context.Context, uid int64, params *dto.Fo
 		return nil, 0, err
 	}
 
-	if params.Path != strings.Trim(params.Path, "/") && params.Path != "" {
-		return nil, 0, code.ErrorInvalidParams.WithDetails("path cannot be empty")
-	}
+	params.Path, params.PathHash = normalizePathAndHash(params.Path, params.PathHash)
 
-	var fid int64 = 0
-	if params.Path != "" {
-		if params.PathHash == "" {
-			params.PathHash = util.EncodeHash32(params.Path)
+	var files []*domain.File
+	var count int64
+	if params.Path == "" {
+		files, err = s.fileRepo.ListByFID(ctx, 0, vaultID, uid, pager.Page, pager.PageSize, params.SortBy, params.SortOrder)
+		if err != nil {
+			return nil, 0, code.ErrorFileListFailed.WithDetails(err.Error())
 		}
-		f, err := s.folderRepo.GetByPathHash(ctx, params.PathHash, vaultID, uid)
-		if err == nil {
-			fid = f.ID
+		count, err = s.fileRepo.ListByFIDCount(ctx, 0, vaultID, uid)
+		if err != nil {
+			return nil, 0, code.ErrorFileListFailed.WithDetails(err.Error())
+		}
+	} else {
+		fids, err := s.resolveActiveFolderIDs(ctx, uid, vaultID, params.PathHash)
+		if err != nil {
+			return nil, 0, code.ErrorFileListFailed.WithDetails(err.Error())
+		}
+		if len(fids) == 0 {
+			return []*dto.FileDTO{}, 0, nil
+		}
+		files, err = s.fileRepo.ListByFIDs(ctx, fids, vaultID, uid, pager.Page, pager.PageSize, params.SortBy, params.SortOrder)
+		if err != nil {
+			return nil, 0, code.ErrorFileListFailed.WithDetails(err.Error())
+		}
+		count, err = s.fileRepo.ListByFIDsCount(ctx, fids, vaultID, uid)
+		if err != nil {
+			return nil, 0, code.ErrorFileListFailed.WithDetails(err.Error())
 		}
 	}
 
-	files, err := s.fileRepo.ListByFID(ctx, fid, vaultID, uid, pager.Page, pager.PageSize, params.SortBy, params.SortOrder)
-	if err != nil {
-		return nil, 0, code.ErrorFileListFailed.WithDetails(err.Error())
-	}
-
-	count, err := s.fileRepo.ListByFIDCount(ctx, fid, vaultID, uid)
-	if err != nil {
-		return nil, 0, code.ErrorFileListFailed.WithDetails(err.Error())
-	}
-
-	var res []*dto.FileDTO
+	res := make([]*dto.FileDTO, 0, len(files))
 	for _, f := range files {
 		res = append(res, &dto.FileDTO{
 			ID:               f.ID,
@@ -602,7 +637,7 @@ func (s *folderService) ensurePathFIDSingle(ctx context.Context, uid int64, vaul
 }
 
 func (s *folderService) EnsurePathFID(ctx context.Context, uid int64, vaultID int64, path string) (int64, error) {
-	path = strings.Trim(path, "/")
+	path = util.NormalizePath(path)
 	if path == "" {
 		return 0, nil
 	}
@@ -638,7 +673,7 @@ func (s *folderService) EnsurePathFID(ctx context.Context, uid int64, vaultID in
 }
 
 func (s *folderService) CleanupEmptyAncestors(ctx context.Context, uid int64, vaultID int64, resourcePath string) error {
-	path := strings.Trim(resourcePath, "/")
+	path := util.NormalizePath(resourcePath)
 	if path == "" || !strings.Contains(path, "/") {
 		return nil
 	}
@@ -755,15 +790,15 @@ func (s *folderService) SyncResourceFID(ctx context.Context, uid int64, vaultID 
 }
 
 func (s *folderService) doSyncResourceFID(ctx context.Context, uid int64, vaultID int64, noteIDs []int64, fileIDs []int64) error {
-	// Sync notes
-	// 同步笔记
+	// Sync notes (use Meta queries so a single ghost note with missing content.txt never blocks FID sync)
+	// 同步笔记（使用 Meta 查询避免单条幽灵笔记阻断整库 FID 同步）
 	var notes []*domain.Note
 	var err error
 	if len(noteIDs) > 0 {
-		notes, err = s.noteRepo.ListByIDs(ctx, noteIDs, uid)
+		notes, err = s.noteRepo.ListByIDsMeta(ctx, noteIDs, uid)
 	} else if len(noteIDs) == 0 && len(fileIDs) == 0 {
 		// 全量同步
-		notes, err = s.noteRepo.ListByUpdatedTimestamp(ctx, 0, vaultID, uid)
+		notes, err = s.noteRepo.ListByUpdatedTimestampMeta(ctx, 0, vaultID, uid)
 	}
 
 	if err == nil {
@@ -773,7 +808,7 @@ func (s *folderService) doSyncResourceFID(ctx context.Context, uid int64, vaultI
 			if n.Action == domain.NoteActionDelete {
 				continue
 			}
-			path := strings.Trim(n.Path, "/")
+			path := util.NormalizePath(n.Path)
 			if !strings.Contains(path, "/") {
 				if n.FID != 0 {
 					// 仅更新 FID，不更新 updated_timestamp，避免污染增量同步时间戳
@@ -807,7 +842,7 @@ func (s *folderService) doSyncResourceFID(ctx context.Context, uid int64, vaultI
 			if f.Action == domain.FileActionDelete {
 				continue
 			}
-			path := strings.Trim(f.Path, "/")
+			path := util.NormalizePath(f.Path)
 			if !strings.Contains(path, "/") {
 				if f.FID != 0 {
 					// 仅更新 FID，不更新 updated_timestamp，避免污染增量同步时间戳
@@ -816,7 +851,7 @@ func (s *folderService) doSyncResourceFID(ctx context.Context, uid int64, vaultI
 				}
 				continue
 			}
-			parentPath := f.Path[:strings.LastIndex(f.Path, "/")]
+			parentPath := path[:strings.LastIndex(path, "/")]
 			fid, err := s.EnsurePathFID(ctx, uid, vaultID, parentPath)
 			if err == nil && f.FID != fid {
 				// 仅更新 FID，不更新 updated_timestamp，避免污染增量同步时间戳
@@ -962,51 +997,33 @@ func (s *folderService) CleanDuplicateFolders(ctx context.Context, uid int64, va
 		grouped[f.PathHash] = append(grouped[f.PathHash], f)
 	}
 
-	// 3. Traverse groups and identify duplicates
-	// 3. 遍历分组，识别重复项
+	// 3. Traverse groups and retain strictly the single latest record (UpdatedTimestamp DESC, ID DESC),
+	//    removing all other duplicates (including stale active or duplicate deleted rows).
+	// 3. 遍历分组，严格按最新操作时间戳（UpdatedTimestamp DESC, ID DESC）保留唯一一条记录，
+	//    清理所有其余重复行（含重复已删行，且绝不因历史旧删除行误删新重建的活跃目录）。
 	for pathHash, list := range grouped {
 		if len(list) <= 1 {
 			continue
 		}
 
-		// Check if any deleted records exist in this group to resolve issues where deleted folders are recreated by EnsurePathFID
-		// 检查这组重复记录中是否有被标记为删除的（处理已删除但仍被 EnsurePathFID 误创出的情况）
-		var hasDeleted bool
+		var best *domain.Folder
 		for _, f := range list {
-			if f.Action == domain.FolderActionDelete {
-				hasDeleted = true
-				break
+			if best == nil {
+				best = f
+				continue
+			}
+			if f.UpdatedTimestamp > best.UpdatedTimestamp ||
+				(f.UpdatedTimestamp == best.UpdatedTimestamp && f.ID > best.ID) {
+				best = f
 			}
 		}
 
-		if hasDeleted {
-			// If deleted records exist, remove all active records for this path to resolve consistency
-			// 如果存在已删除记录，则删除所有未标记删除的记录（解决已删除但仍被 EnsurePathFID 误创出的活跃记录）
-			for _, f := range list {
-				if f.Action != domain.FolderActionDelete {
-					if s.sf != nil {
-						s.sf.Forget(fmt.Sprintf("ensure_folder_%d_%d_%s", uid, vaultID, pathHash))
-					}
-					_ = s.folderRepo.Delete(ctx, f.ID, uid)
+		for _, f := range list {
+			if f.ID != best.ID {
+				if s.sf != nil {
+					s.sf.Forget(fmt.Sprintf("ensure_folder_%d_%d_%s", uid, vaultID, pathHash))
 				}
-			}
-		} else {
-			// If all records are active, keep the one with the largest ID (assumed to be the latest)
-			// 如果全部都是活跃记录，保留 ID 最大的一条（假设是最后创建的）
-			var maxID int64
-			for _, f := range list {
-				if f.ID > maxID {
-					maxID = f.ID
-				}
-			}
-
-			for _, f := range list {
-				if f.ID != maxID {
-					if s.sf != nil {
-						s.sf.Forget(fmt.Sprintf("ensure_folder_%d_%d_%s", uid, vaultID, pathHash))
-					}
-					_ = s.folderRepo.Delete(ctx, f.ID, uid)
-				}
+				_ = s.folderRepo.Delete(ctx, f.ID, uid)
 			}
 		}
 	}

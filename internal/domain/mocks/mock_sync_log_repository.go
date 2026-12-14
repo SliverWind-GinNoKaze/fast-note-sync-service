@@ -30,6 +30,14 @@ func (m *MockSyncLogRepository) List(ctx context.Context, uid int64, logType, ac
 	return args.Get(0).([]*domain.SyncLog), args.Get(1).(int64), args.Error(2)
 }
 
+func (m *MockSyncLogRepository) ListByVault(ctx context.Context, uid int64, vaultID int64, logType, action string, page, pageSize int) ([]*domain.SyncLog, int64, error) {
+	args := m.Called(ctx, uid, vaultID, logType, action, page, pageSize)
+	if args.Get(0) == nil {
+		return nil, 0, args.Error(2)
+	}
+	return args.Get(0).([]*domain.SyncLog), args.Get(1).(int64), args.Error(2)
+}
+
 func (m *MockSyncLogRepository) CleanupByTime(ctx context.Context, timestamp int64, uid int64) error {
 	args := m.Called(ctx, timestamp, uid)
 	return args.Error(0)

@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -38,7 +39,8 @@ import (
 // 使用 App Container 注入依赖
 type AdminControlHandler struct {
 	*Handler
-	wss *pkgapp.WebsocketServer
+	wss       *pkgapp.WebsocketServer
+	upgrading atomic.Bool
 }
 
 // NewAdminControlHandler creates AdminControlHandler instance
@@ -242,11 +244,35 @@ func (h *AdminControlHandler) UpdateConfig(c *gin.Context) {
 		}
 	}
 
+	// Validate tokenExpiry format (reject invalid, negative, zero, or overflow #493)
+	// 验证 tokenExpiry 格式（拒绝非法、负数、零值或溢出）
+	if params.TokenExpiry != nil && *params.TokenExpiry != "" {
+		d, err := util.ParseDuration(*params.TokenExpiry)
+		if err != nil || d <= 0 {
+			logger.Warn("apiRouter.WebGUI.UpdateConfig invalid tokenExpiry format",
+				zap.String("value", *params.TokenExpiry))
+			response.ToResponse(code.ErrorInvalidParams.WithDetails("tokenExpiry format invalid, e.g. 365d, 24h"))
+			return
+		}
+	}
+
+	// Validate shareTokenExpiry format (reject invalid, negative, zero, or overflow #493)
+	// 验证 shareTokenExpiry 格式（拒绝非法、负数、零值或溢出）
+	if params.ShareTokenExpiry != nil && *params.ShareTokenExpiry != "" {
+		d, err := util.ParseDuration(*params.ShareTokenExpiry)
+		if err != nil || d <= 0 {
+			logger.Warn("apiRouter.WebGUI.UpdateConfig invalid shareTokenExpiry format",
+				zap.String("value", *params.ShareTokenExpiry))
+			response.ToResponse(code.ErrorInvalidParams.WithDetails("shareTokenExpiry format invalid, e.g. 30d, 24h"))
+			return
+		}
+	}
+
 	// Validate webguiLoginTokenExpiry format
 	// 验证 webguiLoginTokenExpiry 格式
 	if params.WebGUILoginTokenExpiry != nil && *params.WebGUILoginTokenExpiry != "" {
-		_, err := util.ParseDuration(*params.WebGUILoginTokenExpiry)
-		if err != nil {
+		d, err := util.ParseDuration(*params.WebGUILoginTokenExpiry)
+		if err != nil || d <= 0 {
 			logger.Warn("apiRouter.WebGUI.UpdateConfig invalid webguiLoginTokenExpiry format",
 				zap.String("value", *params.WebGUILoginTokenExpiry))
 			response.ToResponse(code.ErrorInvalidParams.WithDetails("webguiLoginTokenExpiry format invalid, e.g. 7d, 24h, 30m"))
@@ -1166,71 +1192,99 @@ func (h *AdminControlHandler) Upgrade(c *gin.Context) {
 	}
 
 	versionRaw := strings.TrimPrefix(version, "v")
-
-	// Determine download URL
-	// At upgrade time, probe both sources in auto mode to pick the best one
-	// rather than relying on the cached background-task result.
-	// 确定下载地址：auto 模式在升级时主动探测两源，不依赖后台任务缓存。
-	useGitHub := checkInfo.GithubAvailable
-	if cfg.App.PullSource == "auto" {
-		snap := h.App.SourceSelector().Probe(c.Request.Context())
-		useGitHub = snap.UseGitHub
+	pullSource := cfg.App.PullSource
+	githubAvailable := checkInfo.GithubAvailable
+	tempPathCfg := cfg.App.TempPath
+	if tempPathCfg == "" {
+		tempPathCfg = "storage/temp"
 	}
 
-	goos := runtime.GOOS
-	goarch := runtime.GOARCH
-
-	// Example: fast-note-sync-service-2.0.10-linux-amd64.tar.gz
-	fileName := fmt.Sprintf("fast-note-sync-service-%s-%s-%s.tar.gz", versionRaw, goos, goarch)
-	downloadURL := ""
-	if useGitHub {
-		// GitHub releases/download/[tag]/[filename]
-		// Based on user feedback: URL should NOT have 'v' in the tag part if the tag itself doesn't have it
-		downloadURL = fmt.Sprintf("https://github.com/haierkeys/fast-note-sync-service/releases/download/%s/%s", versionRaw, fileName)
-	} else {
-		// CNB download URL format
-		downloadURL = fmt.Sprintf("https://cnb.cool/haierkeys/fast-note-sync-service/-/releases/download/%s/%s", versionRaw, fileName)
-	}
-
-	h.App.Logger().Info("Starting upgrade download", zap.String("url", downloadURL), zap.String("version", versionRaw))
-
-	// Prepare temp directory
-	// 使用配置中的 TempPath 作为临时目录
-	tempDir := filepath.Join(cfg.App.TempPath, "upgrade")
-	_ = os.RemoveAll(tempDir)
+	// Prepare temp directory synchronously so filesystem permission errors fail fast
+	// 同步准备临时目录，以便权限或路径错误立即反馈
+	tempDir := filepath.Join(tempPathCfg, "upgrade")
 	if err := os.MkdirAll(tempDir, 0755); err != nil {
 		response.ToResponse(code.Failed.WithDetails("Failed to create temp directory: " + err.Error()))
 		return
 	}
 
-	// Download
-	tarPath := filepath.Join(tempDir, fileName)
-	if err := h.downloadFile(c.Request.Context(), downloadURL, tarPath); err != nil {
-		h.App.Logger().Error("Upgrade download failed",
-			zap.String("url", downloadURL),
-			zap.Error(err),
-		)
-		response.ToResponse(code.Failed.WithDetails("Download failed: " + err.Error()))
+	if !h.upgrading.CompareAndSwap(false, true) {
+		response.ToResponse(code.Failed.WithDetails("Upgrade is already in progress"))
 		return
 	}
 
-	// Extract
-	binaryName := "fast-note-sync-service"
-	if goos == "windows" {
-		binaryName += ".exe"
-	}
-	extractedBinaryPath := filepath.Join(tempDir, binaryName)
+	// Send HTTP response and flush BEFORE starting background download/upgrade (#437),
+	// decoupling binary download from the 60s HTTP request ContextTimeout and ensuring
+	// the client receives confirmation before UpgradeSignal triggers graceful shutdown.
+	response.ToResponse(code.Success.WithDetails("Upgrade started in background, server will restart once download completes..."))
+	c.Writer.Flush()
 
-	if err := h.extractBinary(tarPath, tempDir, binaryName); err != nil {
-		h.App.Logger().Error("Upgrade extract failed", zap.Error(err))
-		response.ToResponse(code.Failed.WithDetails("Extract failed: " + err.Error()))
-		return
-	}
+	go func() {
+		defer h.upgrading.Store(false)
 
-	// Trigger upgrade in App
-	h.App.TriggerUpgrade(extractedBinaryPath)
+		// Service-level context detached from HTTP request timeout, cancelled on server shutdown
+		upgradeCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		defer cancel()
 
-	response.ToResponse(code.Success.WithDetails("Upgrade triggered, server is restarting..."))
+		if shutdownCh := h.App.ShutdownCh(); shutdownCh != nil {
+			go func() {
+				select {
+				case <-shutdownCh:
+					cancel()
+				case <-upgradeCtx.Done():
+				}
+			}()
+		}
+
+		// Determine download URL: in auto mode, probe both sources to pick the best one
+		useGitHub := githubAvailable
+		if pullSource == "auto" && h.App.SourceSelector() != nil {
+			snap := h.App.SourceSelector().Probe(upgradeCtx)
+			useGitHub = snap.UseGitHub
+		}
+
+		goos := runtime.GOOS
+		goarch := runtime.GOARCH
+
+		// Example: fast-note-sync-service-2.0.10-linux-amd64.tar.gz
+		fileName := fmt.Sprintf("fast-note-sync-service-%s-%s-%s.tar.gz", versionRaw, goos, goarch)
+		var downloadURL string
+		if useGitHub {
+			downloadURL = fmt.Sprintf("https://github.com/haierkeys/fast-note-sync-service/releases/download/%s/%s", versionRaw, fileName)
+		} else {
+			downloadURL = fmt.Sprintf("https://cnb.cool/haierkeys/fast-note-sync-service/-/releases/download/%s/%s", versionRaw, fileName)
+		}
+
+		h.App.Logger().Info("Starting async upgrade download", zap.String("url", downloadURL), zap.String("version", versionRaw))
+
+		_ = os.RemoveAll(tempDir)
+		if err := os.MkdirAll(tempDir, 0755); err != nil {
+			h.App.Logger().Error("Upgrade prepare temp directory failed", zap.Error(err))
+			return
+		}
+
+		tarPath := filepath.Join(tempDir, fileName)
+		if err := h.downloadFile(upgradeCtx, downloadURL, tarPath); err != nil {
+			h.App.Logger().Error("Upgrade download failed",
+				zap.String("url", downloadURL),
+				zap.Error(err),
+			)
+			return
+		}
+
+		binaryName := "fast-note-sync-service"
+		if goos == "windows" {
+			binaryName += ".exe"
+		}
+		extractedBinaryPath := filepath.Join(tempDir, binaryName)
+
+		if err := h.extractBinary(tarPath, tempDir, binaryName); err != nil {
+			h.App.Logger().Error("Upgrade extract failed", zap.Error(err))
+			return
+		}
+
+		// Trigger upgrade in App (HTTP response has already been sent and flushed)
+		h.App.TriggerUpgrade(extractedBinaryPath)
+	}()
 }
 
 // Restart triggers server automatic restart
@@ -1257,9 +1311,11 @@ func (h *AdminControlHandler) Restart(c *gin.Context) {
 		return
 	}
 
-	h.App.TriggerUpgrade(currentBinary)
-
+	// Ensure HTTP response is written and flushed before signaling restart
 	response.ToResponse(code.Success.WithDetails("Restart triggered, server is restarting..."))
+	c.Writer.Flush()
+
+	h.App.TriggerUpgrade(currentBinary)
 }
 
 // GC triggers manual garbage collection and releases memory to OS (requires admin privileges)
@@ -1387,7 +1443,6 @@ func (h *AdminControlHandler) KickWSClient(c *gin.Context) {
 
 func (h *AdminControlHandler) downloadFile(ctx context.Context, url string, dest string) error {
 	client := &http.Client{
-		Timeout: 3 * time.Minute,
 		Transport: &http.Transport{
 			TLSHandshakeTimeout:   30 * time.Second,
 			ResponseHeaderTimeout: 60 * time.Second,

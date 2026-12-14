@@ -45,6 +45,7 @@ const DefaultShutdownTimeout = 30 * time.Second
 
 type Server struct {
 	logger            *zap.Logger             // Logger // 日志对象
+	loggerClose       func()                  // Closes log file FD opened by zap.Open // 关闭 zap.Open 打开的日志文件句柄
 	config            *internalApp.AppConfig  // App configuration (injected dependency) // 应用配置（注入的依赖）
 	db                *gorm.DB                // Database connection // 数据库连接
 	ut                *ut.UniversalTranslator // Translator // 翻译器
@@ -54,6 +55,14 @@ type Server struct {
 	shareServer       *http.Server
 	sc                *safe_close.SafeClose
 	app               *internalApp.App // App Container
+}
+
+// CloseLogger flushes and closes the underlying log file descriptor if any.
+// CloseLogger 刷新并关闭底层日志文件句柄（若存在）。
+func (s *Server) CloseLogger() {
+	if s != nil && s.loggerClose != nil {
+		s.loggerClose()
+	}
 }
 
 // checkSecurityConfigWithConfig checks security configuration, outputs warning if using default keys
@@ -115,6 +124,23 @@ func NewServer(runEnv *runFlags) (*Server, error) {
 		sc:     safe_close.NewSafeClose(),
 	}
 
+	success := false
+	defer func() {
+		if success {
+			return
+		}
+		if s.app != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), DefaultShutdownTimeout)
+			defer cancel()
+			_ = s.app.Shutdown(ctx)
+		} else if s.db != nil {
+			if sqlDB, dbErr := s.db.DB(); dbErr == nil {
+				_ = sqlDB.Close()
+			}
+		}
+		s.CloseLogger()
+	}()
+
 	// Initialize logger (using injected config)
 	// 初始化日志器（使用注入的配置）
 	if err := initLoggerWithConfig(s, appConfig); err != nil {
@@ -169,6 +195,14 @@ func NewServer(runEnv *runFlags) (*Server, error) {
 
 	validator.RegisterCustom()
 
+	// Initialize API router (which registers WSS via s.app.SetWSS) BEFORE starting the scheduler
+	// so startup tasks like CheckVersionTask never race with SetWSS.
+	// 在启动调度器之前先初始化 API 路由（完成 s.app.SetWSS），消除启动期任务与 SetWSS 的竞态。
+	var apiHandler http.Handler
+	if len(appConfig.Server.HttpPort) > 0 {
+		apiHandler = routers.NewRouter(frontendFiles, s.app, s.ut)
+	}
+
 	// Start scheduler
 	// 启动调度器
 	initScheduler(s)
@@ -190,7 +224,7 @@ func NewServer(runEnv *runFlags) (*Server, error) {
 		s.logger.Warn("api_router", zap.String("config.server.HttpPort", appConfig.Server.HttpPort))
 		s.httpServer = &http.Server{
 			Addr:           appConfig.Server.HttpPort,
-			Handler:        routers.NewRouter(frontendFiles, s.app, s.ut),
+			Handler:        apiHandler,
 			ReadTimeout:    time.Duration(appConfig.Server.ReadTimeout) * time.Second,
 			WriteTimeout:   time.Duration(appConfig.Server.WriteTimeout) * time.Second,
 			MaxHeaderBytes: 1 << 20,
@@ -358,6 +392,7 @@ func NewServer(runEnv *runFlags) (*Server, error) {
 		})
 	}
 
+	success = true
 	return s, nil
 }
 
@@ -381,7 +416,7 @@ func initScheduler(s *Server) {
 // initLoggerWithConfig initializes logger (using injected config)
 // initLoggerWithConfig 初始化日志器（使用注入的配置）
 func initLoggerWithConfig(s *Server, cfg *internalApp.AppConfig) error {
-	lg, err := logger.NewLogger(logger.Config{
+	lg, closer, err := logger.NewLoggerWithCloser(logger.Config{
 		Level:      cfg.Log.Level,
 		File:       cfg.Log.File,
 		Production: cfg.Log.Production,
@@ -390,6 +425,7 @@ func initLoggerWithConfig(s *Server, cfg *internalApp.AppConfig) error {
 		return fmt.Errorf("failed to init logger: %w", err)
 	}
 	s.logger = lg
+	s.loggerClose = closer
 
 	return nil
 }

@@ -7,6 +7,7 @@ import (
 	"github.com/haierkeys/fast-note-sync-service/internal/app"
 	"github.com/haierkeys/fast-note-sync-service/internal/dto"
 	"github.com/haierkeys/fast-note-sync-service/internal/middleware"
+	"github.com/haierkeys/fast-note-sync-service/internal/service"
 	pkgapp "github.com/haierkeys/fast-note-sync-service/pkg/app"
 	"github.com/haierkeys/fast-note-sync-service/pkg/code"
 	apperrors "github.com/haierkeys/fast-note-sync-service/pkg/errors"
@@ -143,9 +144,17 @@ func (h *GitSyncHandler) Validate(c *gin.Context) {
 		return
 	}
 
-	err := h.App.GitSyncService.Validate(c.Request.Context(), params)
+	uid := pkgapp.GetUID(c)
+	if uid == 0 {
+		response.ToResponse(code.ErrorNotUserAuthToken)
+		return
+	}
+	params.UID = uid
+	ctx := service.WithGitSyncValidateUID(c.Request.Context(), uid)
+
+	err := h.App.GitSyncService.Validate(ctx, params)
 	if err != nil {
-		h.logError(c.Request.Context(), "GitSyncHandler.Validate", err)
+		h.logError(ctx, "GitSyncHandler.Validate", err)
 		apperrors.ErrorResponse(c, err)
 		return
 	}

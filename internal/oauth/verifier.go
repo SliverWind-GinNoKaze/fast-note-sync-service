@@ -10,17 +10,26 @@ import (
 	"math/big"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"golang.org/x/sync/singleflight"
+)
+
+const (
+	defaultJWKSCacheTTL        = 10 * time.Minute
+	defaultJWKSRefreshCooldown = 30 * time.Second
 )
 
 type JWTVerifierConfig struct {
-	Issuer         string
-	Audience       string
-	JWKSURL        string
-	RequiredScopes []string
-	HTTPClient     *http.Client
+	Issuer          string
+	Audience        string
+	JWKSURL         string
+	RequiredScopes  []string
+	HTTPClient      *http.Client
+	CacheTTL        time.Duration
+	RefreshCooldown time.Duration
 }
 
 type VerifiedClaims struct {
@@ -29,12 +38,39 @@ type VerifiedClaims struct {
 	Raw     map[string]interface{}
 }
 
+type cachedJWK struct {
+	pub *rsa.PublicKey
+	err error
+}
+
 type JWTVerifier struct {
-	config JWTVerifierConfig
+	config          JWTVerifierConfig
+	cacheTTL        time.Duration
+	refreshCooldown time.Duration
+	now             func() time.Time
+
+	mu          sync.RWMutex
+	cachedKeys  map[string]cachedJWK
+	cachedAt    time.Time
+	lastRefresh time.Time
+	sf          singleflight.Group
 }
 
 func NewJWTVerifier(config JWTVerifierConfig) *JWTVerifier {
-	return &JWTVerifier{config: config}
+	ttl := config.CacheTTL
+	if ttl <= 0 {
+		ttl = defaultJWKSCacheTTL
+	}
+	cooldown := config.RefreshCooldown
+	if cooldown <= 0 {
+		cooldown = defaultJWKSRefreshCooldown
+	}
+	return &JWTVerifier{
+		config:          config,
+		cacheTTL:        ttl,
+		refreshCooldown: cooldown,
+		now:             time.Now,
+	}
 }
 
 func (v *JWTVerifier) Verify(ctx context.Context, tokenString string) (*VerifiedClaims, error) {
@@ -98,6 +134,75 @@ func (v *JWTVerifier) Verify(ctx context.Context, tokenString string) (*Verified
 }
 
 func (v *JWTVerifier) publicKeyForKID(ctx context.Context, kid string) (*rsa.PublicKey, error) {
+	now := v.now()
+
+	v.mu.RLock()
+	if v.cachedKeys != nil && now.Sub(v.cachedAt) < v.cacheTTL {
+		if entry, ok := v.cachedKeys[kid]; ok {
+			v.mu.RUnlock()
+			if entry.err != nil {
+				return nil, entry.err
+			}
+			return entry.pub, nil
+		}
+		// Cache is fresh, kid not found: enforce cooldown before triggering a forced JWKS refresh
+		if now.Sub(v.lastRefresh) < v.refreshCooldown {
+			v.mu.RUnlock()
+			return nil, fmt.Errorf("%w: unknown kid %q", ErrInvalidToken, kid)
+		}
+	}
+	v.mu.RUnlock()
+
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidToken, err)
+	}
+
+	// Deduplicate concurrent JWKS fetches with singleflight to prevent thundering herd
+	res, err, _ := v.sf.Do("jwks", func() (interface{}, error) {
+		// Re-check cache after entering singleflight in case another caller just refreshed it
+		checkNow := v.now()
+		v.mu.RLock()
+		if v.cachedKeys != nil && checkNow.Sub(v.cachedAt) < v.cacheTTL {
+			if _, ok := v.cachedKeys[kid]; ok || checkNow.Sub(v.lastRefresh) < v.refreshCooldown {
+				keys := v.cachedKeys
+				v.mu.RUnlock()
+				return keys, nil
+			}
+		}
+		v.mu.RUnlock()
+
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+
+		keys, fetchErr := v.fetchJWKS(fetchCtx)
+		if fetchErr != nil {
+			return nil, fetchErr
+		}
+
+		refreshedAt := v.now()
+		v.mu.Lock()
+		v.cachedKeys = keys
+		v.cachedAt = refreshedAt
+		v.lastRefresh = refreshedAt
+		v.mu.Unlock()
+		return keys, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	keys, _ := res.(map[string]cachedJWK)
+	if entry, ok := keys[kid]; ok {
+		if entry.err != nil {
+			return nil, entry.err
+		}
+		return entry.pub, nil
+	}
+
+	return nil, fmt.Errorf("%w: unknown kid %q", ErrInvalidToken, kid)
+}
+
+func (v *JWTVerifier) fetchJWKS(ctx context.Context) (map[string]cachedJWK, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, v.config.JWKSURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrConfig, err)
@@ -123,14 +228,15 @@ func (v *JWTVerifier) publicKeyForKID(ctx context.Context, kid string) (*rsa.Pub
 		return nil, fmt.Errorf("%w: %v", ErrInvalidToken, err)
 	}
 
+	keys := make(map[string]cachedJWK, len(set.Keys))
 	for _, key := range set.Keys {
-		if key.KID != kid {
+		if key.KID == "" {
 			continue
 		}
-		return key.rsaPublicKey()
+		pub, keyErr := key.rsaPublicKey()
+		keys[key.KID] = cachedJWK{pub: pub, err: keyErr}
 	}
-
-	return nil, fmt.Errorf("%w: unknown kid %q", ErrInvalidToken, kid)
+	return keys, nil
 }
 
 type jwksSet struct {

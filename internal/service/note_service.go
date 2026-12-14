@@ -193,25 +193,11 @@ func NewNoteService(userRepo domain.UserRepository, noteRepo domain.NoteReposito
 // WithClient sets client info, returns new NoteService instance
 // WithClient 设置客户端信息，返回新 NoteService 实例
 func (s *noteService) WithClient(clientType, name, version string) NoteService {
-	return &noteService{
-		noteRepo:       s.noteRepo,
-		noteLinkRepo:   s.noteLinkRepo,
-		fileRepo:       s.fileRepo,
-		shareRepo:      s.shareRepo,
-		historyRepo:    s.historyRepo,
-		vaultService:   s.vaultService,
-		folderService:  s.folderService,
-		syncLogService: s.syncLogService,
-		sf:             s.sf,
-		kmu:            s.kmu,
-		clientType:     clientType,
-		clientName:     name,
-		clientVer:      version,
-		config:         s.config,
-		backupService:  s.backupService,
-		gitSyncService: s.gitSyncService,
-		countTimers:    s.countTimers, // Share the same timer map // 共享同一个计时器 map
-	}
+	ns := *s
+	ns.clientType = clientType
+	ns.clientName = name
+	ns.clientVer = version
+	return &ns
 }
 
 // domainToDTO converts domain model to DTO
@@ -267,6 +253,8 @@ func (s *noteService) domainToNoContentDTO(note *domain.Note) *dto.NoteNoContent
 // Get retrieves a single note
 // Get 获取单条笔记
 func (s *noteService) Get(ctx context.Context, uid int64, params *dto.NoteGetRequest) (*dto.NoteDTO, error) {
+	params.Path, params.PathHash = normalizePathAndHash(params.Path, params.PathHash)
+
 	// Use VaultService.MustGetID to retrieve VaultID
 	// 使用 VaultService.MustGetID 获取 VaultID
 	vaultID, err := s.vaultService.MustGetID(ctx, uid, params.Vault)
@@ -288,6 +276,10 @@ func (s *noteService) Get(ctx context.Context, uid int64, params *dto.NoteGetReq
 // UpdateCheck checks if note needs updating
 // UpdateCheck 检查笔记是否需要更新
 func (s *noteService) UpdateCheck(ctx context.Context, uid int64, params *dto.NoteUpdateCheckRequest) (string, *dto.NoteDTO, error) {
+	params.Path, params.PathHash = normalizePathAndHash(params.Path, params.PathHash)
+	params.Mtime = util.NormalizeTimestampMillis(params.Mtime)
+	params.Ctime = util.NormalizeTimestampMillis(params.Ctime)
+
 	// Use VaultService.MustGetID to retrieve VaultID
 	// 使用 VaultService.MustGetID 获取 VaultID
 	vaultID, err := s.vaultService.MustGetID(ctx, uid, params.Vault)
@@ -295,7 +287,10 @@ func (s *noteService) UpdateCheck(ctx context.Context, uid int64, params *dto.No
 		return "", nil, err
 	}
 
-	note, _ := s.noteRepo.GetAllByPathHash(ctx, params.PathHash, vaultID, uid)
+	note, err := s.noteRepo.GetAllByPathHash(ctx, params.PathHash, vaultID, uid)
+	if note == nil && err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		note, _ = s.noteRepo.GetMetaByPathHash(ctx, params.PathHash, vaultID, uid, true)
+	}
 	mode, noteDTO, err := s.evalUpdateCheck(ctx, uid, note, params)
 	return mode, noteDTO, err
 }
@@ -306,12 +301,19 @@ func (s *noteService) UpdateCheck(ctx context.Context, uid int64, params *dto.No
 // domain.Note (including soft-deleted records) fetched during the check, so that callers which
 // immediately follow up with ModifyOrCreate can reuse it instead of issuing a duplicate lookup.
 func (s *noteService) UpdateCheckWithNote(ctx context.Context, uid int64, params *dto.NoteUpdateCheckRequest) (string, *domain.Note, *dto.NoteDTO, error) {
+	params.Path, params.PathHash = normalizePathAndHash(params.Path, params.PathHash)
+	params.Mtime = util.NormalizeTimestampMillis(params.Mtime)
+	params.Ctime = util.NormalizeTimestampMillis(params.Ctime)
+
 	vaultID, err := s.vaultService.MustGetID(ctx, uid, params.Vault)
 	if err != nil {
 		return "", nil, nil, err
 	}
 
-	note, _ := s.noteRepo.GetAllByPathHash(ctx, params.PathHash, vaultID, uid)
+	note, err := s.noteRepo.GetAllByPathHash(ctx, params.PathHash, vaultID, uid)
+	if note == nil && err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		note, _ = s.noteRepo.GetMetaByPathHash(ctx, params.PathHash, vaultID, uid, true)
+	}
 	mode, noteDTO, err := s.evalUpdateCheck(ctx, uid, note, params)
 	return mode, note, noteDTO, err
 }
@@ -322,9 +324,12 @@ func (s *noteService) UpdateCheckWithNote(ctx context.Context, uid int64, params
 func (s *noteService) evalUpdateCheck(ctx context.Context, uid int64, note *domain.Note, params *dto.NoteUpdateCheckRequest) (string, *dto.NoteDTO, error) {
 	if note != nil {
 		noteDTO := s.domainToDTO(note)
-		// Check if content is consistent
-		// 检查内容是否一致
-		if note.Action == "delete" {
+		// Check if note is deleted (tombstone time arbitration, PR #480)
+		// 检查笔记是否已删除（软删墓碑时间仲裁，PR #480）
+		if note.Action == domain.NoteActionDelete {
+			if isStaleOverTombstone(params.Mtime, params.Ctime, note.UpdatedTimestamp) {
+				return "Delete", noteDTO, nil
+			}
 			return "Create", nil, nil
 		}
 		if note.ContentHash == params.ContentHash {
@@ -352,11 +357,16 @@ func (s *noteService) evalUpdateCheck(ctx context.Context, uid int64, note *doma
 	return "Create", nil, nil
 }
 
-// ModifyOrCreate creates or modifies a note. existingNote is an optional already-fetched
-// note (e.g. from UpdateCheckWithNote for the same pathHash) to reuse instead of querying again.
+// ModifyOrCreate creates or modifies a note. existingNote is optional: pass the note
+// already fetched via UpdateCheckWithNote (for the same pathHash) to skip the internal
+// lookup; omit it (or pass nil) to look it up as before.
 // ModifyOrCreate 创建或修改笔记。existingNote 为可选的已查到的 note（例如来自同一 pathHash 的
 // UpdateCheckWithNote），复用以避免重复查询。
 func (s *noteService) ModifyOrCreate(ctx context.Context, uid int64, params *dto.NoteModifyOrCreateRequest, mtimeCheck bool, existingNote ...*domain.Note) (bool, *dto.NoteDTO, error) {
+	params.Path, params.PathHash = normalizePathAndHash(params.Path, params.PathHash)
+	params.Mtime = util.NormalizeTimestampMillis(params.Mtime)
+	params.Ctime = util.NormalizeTimestampMillis(params.Ctime)
+
 	// Use VaultService.MustGetID to retrieve VaultID
 	// 使用 VaultService.MustGetID 获取 VaultID
 	vaultID, err := s.vaultService.MustGetID(ctx, uid, params.Vault)
@@ -370,10 +380,6 @@ func (s *noteService) ModifyOrCreate(ctx context.Context, uid int64, params *dto
 	}
 
 	key := fmt.Sprintf("modify_or_create_%d_%d_%s", uid, vaultID, params.PathHash)
-	type result struct {
-		isNew bool
-		dto   *dto.NoteDTO
-	}
 
 	// Per-key mutex instead of singleflight.Do: singleflight would let a losing
 	// concurrent caller silently skip its own write and reuse another caller's
@@ -392,155 +398,192 @@ func (s *noteService) ModifyOrCreate(ctx context.Context, uid int64, params *dto
 	}
 	defer unlock()
 
-	modifyOrCreate := func() (any, error) {
-		var isNew bool
-		note := preFetchedNote
-		if note == nil {
-			note, _ = s.noteRepo.GetAllByPathHash(ctx, params.PathHash, vaultID, uid)
+	return s.modifyOrCreateLocked(ctx, uid, vaultID, params, mtimeCheck, preFetchedNote)
+}
+
+// modifyOrCreateLocked executes the create/modify logic while the caller already holds s.kmu for (uid, vaultID, params.PathHash).
+// modifyOrCreateLocked 在调用方已持有 s.kmu 锁的情况下执行笔记创建或更新逻辑，供 ModifyOrCreate 及读-改-写方法复用。
+func (s *noteService) modifyOrCreateLocked(ctx context.Context, uid, vaultID int64, params *dto.NoteModifyOrCreateRequest, mtimeCheck bool, preFetchedNote *domain.Note) (bool, *dto.NoteDTO, error) {
+	var isNew bool
+	note := preFetchedNote
+	if note == nil {
+		var lookupErr error
+		note, lookupErr = s.noteRepo.GetAllByPathHash(ctx, params.PathHash, vaultID, uid)
+		if note == nil && lookupErr != nil && !errors.Is(lookupErr, gorm.ErrRecordNotFound) {
+			// Fallback to metadata lookup so ghost notes with missing content.txt are repaired instead of duplicated
+			note, _ = s.noteRepo.GetMetaByPathHash(ctx, params.PathHash, vaultID, uid, true)
+		}
+	}
+
+	if note != nil {
+		isNew = false
+
+		// Tombstone time arbitration: prevent stale offline clients from resurrecting deleted notes (PR #480).
+		// 软删墓碑时间仲裁：拒绝陈旧客户端复活已删除笔记，返回已删除 DTO 供 WS 收敛（PR #480）。
+		if mtimeCheck && note.Action == domain.NoteActionDelete && isStaleOverTombstone(params.Mtime, params.Ctime, note.UpdatedTimestamp) {
+			return false, s.domainToDTO(note), nil
 		}
 
-		if note != nil {
-			isNew = false
+		// If createOnly is set and note exists (not deleted), return error
+		if note.Action != domain.NoteActionDelete && params.CreateOnly {
+			return false, nil, code.ErrorNoteExist
+		}
 
-			// If createOnly is set and note exists (not deleted), return error
-			if note.Action != domain.NoteActionDelete && params.CreateOnly {
-				return nil, code.ErrorNoteExist
-			}
+		// Check if content is consistent, excluding notes marked as deleted (#504, PR #513)
+		// 内容与 mtime 均一致时返回现有 DTO（不再返回 nil 导致调用方空指针 panic）
+		if mtimeCheck && note.Action != domain.NoteActionDelete && note.Mtime == params.Mtime && note.ContentHash == params.ContentHash {
+			return isNew, s.domainToDTO(note), nil
+		}
 
-			// Check if content is consistent, excluding notes marked as deleted
-			if mtimeCheck && note.Action != domain.NoteActionDelete && note.Mtime == params.Mtime && note.ContentHash == params.ContentHash {
-				return &result{isNew: isNew, dto: nil}, nil
-			}
-			// If content is consistent but modification time is different, only update modification time
-			// 检查内容是否一致但修改时间不同，则只更新修改时间
-			if mtimeCheck && note.Mtime < params.Mtime && note.ContentHash == params.ContentHash {
-				err := s.noteRepo.UpdateActionMtime(ctx, domain.NoteActionModify, params.Mtime, note.ID, uid)
-				if err != nil {
-					return nil, code.ErrorDBQuery.WithDetails(err.Error())
-				}
-				note.Mtime = params.Mtime
-				// Log mtime-only update // 记录仅 mtime 变更日志
-				if s.syncLogService != nil {
-					s.syncLogService.Log(uid, vaultID, domain.SyncLogTypeNote, domain.SyncLogActionModify, "mtime", note.Path, note.PathHash, s.clientType, s.clientName, s.clientVer, note.Size)
-				}
-				return &result{isNew: isNew, dto: s.domainToDTO(note)}, nil
-			}
-
-			// Set action // 设置 action
-			var action domain.NoteAction
-			if note.Action == domain.NoteActionDelete {
-				action = domain.NoteActionCreate
-			} else {
-				action = domain.NoteActionModify
-			}
-
-			// Update note // 更新笔记
-			note.VaultID = vaultID
-			note.Path = params.Path
-			note.PathHash = params.PathHash
-			note.Content = params.Content
-			note.ContentHash = params.ContentHash
-			note.ClientName = s.clientName
-			note.ClientType = s.clientType
-			note.ClientVersion = s.clientVer
-			note.Size = int64(len(params.Content))
-			note.Mtime = params.Mtime
-			note.Ctime = params.Ctime
-			note.Action = action
-			note.Rename = 0
-			note.Version++ // Increment version on content change // 内容变更时递增版本号
-
-			updated, err := s.noteRepo.Update(ctx, note, uid)
+		// If content is consistent but modification time is different, only update modification time (excluding deleted notes)
+		// 检查内容是否一致但修改时间不同，则只更新修改时间（排除已删除笔记）
+		if mtimeCheck && note.Action != domain.NoteActionDelete && note.Mtime < params.Mtime && note.ContentHash == params.ContentHash {
+			err := s.noteRepo.UpdateActionMtime(ctx, domain.NoteActionModify, params.Mtime, note.ID, uid)
 			if err != nil {
-				return nil, code.ErrorDBQuery.WithDetails(err.Error())
+				return false, nil, code.ErrorDBQuery.WithDetails(err.Error())
 			}
-
-			// Log content modify // 记录内容变更日志
+			note.Action = domain.NoteActionModify
+			note.Mtime = params.Mtime
+			// Log mtime-only update // 记录仅 mtime 变更日志
 			if s.syncLogService != nil {
-				s.syncLogService.Log(uid, vaultID, domain.SyncLogTypeNote, domain.SyncLogActionModify, "content,mtime", updated.Path, updated.PathHash, s.clientType, s.clientName, s.clientVer, updated.Size)
+				s.syncLogService.Log(uid, vaultID, domain.SyncLogTypeNote, domain.SyncLogActionModify, "mtime", note.Path, note.PathHash, s.clientType, s.clientName, s.clientVer, note.Size)
 			}
-
-			go s.folderService.SyncResourceFID(context.Background(), uid, vaultID, []int64{updated.ID}, nil)
-			go s.CountSizeSum(context.Background(), vaultID, uid)
-			go s.UpdateNoteLinks(context.Background(), updated.ID, params.Content, vaultID, uid)
-			NoteHistoryDelayPush(updated.ID, uid)
-
-			if s.backupService != nil {
-				go s.backupService.NotifyUpdated(uid)
-			}
-			if s.gitSyncService != nil {
-				go s.gitSyncService.NotifyUpdated(uid, vaultID)
-			}
-
-			return &result{isNew: isNew, dto: s.domainToDTO(updated)}, nil
+			return isNew, s.domainToDTO(note), nil
 		}
 
-		// Create new note // 创建新笔记
-		isNew = true
-		newNote := &domain.Note{
-			VaultID:       vaultID,
-			Path:          params.Path,
-			PathHash:      params.PathHash,
-			Content:       params.Content,
-			ContentHash:   params.ContentHash,
-			ClientName:    s.clientName,
-			ClientType:    s.clientType,
-			ClientVersion: s.clientVer,
-			Size:          int64(len(params.Content)),
-			Mtime:         params.Mtime,
-			Ctime:         params.Ctime,
-			Action:        domain.NoteActionCreate,
+		// Set action // 设置 action
+		var action domain.NoteAction
+		if note.Action == domain.NoteActionDelete {
+			action = domain.NoteActionCreate
+		} else {
+			action = domain.NoteActionModify
 		}
 
-		created, err := s.noteRepo.Create(ctx, newNote, uid)
+		// Update note // 更新笔记
+		note.VaultID = vaultID
+		note.Path = params.Path
+		note.PathHash = params.PathHash
+		note.Content = params.Content
+		note.ContentHash = params.ContentHash
+		note.ClientName = s.clientName
+		note.ClientType = s.clientType
+		note.ClientVersion = s.clientVer
+		note.Size = int64(len(params.Content))
+		note.Mtime = params.Mtime
+		note.Ctime = params.Ctime
+		note.Action = action
+		note.Rename = 0
+		note.Version++ // Increment version on content change // 内容变更时递增版本号
+
+		updated, err := s.noteRepo.Update(ctx, note, uid)
 		if err != nil {
-			return nil, code.ErrorDBQuery.WithDetails(err.Error())
+			return false, nil, code.ErrorDBQuery.WithDetails(err.Error())
 		}
 
-		// Log create // 记录新建日志
+		// Log content modify // 记录内容变更日志
 		if s.syncLogService != nil {
-			s.syncLogService.Log(uid, vaultID, domain.SyncLogTypeNote, domain.SyncLogActionCreate, "", created.Path, created.PathHash, s.clientType, s.clientName, s.clientVer, created.Size)
+			s.syncLogService.Log(uid, vaultID, domain.SyncLogTypeNote, domain.SyncLogActionModify, "content,mtime", updated.Path, updated.PathHash, s.clientType, s.clientName, s.clientVer, updated.Size)
 		}
 
-		go s.folderService.SyncResourceFID(context.Background(), uid, vaultID, []int64{created.ID}, nil)
+		if s.folderService != nil {
+			go s.folderService.SyncResourceFID(context.Background(), uid, vaultID, []int64{updated.ID}, nil)
+		}
 		go s.CountSizeSum(context.Background(), vaultID, uid)
-		go s.UpdateNoteLinks(context.Background(), created.ID, params.Content, vaultID, uid)
-		NoteHistoryDelayPush(created.ID, uid)
+		go s.UpdateNoteLinks(context.Background(), updated.ID, params.Content, vaultID, uid)
+		NoteHistoryDelayPush(updated.ID, uid)
+
 		if s.backupService != nil {
 			go s.backupService.NotifyUpdated(uid)
 		}
-
 		if s.gitSyncService != nil {
 			go s.gitSyncService.NotifyUpdated(uid, vaultID)
 		}
 
-		return &result{isNew: isNew, dto: s.domainToDTO(created)}, nil
+		return isNew, s.domainToDTO(updated), nil
 	}
 
-	val, err := modifyOrCreate()
+	// Create new note // 创建新笔记
+	isNew = true
+	newNote := &domain.Note{
+		VaultID:       vaultID,
+		Path:          params.Path,
+		PathHash:      params.PathHash,
+		Content:       params.Content,
+		ContentHash:   params.ContentHash,
+		ClientName:    s.clientName,
+		ClientType:    s.clientType,
+		ClientVersion: s.clientVer,
+		Size:          int64(len(params.Content)),
+		Mtime:         params.Mtime,
+		Ctime:         params.Ctime,
+		Action:        domain.NoteActionCreate,
+	}
+
+	created, err := s.noteRepo.Create(ctx, newNote, uid)
 	if err != nil {
-		return false, nil, err
+		return false, nil, code.ErrorDBQuery.WithDetails(err.Error())
 	}
 
-	res := val.(*result)
-	return res.isNew, res.dto, nil
+	// Log create // 记录新建日志
+	if s.syncLogService != nil {
+		s.syncLogService.Log(uid, vaultID, domain.SyncLogTypeNote, domain.SyncLogActionCreate, "", created.Path, created.PathHash, s.clientType, s.clientName, s.clientVer, created.Size)
+	}
+
+	if s.folderService != nil {
+		go s.folderService.SyncResourceFID(context.Background(), uid, vaultID, []int64{created.ID}, nil)
+	}
+	go s.CountSizeSum(context.Background(), vaultID, uid)
+	go s.UpdateNoteLinks(context.Background(), created.ID, params.Content, vaultID, uid)
+	NoteHistoryDelayPush(created.ID, uid)
+	if s.backupService != nil {
+		go s.backupService.NotifyUpdated(uid)
+	}
+	if s.gitSyncService != nil {
+		go s.gitSyncService.NotifyUpdated(uid, vaultID)
+	}
+
+	return isNew, s.domainToDTO(created), nil
 }
 
-// Delete deletes a note
-// Delete 删除笔记
+// Delete deletes a note idempotently using metadata lookup so ghost notes can also be deleted (#522, PR #478)
+// Delete 使用元数据查询幂等软删除笔记（不因 content.txt 缺失失败，同时清理出链，#522, PR #478）
 func (s *noteService) Delete(ctx context.Context, uid int64, params *dto.NoteDeleteRequest) (*dto.NoteDTO, error) {
+	params.Path, params.PathHash = normalizePathAndHash(params.Path, params.PathHash)
+
 	// Use VaultService.MustGetID to retrieve VaultID // 使用 VaultService.MustGetID 获取 VaultID
 	vaultID, err := s.vaultService.MustGetID(ctx, uid, params.Vault)
 	if err != nil {
 		return nil, err // VaultService 已返回 code.Error
 	}
 
-	note, err := s.noteRepo.GetByPathHashIncludeRecycle(ctx, params.PathHash, vaultID, uid, false)
+	key := fmt.Sprintf("modify_or_create_%d_%d_%s", uid, vaultID, params.PathHash)
+	unlock := s.kmu.Lock(key)
+	defer unlock()
+
+	note, err := s.noteRepo.GetMetaByPathHash(ctx, params.PathHash, vaultID, uid, true)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, code.ErrorNoteNotFound
+			// Idempotent delete: already absent on server // 幂等删除：服务端已不存在该记录
+			return &dto.NoteDTO{
+				Action:           string(domain.NoteActionDelete),
+				Path:             params.Path,
+				PathHash:         params.PathHash,
+				UpdatedTimestamp: timex.Now().UnixMilli(),
+			}, nil
 		}
 		return nil, code.ErrorDBQuery.WithDetails(err.Error())
+	}
+	if note == nil {
+		return &dto.NoteDTO{
+			Action:           string(domain.NoteActionDelete),
+			Path:             params.Path,
+			PathHash:         params.PathHash,
+			UpdatedTimestamp: timex.Now().UnixMilli(),
+		}, nil
+	}
+	if note.Action == domain.NoteActionDelete {
+		// Idempotent delete: already soft-deleted // 幂等删除：已处于软删除状态
+		return s.domainToDTO(note), nil
 	}
 
 	// Update to deleted status // 更新为删除状态
@@ -556,13 +599,27 @@ func (s *noteService) Delete(ctx context.Context, uid int64, params *dto.NoteDel
 	}
 
 	// If note has active share, automatically revoke (to prevent count residue) // 若笔记有 active 分享，自动撤销（防止计数残留）
-	if err := s.shareRepo.UpdateStatusByRes(ctx, uid, "note", note.ID, domain.UserShareStatusRevoked); err != nil {
-		zap.L().Warn("Failed to revoke share on note deletion",
-			zap.Int64("uid", uid),
-			zap.Int64("noteId", note.ID),
-			zap.String("pathHash", params.PathHash),
-			zap.Error(err),
-		)
+	if s.shareRepo != nil {
+		if err := s.shareRepo.UpdateStatusByRes(ctx, uid, "note", note.ID, domain.UserShareStatusRevoked); err != nil {
+			zap.L().Warn("Failed to revoke share on note deletion",
+				zap.Int64("uid", uid),
+				zap.Int64("noteId", note.ID),
+				zap.String("pathHash", params.PathHash),
+				zap.Error(err),
+			)
+		}
+	}
+
+	// Clean up outlinks for the deleted note // 清理已删除笔记的出链记录
+	if s.noteLinkRepo != nil {
+		if err := s.noteLinkRepo.DeleteBySourceNoteID(ctx, note.ID, uid); err != nil {
+			zap.L().Warn("Failed to delete note links on note deletion",
+				zap.Int64("uid", uid),
+				zap.Int64("noteId", note.ID),
+				zap.String("pathHash", params.PathHash),
+				zap.Error(err),
+			)
+		}
 	}
 
 	// Log soft delete // 记录软删除日志
@@ -588,6 +645,8 @@ func (s *noteService) Delete(ctx context.Context, uid int64, params *dto.NoteDel
 // Restore restores a note (from recycle bin)
 // Restore 恢复笔记（从回收站恢复）
 func (s *noteService) Restore(ctx context.Context, uid int64, params *dto.NoteRestoreRequest) (*dto.NoteDTO, error) {
+	params.Path, params.PathHash = normalizePathAndHash(params.Path, params.PathHash)
+
 	// Use VaultService.MustGetID to retrieve VaultID // 使用 VaultService.MustGetID 获取 VaultID
 	vaultID, err := s.vaultService.MustGetID(ctx, uid, params.Vault)
 	if err != nil {
@@ -633,7 +692,9 @@ func (s *noteService) Restore(ctx context.Context, uid int64, params *dto.NoteRe
 		return nil, code.ErrorDBQuery.WithDetails(err.Error())
 	}
 
-	go s.folderService.SyncResourceFID(context.Background(), uid, vaultID, []int64{updated.ID}, nil)
+	if s.folderService != nil {
+		go s.folderService.SyncResourceFID(context.Background(), uid, vaultID, []int64{updated.ID}, nil)
+	}
 	go s.CountSizeSum(context.Background(), vaultID, uid)
 	go s.UpdateNoteLinks(context.Background(), updated.ID, updated.Content, vaultID, uid)
 
@@ -656,114 +717,127 @@ func (s *noteService) Rename(ctx context.Context, uid int64, params *dto.NoteRen
 		return nil, nil, err
 	}
 
-	newPath := strings.Trim(params.Path, "/")
-	newPathHash := params.PathHash
-	if newPathHash == "" {
-		newPathHash = util.EncodeHash32(newPath)
+	newPath, newPathHash := normalizePathAndHash(params.Path, params.PathHash)
+	oldPath, oldPathHash := normalizePathAndHash(params.OldPath, params.OldPathHash)
+	if newPath == "" || oldPath == "" {
+		return nil, nil, code.ErrorInvalidParams.WithDetails("path and oldPath are required")
 	}
 
-	key := fmt.Sprintf("rename_%d_%d_%s_%s", uid, vaultID, params.OldPathHash, newPathHash)
-	type result struct {
-		oldNote *dto.NoteDTO
-		newNote *dto.NoteDTO
+	// Share the same keyedmutex namespace as ModifyOrCreate and lock in lexicographical order
+	// 与 ModifyOrCreate 共享同一按 key 互斥锁命名空间，并按字典序锁定新旧 pathHash
+	oldKey := fmt.Sprintf("modify_or_create_%d_%d_%s", uid, vaultID, oldPathHash)
+	newKey := fmt.Sprintf("modify_or_create_%d_%d_%s", uid, vaultID, newPathHash)
+	unlock := lockTwoKeys(s.kmu, oldKey, newKey)
+	defer unlock()
+
+	// 1. Check if target path has valid note
+	// 1. 判断目标路径是否存在有效笔记
+	existNote, _ := s.noteRepo.GetAllByPathHash(ctx, newPathHash, vaultID, uid)
+	if existNote != nil && existNote.Action != domain.NoteActionDelete {
+		return nil, nil, code.ErrorNoteExist
 	}
 
-	val, err, _ := s.sf.Do(key, func() (any, error) {
-		// 1. Check if target path has valid note
-		// 1. 判断目标路径是否存在有效笔记
-		existNote, _ := s.noteRepo.GetAllByPathHash(ctx, newPathHash, vaultID, uid)
-		if existNote != nil && existNote.Action != domain.NoteActionDelete {
-			return nil, code.ErrorNoteExist
+	// 2. Get old note
+	// 2. 获取旧笔记
+	n, err := s.noteRepo.GetByPathHash(ctx, oldPathHash, vaultID, uid)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil, code.ErrorNoteNotFound
 		}
+		return nil, nil, code.ErrorDBQuery.WithDetails(err.Error())
+	}
 
-		oldPath := strings.Trim(params.OldPath, "/")
-		oldPathHash := params.OldPathHash
-		if oldPathHash == "" {
-			oldPathHash = util.EncodeHash32(oldPath)
+	// 3. Mark old note as deleted with rename flag
+	// 3. 标记旧笔记删除并带上重命名标志
+	n.Action = domain.NoteActionDelete
+	n.Rename = 1
+	n.ClientName = s.clientName
+	n.ClientType = s.clientType
+	n.ClientVersion = s.clientVer
+	n.UpdatedTimestamp = timex.Now().UnixMilli()
+	oldNote, err := s.noteRepo.Update(ctx, n, uid)
+	if err != nil {
+		return nil, nil, code.ErrorDBQuery.WithDetails(err.Error())
+	}
+
+	// 4. New or reuse note record (explicitly set Size and Ctime in both branches, PR #511)
+	// 4. 新建或复用笔记记录（新建与复用分支均显式赋值 Size 和 Ctime，PR #511）
+	newPathDir := ""
+	if idx := strings.LastIndex(newPath, "/"); idx >= 0 {
+		newPathDir = newPath[:idx]
+	}
+	var targetFID int64
+	if s.folderService != nil {
+		targetFID, _ = s.folderService.EnsurePathFID(ctx, uid, vaultID, newPathDir)
+	}
+	noteSize := int64(len(n.Content))
+
+	var newNoteCreated *domain.Note
+	if existNote != nil {
+		// Reuse deleted record // 复用已删除的记录
+		existNote.Action = domain.NoteActionCreate
+		existNote.Rename = 0 // Reset rename flag to ensure correct note count statistics
+		existNote.Path = newPath
+		existNote.PathHash = newPathHash
+		existNote.FID = targetFID
+		existNote.Content = n.Content
+		existNote.ContentHash = n.ContentHash
+		existNote.Size = noteSize
+		existNote.Version = n.Version
+		existNote.Ctime = n.Ctime // Preserve original ctime // 保留原始创建时间
+		existNote.Mtime = n.Mtime // Preserve original mtime // 保留原始修改时间
+		existNote.ClientName = s.clientName
+		existNote.ClientType = s.clientType
+		existNote.ClientVersion = s.clientVer
+		existNote.UpdatedTimestamp = timex.Now().UnixMilli()
+		newNoteCreated, err = s.noteRepo.Update(ctx, existNote, uid)
+	} else {
+		// Create new record // 创建新记录
+		newNote := &domain.Note{
+			VaultID:          vaultID,
+			Action:           domain.NoteActionCreate,
+			Path:             newPath,
+			PathHash:         newPathHash,
+			FID:              targetFID,
+			Size:             noteSize,
+			Ctime:            n.Ctime,
+			Mtime:            n.Mtime, // Preserve original mtime // 保留原始修改时间
+			ClientName:       s.clientName,
+			ClientType:       s.clientType,
+			ClientVersion:    s.clientVer,
+			UpdatedTimestamp: timex.Now().UnixMilli(),
+			Content:          n.Content,
+			ContentHash:      n.ContentHash,
+			Version:          n.Version,
 		}
+		newNoteCreated, err = s.noteRepo.Create(ctx, newNote, uid)
+	}
 
-		// 2. Get old note
-		// 2. 获取旧笔记
-		n, err := s.noteRepo.GetByPathHash(ctx, oldPathHash, vaultID, uid)
-		if err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return nil, code.ErrorNoteNotFound
-			}
-			return nil, code.ErrorDBQuery.WithDetails(err.Error())
+	if err != nil {
+		return nil, nil, code.ErrorDBQuery.WithDetails(err.Error())
+	}
+
+	// Log rename // 记录重命名日志
+	if s.syncLogService != nil {
+		s.syncLogService.Log(uid, vaultID, domain.SyncLogTypeNote, domain.SyncLogActionRename, "path", newNoteCreated.Path, newNoteCreated.PathHash, s.clientType, s.clientName, s.clientVer, newNoteCreated.Size)
+	}
+
+	// Migrate ownership before releasing either path. A recreate can reuse the old row ID.
+	// 旧路径重建会复用旧 ID。释放两把路径锁前先完成出链清理和记录归属迁移。
+	migrateCtx := context.WithoutCancel(ctx)
+	if s.noteLinkRepo != nil {
+		if err := s.noteLinkRepo.DeleteBySourceNoteID(migrateCtx, n.ID, uid); err != nil {
+			zap.L().Warn("Rename: failed to clear old note links", zap.Int64("noteID", n.ID), zap.Error(err))
 		}
+	}
+	if err := s.migrateRenamedNote(migrateCtx, n, newNoteCreated, uid); err != nil {
+		zap.L().Warn("Rename: failed to migrate note records", zap.Int64("noteID", n.ID), zap.Error(err))
+	}
 
-		// 3. Mark old note as deleted with rename flag
-		// 3. 标记旧笔记删除并带上重命名标志
-		n.Action = domain.NoteActionDelete
-		n.Rename = 1
-		n.ClientName = s.clientName
-		n.ClientType = s.clientType
-		n.ClientVersion = s.clientVer
-		n.UpdatedTimestamp = timex.Now().UnixMilli()
-		oldNote, err := s.noteRepo.Update(ctx, n, uid)
-		if err != nil {
-			return nil, code.ErrorDBQuery.WithDetails(err.Error())
-		}
+	oldDTO := s.domainToDTO(oldNote)
+	newDTO := s.domainToDTO(newNoteCreated)
 
-		// 4. New or reuse note record
-		// 4. 新建或复用笔记记录
-		var newNoteCreated *domain.Note
-		if existNote != nil {
-			// Reuse deleted record // 复用已删除的记录
-			existNote.Action = domain.NoteActionCreate
-			existNote.Rename = 0 // Reset rename flag to ensure correct note count statistics
-			existNote.Path = newPath
-			existNote.PathHash = newPathHash
-			newPathDir := ""
-			if idx := strings.LastIndex(newPath, "/"); idx >= 0 {
-				newPathDir = newPath[:idx]
-			}
-			existNote.FID, _ = s.folderService.EnsurePathFID(ctx, uid, vaultID, newPathDir)
-			existNote.Content = n.Content
-			existNote.ContentHash = n.ContentHash
-			existNote.Version = n.Version
-			existNote.Mtime = n.Mtime // Preserve original mtime // 保留原始修改时间
-			existNote.ClientName = s.clientName
-			existNote.ClientType = s.clientType
-			existNote.ClientVersion = s.clientVer
-			existNote.UpdatedTimestamp = timex.Now().UnixMilli()
-			newNoteCreated, err = s.noteRepo.Update(ctx, existNote, uid)
-		} else {
-			// Create new record // 创建新记录
-			newNote := &domain.Note{
-				VaultID:          vaultID,
-				Action:           domain.NoteActionCreate,
-				Path:             newPath,
-				PathHash:         newPathHash,
-				FID:              n.FID,
-				Ctime:            n.Ctime,
-				Mtime:            n.Mtime, // Preserve original mtime // 保留原始修改时间
-				ClientName:       s.clientName,
-				ClientType:       s.clientType,
-				ClientVersion:    s.clientVer,
-				UpdatedTimestamp: timex.Now().UnixMilli(),
-				Content:          n.Content,
-				ContentHash:      n.ContentHash,
-				Version:          n.Version,
-			}
-			newPathDir := ""
-			if idx := strings.LastIndex(newPath, "/"); idx >= 0 {
-				newPathDir = newPath[:idx]
-			}
-			// Ensure FID is correct // 确保 FID 正确
-			newNote.FID, _ = s.folderService.EnsurePathFID(ctx, uid, vaultID, newPathDir)
-			newNoteCreated, err = s.noteRepo.Create(ctx, newNote, uid)
-		}
-
-		if err != nil {
-			return nil, code.ErrorDBQuery.WithDetails(err.Error())
-		}
-
-		// Log rename // 记录重命名日志
-		if s.syncLogService != nil {
-			s.syncLogService.Log(uid, vaultID, domain.SyncLogTypeNote, domain.SyncLogActionRename, "path", newNoteCreated.Path, newNoteCreated.PathHash, s.clientType, s.clientName, s.clientVer, newNoteCreated.Size)
-		}
-
+	if s.folderService != nil {
 		go s.folderService.SyncResourceFID(context.Background(), uid, vaultID, []int64{newNoteCreated.ID}, nil)
 		if err := s.folderService.CleanupEmptyAncestors(ctx, uid, vaultID, oldPath); err != nil {
 			zap.L().Warn("noteService.Rename: cleanup empty ancestor folders failed",
@@ -773,23 +847,15 @@ func (s *noteService) Rename(ctx context.Context, uid int64, params *dto.NoteRen
 				zap.Error(err),
 			)
 		}
-		go s.Migrate(context.Background(), n.ID, newNoteCreated.ID, uid)
-		if s.backupService != nil {
-			go s.backupService.NotifyUpdated(uid)
-		}
-		if s.gitSyncService != nil {
-			go s.gitSyncService.NotifyUpdated(uid, vaultID)
-		}
-
-		return &result{oldNote: s.domainToDTO(oldNote), newNote: s.domainToDTO(newNoteCreated)}, nil
-	})
-
-	if err != nil {
-		return nil, nil, err
+	}
+	if s.backupService != nil {
+		go s.backupService.NotifyUpdated(uid)
+	}
+	if s.gitSyncService != nil {
+		go s.gitSyncService.NotifyUpdated(uid, vaultID)
 	}
 
-	res := val.(*result)
-	return res.oldNote, res.newNote, nil
+	return oldDTO, newDTO, nil
 }
 
 // List retrieves note list
@@ -813,7 +879,12 @@ func (s *noteService) List(ctx context.Context, uid int64, params *dto.NoteListR
 		}
 	}
 
-	notes, err := s.noteRepo.List(ctx, vaultID, pager.Page, pager.PageSize, uid, params.Keyword, params.IsRecycle, params.SearchMode, params.SearchContent, params.SortBy, params.SortOrder, paths)
+	var notes []*domain.Note
+	if len(paths) > 0 {
+		notes, err = s.noteRepo.List(ctx, vaultID, pager.Page, pager.PageSize, uid, params.Keyword, params.IsRecycle, params.SearchMode, params.SearchContent, params.SortBy, params.SortOrder, paths)
+	} else {
+		notes, err = s.noteRepo.ListMeta(ctx, vaultID, pager.Page, pager.PageSize, uid, params.Keyword, params.IsRecycle, params.SearchMode, params.SearchContent, params.SortBy, params.SortOrder)
+	}
 	if err != nil {
 		return nil, 0, code.ErrorDBQuery.WithDetails(err.Error())
 	}
@@ -964,10 +1035,10 @@ func (s *noteService) CleanupByTime(ctx context.Context, cutoffTime int64) error
 	return s.noteRepo.DeletePhysicalByTimeAll(ctx, cutoffTime)
 }
 
-// ListNeedSnapshot retrieves notes that need snapshot
-// ListNeedSnapshot 获取需要快照的笔记
+// ListNeedSnapshot retrieves notes that need snapshot (metadata-only to avoid ghost note failures)
+// ListNeedSnapshot 获取需要快照的笔记（仅读取元数据，避免单条幽灵笔记阻断整库快照扫描）
 func (s *noteService) ListNeedSnapshot(ctx context.Context, uid int64) ([]*dto.NoteDTO, error) {
-	list, err := s.noteRepo.ListContentUnchanged(ctx, uid)
+	list, err := s.noteRepo.ListContentUnchangedMeta(ctx, uid)
 	if err != nil {
 		return nil, code.ErrorDBQuery.WithDetails(err.Error())
 	}
@@ -979,37 +1050,56 @@ func (s *noteService) ListNeedSnapshot(ctx context.Context, uid int64) ([]*dto.N
 	return result, nil
 }
 
-// Migrate migrates note history records
-// Migrate 迁移笔记历史记录
+// Migrate migrates note history, share, and link records from oldNoteID to newNoteID
+// Migrate 迁移笔记历史、分享与出链记录
 func (s *noteService) Migrate(ctx context.Context, oldNoteID, newNoteID int64, uid int64) error {
-	// Get old note information
-	// Get old note information
-	// 获取旧笔记信息
+	// A queued migration may arrive after one of the path IDs has been reused.
+	// 延迟任务可能在旧路径已经重建后才到达。先取路径锁，再复查源记录。
+	source, err := s.noteRepo.GetMetaByID(ctx, oldNoteID, uid)
+	if err != nil {
+		return code.ErrorDBQuery.WithDetails(err.Error())
+	}
+	if source.Action != domain.NoteActionDelete || source.Rename != 1 {
+		return nil
+	}
+	target, err := s.noteRepo.GetMetaByID(ctx, newNoteID, uid)
+	if err != nil {
+		return code.ErrorDBQuery.WithDetails(err.Error())
+	}
+	unlock := lockTwoKeys(s.kmu,
+		fmt.Sprintf("modify_or_create_%d_%d_%s", uid, source.VaultID, source.PathHash),
+		fmt.Sprintf("modify_or_create_%d_%d_%s", uid, target.VaultID, target.PathHash))
+	defer unlock()
 	oldNote, err := s.noteRepo.GetByID(ctx, oldNoteID, uid)
 	if err != nil {
 		return code.ErrorDBQuery.WithDetails(err.Error())
 	}
+	if oldNote.Action != domain.NoteActionDelete || oldNote.Rename != 1 || oldNote.UpdatedTimestamp != source.UpdatedTimestamp {
+		return nil
+	}
+	newNote, err := s.noteRepo.GetMetaByID(ctx, newNoteID, uid)
+	if err != nil {
+		return code.ErrorDBQuery.WithDetails(err.Error())
+	}
+	if newNote.Action == domain.NoteActionDelete {
+		return nil
+	}
+	return s.migrateRenamedNote(ctx, oldNote, newNote, uid)
+}
+
+func (s *noteService) migrateRenamedNote(ctx context.Context, oldNote, newNote *domain.Note, uid int64) error {
+	oldNoteID, newNoteID := oldNote.ID, newNote.ID
+	// Preserve new note's incremented Version if it was already updated concurrently (#360)
+	// 若新笔记已被并发递增 Version，保留较大版本号，绝不用旧 Version 回退覆盖（#360）
+	targetVersion := max(oldNote.Version, newNote.Version)
 
 	// Migrate ContentLastSnapshot and Version from old note to new note
-	// Migrate ContentLastSnapshot and Version from old note to new note
-	// 将旧笔记的 ContentLastSnapshot 和 Version 迁移到新笔记
-	err = s.noteRepo.UpdateSnapshot(ctx, oldNote.ContentLastSnapshot, oldNote.ContentLastSnapshotHash, oldNote.Version, newNoteID, uid)
+	// 将旧笔记的 ContentLastSnapshot 和合理 Version 迁移到新笔记
+	err := s.noteRepo.UpdateSnapshot(ctx, oldNote.ContentLastSnapshot, oldNote.ContentLastSnapshotHash, targetVersion, newNoteID, uid)
 	if err != nil {
 		return code.ErrorDBQuery.WithDetails(err.Error())
 	}
 
-	// Mark old note as deleted, and mark as rename deleted
-	// Mark old note as deleted, and mark as rename deleted
-	// 标记删除旧笔记，并标记是 rename 删除的笔记
-	oldNote.Action = domain.NoteActionDelete
-	oldNote.Rename = 1
-
-	err = s.noteRepo.UpdateDelete(ctx, oldNote, uid)
-	if err != nil {
-		return code.ErrorDBQuery.WithDetails(err.Error())
-	}
-
-	// Migrate share records: update res_id and resources from old note ID to new note ID
 	// Migrate share records: update res_id and resources from old note ID to new note ID
 	// 迁移分享记录：将旧笔记 ID 的分享指向新笔记 ID
 	if s.shareRepo != nil {
@@ -1024,9 +1114,7 @@ func (s *noteService) Migrate(ctx context.Context, oldNoteID, newNoteID int64, u
 	}
 
 	// Migrate note history records: point all history versions of the old note ID to the new note ID
-	// Migrate note history records: point all history versions of the old note ID to the new note ID
 	// 迁移笔记历史记录：将旧笔记 ID 下的所有历史版本指向新笔记 ID
-	// （重命名前作者漏掉此迁移，导致重命名后历史版本丢失——回归修复）
 	if s.historyRepo != nil {
 		if err := s.historyRepo.Migrate(ctx, oldNoteID, newNoteID, uid); err != nil {
 			zap.L().Warn("Migrate: failed to migrate note history records",
@@ -1035,6 +1123,12 @@ func (s *noteService) Migrate(ctx context.Context, oldNoteID, newNoteID int64, u
 				zap.Int64("newNoteID", newNoteID),
 				zap.Error(err))
 		}
+	}
+
+	// Only rebuild target links when its content still matches the renamed note.
+	// 仅在目标正文未变更时重建其出链，禁止再次清理源记录。
+	if newNote.ContentHash == "" || newNote.ContentHash == oldNote.ContentHash {
+		s.UpdateNoteLinks(ctx, newNoteID, oldNote.Content, oldNote.VaultID, uid)
 	}
 
 	go s.CountSizeSum(context.Background(), oldNote.VaultID, uid)
@@ -1056,16 +1150,19 @@ func (s *noteService) Sync(ctx context.Context, uid int64, params *dto.NoteSyncR
 	return s.ListByLastTime(ctx, uid, params)
 }
 
-// PatchFrontmatter patches note frontmatter with updates and removes specified keys
+// PatchFrontmatter patches note frontmatter with updates and removes specified keys while preserving order, comments, and line endings (#518)
+// PatchFrontmatter 保序、保注释、保换行符更新/删除笔记 Frontmatter；无实质变更时短路返回不写盘（#518）
 func (s *noteService) PatchFrontmatter(ctx context.Context, uid int64, params *dto.NotePatchFrontmatterRequest) (*dto.NoteDTO, error) {
+	params.Path, params.PathHash = normalizePathAndHash(params.Path, params.PathHash)
+
 	vaultID, err := s.vaultService.MustGetID(ctx, uid, params.Vault)
 	if err != nil {
 		return nil, err
 	}
 
-	if params.PathHash == "" {
-		params.PathHash = util.EncodeHash32(params.Path)
-	}
+	key := fmt.Sprintf("modify_or_create_%d_%d_%s", uid, vaultID, params.PathHash)
+	unlock := s.kmu.Lock(key)
+	defer unlock()
 
 	note, err := s.noteRepo.GetByPathHash(ctx, params.PathHash, vaultID, uid)
 	if err != nil {
@@ -1075,19 +1172,14 @@ func (s *noteService) PatchFrontmatter(ctx context.Context, uid int64, params *d
 		return nil, code.ErrorDBQuery.WithDetails(err.Error())
 	}
 
-	// Parse existing frontmatter
-	existingYaml, body, _ := util.ParseFrontmatter(note.Content)
-	if existingYaml == nil {
-		existingYaml = make(map[string]interface{})
+	newContent, changed, err := util.PatchFrontmatterPreserving(note.Content, params.Updates, params.Remove)
+	if err != nil {
+		return nil, code.ErrorInvalidParams.WithDetails(err.Error())
+	}
+	if !changed {
+		return s.domainToDTO(note), nil
 	}
 
-	// Merge updates
-	newYaml := util.MergeFrontmatter(existingYaml, params.Updates, params.Remove)
-
-	// Reconstruct content
-	newContent := util.ReconstructContent(newYaml, body)
-
-	// Save via ModifyOrCreate
 	modifyParams := &dto.NoteModifyOrCreateRequest{
 		Vault:       params.Vault,
 		Path:        params.Path,
@@ -1098,21 +1190,23 @@ func (s *noteService) PatchFrontmatter(ctx context.Context, uid int64, params *d
 		Ctime:       note.Ctime,
 	}
 
-	_, result, err := s.ModifyOrCreate(ctx, uid, modifyParams, false)
+	_, result, err := s.modifyOrCreateLocked(ctx, uid, vaultID, modifyParams, false, note)
 	return result, err
 }
 
-// AppendContent appends content to the end of a note
-// AppendContent 在笔记末尾追加内容
+// AppendContent appends content to the end of a note atomically under per-note mutex
+// AppendContent 在单笔记互斥锁保护下向末尾追加内容
 func (s *noteService) AppendContent(ctx context.Context, uid int64, params *dto.NoteAppendRequest) (*dto.NoteDTO, error) {
+	params.Path, params.PathHash = normalizePathAndHash(params.Path, params.PathHash)
+
 	vaultID, err := s.vaultService.MustGetID(ctx, uid, params.Vault)
 	if err != nil {
 		return nil, err
 	}
 
-	if params.PathHash == "" {
-		params.PathHash = util.EncodeHash32(params.Path)
-	}
+	key := fmt.Sprintf("modify_or_create_%d_%d_%s", uid, vaultID, params.PathHash)
+	unlock := s.kmu.Lock(key)
+	defer unlock()
 
 	note, err := s.noteRepo.GetByPathHash(ctx, params.PathHash, vaultID, uid)
 	if err != nil {
@@ -1122,12 +1216,8 @@ func (s *noteService) AppendContent(ctx context.Context, uid int64, params *dto.
 		return nil, code.ErrorDBQuery.WithDetails(err.Error())
 	}
 
-	// Append content
-	// Append content
-	// 追加内容
 	newContent := note.Content + params.Content
 
-	// Save via ModifyOrCreate
 	modifyParams := &dto.NoteModifyOrCreateRequest{
 		Vault:       params.Vault,
 		Path:        params.Path,
@@ -1138,21 +1228,23 @@ func (s *noteService) AppendContent(ctx context.Context, uid int64, params *dto.
 		Ctime:       note.Ctime,
 	}
 
-	_, result, err := s.ModifyOrCreate(ctx, uid, modifyParams, false)
+	_, result, err := s.modifyOrCreateLocked(ctx, uid, vaultID, modifyParams, false, note)
 	return result, err
 }
 
-// PrependContent prepends content to a note (after frontmatter if present)
-// PrependContent 在笔记开头插入内容（如果存在 Frontmatter 则在之后插入）
+// PrependContent prepends content to a note after raw frontmatter without rewriting YAML (#518)
+// PrependContent 在笔记正文开头插入内容，使用 SplitFrontmatterRaw 原样保留 frontmatter 字节（#518）
 func (s *noteService) PrependContent(ctx context.Context, uid int64, params *dto.NotePrependRequest) (*dto.NoteDTO, error) {
+	params.Path, params.PathHash = normalizePathAndHash(params.Path, params.PathHash)
+
 	vaultID, err := s.vaultService.MustGetID(ctx, uid, params.Vault)
 	if err != nil {
 		return nil, err
 	}
 
-	if params.PathHash == "" {
-		params.PathHash = util.EncodeHash32(params.Path)
-	}
+	key := fmt.Sprintf("modify_or_create_%d_%d_%s", uid, vaultID, params.PathHash)
+	unlock := s.kmu.Lock(key)
+	defer unlock()
 
 	note, err := s.noteRepo.GetByPathHash(ctx, params.PathHash, vaultID, uid)
 	if err != nil {
@@ -1162,25 +1254,16 @@ func (s *noteService) PrependContent(ctx context.Context, uid int64, params *dto
 		return nil, code.ErrorDBQuery.WithDetails(err.Error())
 	}
 
-	// Parse frontmatter to preserve it
-	// Parse frontmatter to preserve it
-	// 解析 Frontmatter 以保留它
-	yamlData, body, hasFrontmatter := util.ParseFrontmatter(note.Content)
-
-	// Prepend content to body
-	// Prepend content to body
-	// 在正文开头插入内容
-	newBody := params.Content + body
-
-	// Reconstruct content
+	// Preserve raw frontmatter bytes verbatim (comments, order, line endings, quotes)
+	// 原样保留 frontmatter 字节，绝不反序列化/重写 YAML
+	fmBlock, body, hasFrontmatter := util.SplitFrontmatterRaw(note.Content)
 	var newContent string
 	if hasFrontmatter {
-		newContent = util.ReconstructContent(yamlData, newBody)
+		newContent = fmBlock + params.Content + body
 	} else {
-		newContent = newBody
+		newContent = params.Content + note.Content
 	}
 
-	// Save via ModifyOrCreate
 	modifyParams := &dto.NoteModifyOrCreateRequest{
 		Vault:       params.Vault,
 		Path:        params.Path,
@@ -1191,21 +1274,31 @@ func (s *noteService) PrependContent(ctx context.Context, uid int64, params *dto
 		Ctime:       note.Ctime,
 	}
 
-	_, result, err := s.ModifyOrCreate(ctx, uid, modifyParams, false)
+	_, result, err := s.modifyOrCreateLocked(ctx, uid, vaultID, modifyParams, false, note)
 	return result, err
 }
 
-// ReplaceContent performs find/replace in a note
-// ReplaceContent 在笔记中执行查找/替换
+// ReplaceContent performs find/replace in a note atomically under per-note mutex
+// ReplaceContent 在单笔记互斥锁保护下执行查找/替换
 func (s *noteService) ReplaceContent(ctx context.Context, uid int64, params *dto.NoteReplaceRequest) (*dto.NoteReplaceResponse, error) {
+	params.Path, params.PathHash = normalizePathAndHash(params.Path, params.PathHash)
+
 	vaultID, err := s.vaultService.MustGetID(ctx, uid, params.Vault)
 	if err != nil {
 		return nil, err
 	}
 
-	if params.PathHash == "" {
-		params.PathHash = util.EncodeHash32(params.Path)
+	var compiledRe *regexp.Regexp
+	if params.Regex {
+		compiledRe, err = regexp.Compile(params.Find)
+		if err != nil {
+			return nil, code.ErrorInvalidRegex.WithDetails(err.Error())
+		}
 	}
+
+	key := fmt.Sprintf("modify_or_create_%d_%d_%s", uid, vaultID, params.PathHash)
+	unlock := s.kmu.Lock(key)
+	defer unlock()
 
 	note, err := s.noteRepo.GetByPathHash(ctx, params.PathHash, vaultID, uid)
 	if err != nil {
@@ -1219,24 +1312,13 @@ func (s *noteService) ReplaceContent(ctx context.Context, uid int64, params *dto
 	var newContent string
 
 	if params.Regex {
-		// Regex mode
-		// Regex mode
-		// 正则模式
-		re, err := regexp.Compile(params.Find)
-		if err != nil {
-			return nil, code.ErrorInvalidRegex.WithDetails(err.Error())
-		}
-
-		matches := re.FindAllStringIndex(note.Content, -1)
+		matches := compiledRe.FindAllStringIndex(note.Content, -1)
 		matchCount = len(matches)
 
 		if params.All {
-			newContent = re.ReplaceAllString(note.Content, params.Replace)
+			newContent = compiledRe.ReplaceAllString(note.Content, params.Replace)
 		} else if matchCount > 0 {
-			// Only replace first match
-			// Only replace first match
-			// 仅替换第一个匹配项
-			loc := re.FindStringIndex(note.Content)
+			loc := compiledRe.FindStringIndex(note.Content)
 			if loc != nil {
 				newContent = note.Content[:loc[0]] + params.Replace + note.Content[loc[1]:]
 			}
@@ -1244,9 +1326,6 @@ func (s *noteService) ReplaceContent(ctx context.Context, uid int64, params *dto
 			newContent = note.Content
 		}
 	} else {
-		// Plain text mode
-		// Plain text mode
-		// 纯文本模式
 		matchCount = strings.Count(note.Content, params.Find)
 
 		if params.All {
@@ -1258,16 +1337,10 @@ func (s *noteService) ReplaceContent(ctx context.Context, uid int64, params *dto
 		}
 	}
 
-	// Check if no match found and fail flag is set
-	// Check if no match found and fail flag is set
-	// 检查是否未找到匹配项且设置了失败标志
 	if matchCount == 0 && params.FailIfNoMatch {
 		return nil, code.ErrorNoMatchFound
 	}
 
-	// If no changes, return early
-	// If no changes, return early
-	// 如果没有变化，提前返回
 	if newContent == note.Content {
 		return &dto.NoteReplaceResponse{
 			MatchCount: matchCount,
@@ -1275,7 +1348,6 @@ func (s *noteService) ReplaceContent(ctx context.Context, uid int64, params *dto
 		}, nil
 	}
 
-	// Save via ModifyOrCreate
 	modifyParams := &dto.NoteModifyOrCreateRequest{
 		Vault:       params.Vault,
 		Path:        params.Path,
@@ -1286,7 +1358,7 @@ func (s *noteService) ReplaceContent(ctx context.Context, uid int64, params *dto
 		Ctime:       note.Ctime,
 	}
 
-	_, result, err := s.ModifyOrCreate(ctx, uid, modifyParams, false)
+	_, result, err := s.modifyOrCreateLocked(ctx, uid, vaultID, modifyParams, false, note)
 	if err != nil {
 		return nil, err
 	}
@@ -1342,15 +1414,15 @@ func (s *noteService) RecycleClear(ctx context.Context, uid int64, params *dto.N
 		return err
 	}
 
-	if params.Path != "" && params.PathHash == "" {
-		params.PathHash = util.EncodeHash32(params.Path)
+	if params.Path != "" {
+		params.Path, params.PathHash = normalizePathAndHash(params.Path, params.PathHash)
 	}
 
-	// Capture items to be deleted for detailed logging
-	// 捕获待删除的项目以便进行详细日志记录
+	// Capture items to be deleted for detailed logging (metadata-only so ghost notes do not fail)
+	// 捕获待删除的项目以便进行详细日志记录（仅查元数据避免幽灵笔记读盘报错）
 	var notesToDelete []*domain.Note
 	if params.PathHash != "" {
-		note, _ := s.noteRepo.GetByPathHashIncludeRecycle(ctx, params.PathHash, vaultID, uid, true)
+		note, _ := s.noteRepo.GetMetaByPathHash(ctx, params.PathHash, vaultID, uid, true)
 		if note != nil {
 			notesToDelete = append(notesToDelete, note)
 			if params.Path == "" {
@@ -1360,7 +1432,7 @@ func (s *noteService) RecycleClear(ctx context.Context, uid int64, params *dto.N
 	} else {
 		// Clear all: retrieve all notes in recycle bin (using a large page size)
 		// 清理全部：获取回收站中的所有笔记（使用较大的分页限制）
-		notesToDelete, _ = s.noteRepo.List(ctx, vaultID, 1, 10000, uid, "", true, "", false, "", "", nil)
+		notesToDelete, _ = s.noteRepo.ListMeta(ctx, vaultID, 1, 10000, uid, "", true, "", false, "", "")
 	}
 
 	err = s.noteRepo.RecycleClear(ctx, params.Path, params.PathHash, vaultID, uid)
@@ -1379,10 +1451,10 @@ func (s *noteService) RecycleClear(ctx context.Context, uid int64, params *dto.N
 	return nil
 }
 
-// CleanDuplicateNotes 清理重复的笔记记录
+// CleanDuplicateNotes 清理重复的笔记记录（使用 Meta 查询避免单条幽灵笔记阻断整库去重，#486）
 func (s *noteService) CleanDuplicateNotes(ctx context.Context, uid int64, vaultID int64) error {
-	// 获取所有笔记（包含已删除，以便全局去重）
-	notes, err := s.noteRepo.ListByUpdatedTimestamp(ctx, 0, vaultID, uid)
+	// 获取所有笔记元数据（包含已删除，以便全局去重，不读磁盘正文）
+	notes, err := s.noteRepo.ListByUpdatedTimestampMeta(ctx, 0, vaultID, uid)
 	if err != nil {
 		return err
 	}
@@ -1401,10 +1473,10 @@ func (s *noteService) CleanDuplicateNotes(ctx context.Context, uid int64, vaultI
 
 		// Retention rules:
 		// 保留规则：
-		// 1. Prioritize records with Action != delete
-		// 1. 优先保留 Action != delete 的记录
-		// 2. If multiple active records exist, keep the one with the largest UpdatedTimestamp (latest)
-		// 2. 如果有多个活跃记录，保留 UpdatedTimestamp 最大（最新）的一条
+		// 1. Prioritize records with Action != delete (create and modify are both active)
+		// 1. 优先保留 Action != delete 的记录（create 与 modify 同为活跃态）
+		// 2. If multiple active (or deleted) records exist, keep the one with the largest UpdatedTimestamp (latest)
+		// 2. 如果有多个同态记录，保留 UpdatedTimestamp 最大（最新）的一条
 		// 3. If timestamps are identical, keep the record with the largest ID
 		// 3. 如果时间戳一致，保留 ID 最大的记录
 
@@ -1415,12 +1487,14 @@ func (s *noteService) CleanDuplicateNotes(ctx context.Context, uid int64, vaultI
 				continue
 			}
 
-			// Comparison logic
-			// 比较逻辑
+			// Comparison logic: create and modify are both active states
+			// 比较逻辑：create 与 modify 同为活跃态，按 UpdatedTimestamp DESC, ID DESC 决胜
 			isBetter := false
-			if n.Action != domain.NoteActionDelete && bestNote.Action == domain.NoteActionDelete {
+			nActive := n.Action != domain.NoteActionDelete
+			bestActive := bestNote.Action != domain.NoteActionDelete
+			if nActive && !bestActive {
 				isBetter = true
-			} else if n.Action == bestNote.Action {
+			} else if nActive == bestActive {
 				if n.UpdatedTimestamp > bestNote.UpdatedTimestamp {
 					isBetter = true
 				} else if n.UpdatedTimestamp == bestNote.UpdatedTimestamp && n.ID > bestNote.ID {

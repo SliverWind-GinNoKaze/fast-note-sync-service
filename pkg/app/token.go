@@ -45,6 +45,14 @@ type TokenManager interface {
 	GetSecretKey() string
 }
 
+// TokenManagerWithExpiry extends TokenManager with explicit expiry control for user and share tokens.
+// Implemented by NewTokenManager without breaking existing TokenManager mocks.
+type TokenManagerWithExpiry interface {
+	TokenManager
+	GenerateWithExpiry(uid int64, nickname, ip string, tokenID int64, nonce string, expiry time.Duration) (string, error)
+	ShareGenerateWithExpiry(shareID int64, uid int64, resources map[string][]string, expiresAt time.Time) (string, error)
+}
+
 // tokenManager implementation of TokenManager interface // tokenManager 实现 TokenManager 接口
 type tokenManager struct {
 	config TokenConfig
@@ -53,10 +61,13 @@ type tokenManager struct {
 // NewTokenManager creates a new TokenManager instance
 // NewTokenManager 创建一个新的 TokenManager 实例
 func NewTokenManager(cfg TokenConfig) TokenManager {
-	// Set default values
-	// 设置默认值
-	if cfg.Expiry == 0 {
+	// Set default values for missing or non-positive expiries (Issue #493)
+	// 为空或非正数过期时间设置安全默认值
+	if cfg.Expiry <= 0 {
 		cfg.Expiry = 365 * 24 * time.Hour // Default 365 days // 默认 365 天
+	}
+	if cfg.ShareExpiry <= 0 {
+		cfg.ShareExpiry = 30 * 24 * time.Hour // Default 30 days // 默认 30 天
 	}
 	if cfg.Issuer == "" {
 		cfg.Issuer = DefaultTokenIssuer
@@ -88,17 +99,28 @@ type ShareEntity struct {
 	ExpiresAt time.Time           `json:"exp"`
 }
 
-// Generate generates a new JWT Token
-func (t *tokenManager) Generate(uid int64, nickname, _ string, tokenID int64, nonce string) (string, error) {
+// Generate generates a new JWT Token using the configured default expiry
+func (t *tokenManager) Generate(uid int64, nickname, ip string, tokenID int64, nonce string) (string, error) {
+	return t.GenerateWithExpiry(uid, nickname, ip, tokenID, nonce, t.config.Expiry)
+}
+
+// GenerateWithExpiry generates a new JWT Token with an explicit expiry duration
+// so that manual and WebGUI login tokens align their JWT exp with DB ExpiredAt (Issue #426).
+// Falls back to t.config.Expiry if expiry <= 0.
+func (t *tokenManager) GenerateWithExpiry(uid int64, nickname, _ string, tokenID int64, nonce string, expiry time.Duration) (string, error) {
+	if expiry <= 0 {
+		expiry = t.config.Expiry
+	}
+	now := time.Now()
 	claims := &UserEntity{
 		UID:      uid,
 		Nickname: nickname,
 		TokenID:  tokenID,
 		Nonce:    nonce,
 		RegisteredClaims: jwt.RegisteredClaims{
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(t.config.Expiry)),
-			IssuedAt:  jwt.NewNumericDate(time.Now()),
-			NotBefore: jwt.NewNumericDate(time.Now()),
+			ExpiresAt: jwt.NewNumericDate(now.Add(expiry)),
+			IssuedAt:  jwt.NewNumericDate(now),
+			NotBefore: jwt.NewNumericDate(now),
 			Issuer:    t.config.Issuer,
 			Subject:   "user-token",
 			ID:        fmt.Sprintf("%d", uid),
@@ -132,17 +154,27 @@ func (t *tokenManager) Parse(token string) (*UserEntity, error) {
 	return claims, nil
 }
 
-// ShareGenerate builds share Token using HMAC-SHA256 (54 characters)
+// ShareGenerate builds share Token using HMAC-SHA256 (54 characters) with configured ShareExpiry
 // ShareGenerate 构建分享 Token (使用 HMAC-SHA256 算法产生 54 字符)
 func (t *tokenManager) ShareGenerate(shareID int64, uid int64, resources map[string][]string) (string, error) {
-	expiresAt := time.Now().Add(t.config.ShareExpiry).Unix()
+	return t.ShareGenerateWithExpiry(shareID, uid, resources, time.Now().Add(t.config.ShareExpiry))
+}
 
-	// Prepare payload (24 bytes): SID (8 bytes) + UID (8 bytes) + ExpiresAt (8 bytes)
-	// 准备 payload (24 字节): SID (8 字节) + UID (8 字节) + ExpiresAt (8 字节)
+// ShareGenerateWithExpiry builds a share Token with explicit expiresAt.
+// When expiresAt.IsZero(), encodes 0 so the share token is permanent and DB user_share.expires_at
+// is the authoritative expiration check (Issue #434).
+func (t *tokenManager) ShareGenerateWithExpiry(shareID int64, uid int64, _ map[string][]string, expiresAt time.Time) (string, error) {
+	var expiresAtUnix int64
+	if !expiresAt.IsZero() {
+		expiresAtUnix = expiresAt.Unix()
+	}
+
+	// Prepare payload (24 bytes): SID (8 bytes) + UID (8 bytes) + ExpiresAt (8 bytes, 0 = permanent)
+	// 准备 payload (24 字节): SID (8 字节) + UID (8 字节) + ExpiresAt (8 字节，0 表示永久分享)
 	payload := make([]byte, 24)
 	binary.BigEndian.PutUint64(payload[0:8], uint64(shareID))
 	binary.BigEndian.PutUint64(payload[8:16], uint64(uid))
-	binary.BigEndian.PutUint64(payload[16:24], uint64(expiresAt))
+	binary.BigEndian.PutUint64(payload[16:24], uint64(expiresAtUnix))
 
 	// Generate HMAC-SHA256 tag and truncate to first 16 bytes (128 bit tag)
 	// 生成 HMAC-SHA256 摘要并取前 16 字节作为签名 (128 bit 标签)
@@ -158,7 +190,7 @@ func (t *tokenManager) ShareGenerate(shareID int64, uid int64, resources map[str
 }
 
 // ShareParse parses share Token with compatibility fallback
-// ShareParse 解析分享 Token，支持兼容旧版
+// ShareParse 解析分享 Token，支持兼容旧版与永久分享（exp == 0）
 func (t *tokenManager) ShareParse(tokenString string) (*ShareEntity, error) {
 	data, err := base64.RawURLEncoding.DecodeString(tokenString)
 	if err != nil {
@@ -177,15 +209,19 @@ func (t *tokenManager) ShareParse(tokenString string) (*ShareEntity, error) {
 		if hmac.Equal(tag, expected) {
 			shareID := int64(binary.BigEndian.Uint64(payload[0:8]))
 			uid := int64(binary.BigEndian.Uint64(payload[8:16]))
-			expiresAt := int64(binary.BigEndian.Uint64(payload[16:24]))
+			expiresAtUnix := int64(binary.BigEndian.Uint64(payload[16:24]))
 
-			if time.Now().Unix() > expiresAt {
+			var expiresAt time.Time
+			if expiresAtUnix < 0 || (expiresAtUnix > 0 && time.Now().Unix() > expiresAtUnix) {
 				return nil, fmt.Errorf("token expired")
+			}
+			if expiresAtUnix > 0 {
+				expiresAt = time.Unix(expiresAtUnix, 0)
 			}
 			return &ShareEntity{
 				SID:       shareID,
 				UID:       uid,
-				ExpiresAt: time.Unix(expiresAt, 0),
+				ExpiresAt: expiresAt,
 			}, nil
 		}
 	}

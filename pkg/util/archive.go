@@ -16,15 +16,23 @@ func Zip(source, target string) error {
 }
 
 // ZipWithPassword compresses files or directories into a zip file with password
-func ZipWithPassword(source, target, password string) error {
+func ZipWithPassword(source, target, password string) (retErr error) {
 	zipFile, err := os.Create(target)
 	if err != nil {
 		return err
 	}
-	defer zipFile.Close()
+	defer func() {
+		if closeErr := zipFile.Close(); closeErr != nil && retErr == nil {
+			retErr = closeErr
+		}
+	}()
 
 	archive := zip.NewWriter(zipFile)
-	defer archive.Close()
+	defer func() {
+		if closeErr := archive.Close(); closeErr != nil && retErr == nil {
+			retErr = closeErr
+		}
+	}()
 
 	if _, err := os.Stat(source); err != nil {
 		return err
@@ -99,15 +107,23 @@ func ZipWithPassword(source, target, password string) error {
 }
 
 // ZipBytes creates a zip archive from a map of filenames and their contents (bytes)
-func ZipBytes(files map[string][]byte, target string) error {
+func ZipBytes(files map[string][]byte, target string) (retErr error) {
 	zipFile, err := os.Create(target)
 	if err != nil {
 		return err
 	}
-	defer zipFile.Close()
+	defer func() {
+		if closeErr := zipFile.Close(); closeErr != nil && retErr == nil {
+			retErr = closeErr
+		}
+	}()
 
 	archive := zip.NewWriter(zipFile)
-	defer archive.Close()
+	defer func() {
+		if closeErr := archive.Close(); closeErr != nil && retErr == nil {
+			retErr = closeErr
+		}
+	}()
 
 	for name, content := range files {
 		writer, err := archive.Create(name)

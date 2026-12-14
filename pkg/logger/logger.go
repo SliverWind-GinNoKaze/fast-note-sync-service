@@ -22,6 +22,7 @@ package logger
 import (
 	"fmt"
 	"os"
+	"sync"
 
 	"github.com/haierkeys/fast-note-sync-service/pkg/fileurl"
 
@@ -51,21 +52,28 @@ var (
 )
 
 func NewLogger(lc Config) (*zap.Logger, error) {
+	lg, _, err := NewLoggerWithCloser(lc)
+	return lg, err
+}
 
-	if !fileurl.IsExist(lc.File) {
-		fileurl.CreatePath(lc.File, os.ModePerm)
-	}
-
+// NewLoggerWithCloser creates a zap.Logger and returns an idempotent closer function
+// that closes any log file descriptor opened by zap.Open (preventing FD leaks on reload).
+// NewLoggerWithCloser 创建 zap.Logger 并返回幂等的关闭函数，用于释放 zap.Open 打开的日志文件句柄（防止热重载 FD 泄漏）。
+func NewLoggerWithCloser(lc Config) (*zap.Logger, func(), error) {
 	lvl, err := zapcore.ParseLevel(lc.Level)
 	if err != nil {
-		return nil, fmt.Errorf("invalid log level: %w", err)
+		return nil, nil, fmt.Errorf("invalid log level: %w", err)
 	}
 
 	var fileOut zapcore.WriteSyncer
 	if lf := lc.File; len(lf) > 0 {
-		f, _, err := zap.Open(lf)
+		if !fileurl.IsExist(lf) {
+			_ = fileurl.CreatePath(lf, os.ModePerm)
+		}
+
+		f, closeFn, err := zap.Open(lf)
 		if err != nil {
-			return nil, fmt.Errorf("open log file: %w", err)
+			return nil, nil, fmt.Errorf("open log file: %w", err)
 		}
 		fileOut = zapcore.Lock(f)
 
@@ -81,13 +89,24 @@ func NewLogger(lc Config) (*zap.Logger, error) {
 		consoleCore := zapcore.NewCore(consoleEncoder, zapcore.NewMultiWriteSyncer(zapcore.AddSync(stderr)), lvl)
 		fileCore := zapcore.NewCore(fileEncoder, zapcore.NewMultiWriteSyncer(zapcore.AddSync(fileOut)), lvl)
 
+		lg := zap.New(zapcore.NewTee(consoleCore, fileCore))
+		var once sync.Once
+		closer := func() {
+			once.Do(func() {
+				_ = lg.Sync()
+				if closeFn != nil {
+					closeFn()
+				}
+			})
+		}
+
 		// Use zapcore.NewTee to merge two Cores
 		// 使用 zapcore.NewTee 合并两个 Core
-		return zap.New(zapcore.NewTee(consoleCore, fileCore)), nil
-
-	} else {
-		return zap.New(zapcore.NewCore(zapcore.NewConsoleEncoder(zap.NewDevelopmentEncoderConfig()), stderr, lvl)), nil
+		return lg, closer, nil
 	}
+
+	lg := zap.New(zapcore.NewCore(zapcore.NewConsoleEncoder(zap.NewDevelopmentEncoderConfig()), stderr, lvl))
+	return lg, func() { _ = lg.Sync() }, nil
 }
 
 // L is a global logger.

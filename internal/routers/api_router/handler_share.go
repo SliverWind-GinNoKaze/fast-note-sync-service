@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/haierkeys/fast-note-sync-service/internal/routers/websocket_router"
@@ -16,6 +17,7 @@ import (
 	"github.com/haierkeys/fast-note-sync-service/internal/middleware"
 	pkgapp "github.com/haierkeys/fast-note-sync-service/pkg/app"
 	"github.com/haierkeys/fast-note-sync-service/pkg/code"
+	"github.com/haierkeys/fast-note-sync-service/pkg/util"
 	"go.uber.org/zap"
 )
 
@@ -106,6 +108,11 @@ func (h *ShareHandler) NoteGet(c *gin.Context) {
 	}
 
 	ctx := c.Request.Context()
+	if ctx.Value("share_entity") == nil {
+		if entity := pkgapp.GetShareEntity(c); entity != nil {
+			ctx = context.WithValue(ctx, "share_entity", entity)
+		}
+	}
 	noteDTO, err := h.App.ShareService.GetSharedNote(ctx, shareToken, params.ID, params.Password)
 	if err != nil {
 		if cObj, ok := err.(*code.Code); ok {
@@ -150,6 +157,11 @@ func (h *ShareHandler) FileGet(c *gin.Context) {
 	}
 
 	ctx := c.Request.Context()
+	if ctx.Value("share_entity") == nil {
+		if entity := pkgapp.GetShareEntity(c); entity != nil {
+			ctx = context.WithValue(ctx, "share_entity", entity)
+		}
+	}
 	savePath, contentType, mtime, etag, fileName, err := h.App.ShareService.GetSharedFileInfo(ctx, shareToken, params.ID, params.Password)
 
 	if err != nil {
@@ -171,14 +183,8 @@ func (h *ShareHandler) FileGet(c *gin.Context) {
 	}
 	defer file.Close()
 
-	// Set response headers and output content
-	if contentType != "" {
-		c.Header("Content-Type", contentType)
-	}
-	c.Header("Cache-Control", "public, s-maxage=31536000, max-age=31536000, must-revalidate")
-	if etag != "" {
-		c.Header("ETag", etag)
-	}
+	// Set secure response headers (nosniff, private cache, CSP sandbox & attachment for scriptable MIME)
+	setSecureFileResponseHeaders(c, contentType, fileName, etag)
 
 	http.ServeContent(c.Writer, c.Request, fileName, time.UnixMilli(mtime), file)
 }
@@ -213,8 +219,13 @@ func (h *ShareHandler) Query(c *gin.Context) {
 		return
 	}
 
-	// Generate Token again (since it's not stored in DB, we use the SID encryption scheme)
-	token, err := h.App.TokenManager.ShareGenerate(share.ID, uid, share.Resources)
+	// Generate Token again with share's authoritative ExpiresAt (#434)
+	var token string
+	if tmWithExpiry, ok := h.App.TokenManager.(pkgapp.TokenManagerWithExpiry); ok {
+		token, err = tmWithExpiry.ShareGenerateWithExpiry(share.ID, uid, share.Resources, share.ExpiresAt)
+	} else {
+		token, err = h.App.TokenManager.ShareGenerate(share.ID, uid, share.Resources)
+	}
 	if err != nil {
 		response.ToResponse(code.Failed.WithDetails(err.Error()))
 		return
@@ -263,6 +274,24 @@ func (h *ShareHandler) Cancel(c *gin.Context) {
 
 	uid := pkgapp.GetUID(c)
 	ctx := c.Request.Context()
+	allowedVaults := c.GetString("vaults")
+	if allowedVaults != "" && ctx.Value("vaults") == nil {
+		ctx = context.WithValue(ctx, "vaults", allowedVaults)
+	}
+
+	if allowedVaults != "" {
+		if params.Vault != "" && !util.VerifyVaultAccess(allowedVaults, params.Vault) {
+			response.ToResponse(code.ErrorAuthTokenScopeRestricted.WithDetails("Vault access restricted: " + params.Vault))
+			return
+		}
+		if params.ID > 0 {
+			vaultName, ok := h.resolveShareVaultName(ctx, uid, params.ID)
+			if !ok || !util.VerifyVaultAccess(allowedVaults, vaultName) {
+				response.ToResponse(code.ErrorAuthTokenScopeRestricted.WithDetails("Vault access restricted"))
+				return
+			}
+		}
+	}
 
 	var err error
 	if params.ID > 0 {
@@ -347,7 +376,7 @@ func (h *ShareHandler) CreateShortLink(c *gin.Context) {
 	// Only compute baseURL when client did not provide the full share URL
 	baseURL := ""
 	if params.URL == "" {
-		baseURL = fmt.Sprintf("%s://%s", c.Request.URL.Scheme, c.Request.Host)
+		baseURL = h.getShareBaseUrl(c)
 	}
 
 	shortURL, err := h.App.ShareService.CreateShortLink(ctx, uid, params.Vault, params.Path, params.PathHash, baseURL, params.URL, params.IsForce)
@@ -386,12 +415,36 @@ func (h *ShareHandler) List(c *gin.Context) {
 
 	uid := pkgapp.GetUID(c)
 	ctx := c.Request.Context()
+	allowedVaults := c.GetString("vaults")
+	if allowedVaults != "" && ctx.Value("vaults") == nil {
+		ctx = context.WithValue(ctx, "vaults", allowedVaults)
+	}
 	pager := pkgapp.NewPager(c)
 
 	items, count, err := h.App.ShareService.ListShares(ctx, uid, params.SortBy, params.SortOrder, pager)
 	if err != nil {
 		response.ToResponse(code.Failed.WithDetails(err.Error()))
 		return
+	}
+
+	if allowedVaults != "" {
+		filtered := make([]*dto.ShareListItem, 0, len(items))
+		for _, item := range items {
+			vaultName := item.VaultName
+			if vaultName == "" {
+				if resolved, ok := h.resolveShareVaultName(ctx, uid, item.ID); ok {
+					vaultName = resolved
+					item.VaultName = resolved
+				}
+			}
+			if vaultName != "" && util.VerifyVaultAccess(allowedVaults, vaultName) {
+				filtered = append(filtered, item)
+			}
+		}
+		if len(filtered) != len(items) {
+			count = len(filtered)
+		}
+		items = filtered
 	}
 
 	baseUrl := h.getShareBaseUrl(c)
@@ -443,22 +496,72 @@ func (h *ShareHandler) logError(ctx context.Context, method string, err error) {
 		zap.String("traceId", traceID),
 	)
 }
-func (h *ShareHandler) getShareBaseUrl(c *gin.Context) string {
-	cfg := h.App.Config().Server
-	if cfg.WebGuiPort != "" && cfg.SharePort != "" {
-		if cfg.ShareBaseUrl != "" {
-			return cfg.ShareBaseUrl
+// resolveShareVaultName resolves the vault name owning the given share record ID.
+// Returns ("", false) when the share, underlying resource, or vault cannot be resolved (fail closed).
+func (h *ShareHandler) resolveShareVaultName(ctx context.Context, uid, shareID int64) (string, bool) {
+	if h.App == nil || h.App.Repositories == nil || h.App.ShareRepo == nil {
+		return "", false
+	}
+	share, err := h.App.ShareRepo.GetByID(ctx, uid, shareID)
+	if err != nil || share == nil {
+		return "", false
+	}
+	var vaultID int64
+	switch share.ResType {
+	case "note":
+		if h.App.NoteRepo == nil {
+			return "", false
+		}
+		note, err := h.App.NoteRepo.GetByID(ctx, share.ResID, uid)
+		if err != nil || note == nil {
+			return "", false
+		}
+		vaultID = note.VaultID
+	case "file":
+		if h.App.FileRepo == nil {
+			return "", false
+		}
+		file, err := h.App.FileRepo.GetByID(ctx, share.ResID, uid)
+		if err != nil || file == nil {
+			return "", false
+		}
+		vaultID = file.VaultID
+	default:
+		return "", false
+	}
+	if vaultID <= 0 {
+		return "", false
+	}
+	if h.App.VaultRepo != nil {
+		v, err := h.App.VaultRepo.GetByID(ctx, vaultID, uid)
+		if err == nil && v != nil && v.Name != "" {
+			return v.Name, true
 		}
 	}
+	if h.App.Services != nil && h.App.VaultService != nil {
+		v, err := h.App.VaultService.Get(ctx, uid, vaultID)
+		if err == nil && v != nil && v.Name != "" {
+			return v.Name, true
+		}
+	}
+	return "", false
+}
 
-	// Priority 1: ExtApiUrl
-	if cfg.ExtApiUrl != "" {
-		return cfg.ExtApiUrl
+func (h *ShareHandler) getShareBaseUrl(c *gin.Context) string {
+	cfg := h.App.Config().Server
+	// Priority 1: ShareBaseUrl (works in both single-port and multi-port deployments)
+	if base := strings.TrimRight(strings.TrimSpace(cfg.ShareBaseUrl), "/"); base != "" {
+		return base
 	}
 
-	// Priority 2: Dynamic construction
+	// Priority 2: ExtApiUrl
+	if base := strings.TrimRight(strings.TrimSpace(cfg.ExtApiUrl), "/"); base != "" {
+		return base
+	}
+
+	// Priority 3: Dynamic construction from request origin
 	scheme := "http"
-	if c.Request.TLS != nil || c.GetHeader("X-Forwarded-Proto") == "https" {
+	if strings.EqualFold(c.Request.URL.Scheme, "https") || c.Request.TLS != nil || strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https") {
 		scheme = "https"
 	}
 

@@ -34,22 +34,52 @@ type CloudflareService interface {
 }
 
 type cloudflareService struct {
-	logger     zap.Logger
-	token      string
-	logEnabled bool
-	url        string
-	ctx        context.Context
-	cancel     context.CancelFunc
-	wg         sync.WaitGroup
-	cmd        *exec.Cmd
+	mu                  sync.Mutex
+	logger              *zap.Logger
+	token               string
+	logEnabled          bool
+	url                 string
+	storageDir          string
+	downloadURLOverride string
+	downloadIsTarGz     bool
+	httpClient          *http.Client
+	running             bool
+	ctx                 context.Context
+	cancel              context.CancelFunc
+	wg                  sync.WaitGroup
+	cmd                 *exec.Cmd
 }
 
 // NewCloudflareService creates a new Cloudflare service
 // NewCloudflareService 创建一个新的 Cloudflare 服务
 func NewCloudflareService(logger *zap.Logger) CloudflareService {
-	return &cloudflareService{
-		logger: *logger,
+	if logger == nil {
+		logger = zap.NewNop()
 	}
+	return &cloudflareService{
+		logger: logger,
+	}
+}
+
+func (s *cloudflareService) getLogger() *zap.Logger {
+	if s.logger != nil {
+		return s.logger
+	}
+	return zap.NewNop()
+}
+
+func (s *cloudflareService) getStorageDir() string {
+	if s.storageDir != "" {
+		return s.storageDir
+	}
+	return "storage/cloudflared_tunnel"
+}
+
+func (s *cloudflareService) getHTTPClient(timeout time.Duration) *http.Client {
+	if s.httpClient != nil {
+		return s.httpClient
+	}
+	return &http.Client{Timeout: timeout}
 }
 
 // Start starts the Cloudflare tunnel
@@ -58,25 +88,66 @@ func (s *cloudflareService) Start(ctx context.Context, token string, logEnabled 
 	if token == "" {
 		return fmt.Errorf("cloudflare tunnel token is required")
 	}
+
+	s.mu.Lock()
+	if s.running {
+		s.mu.Unlock()
+		return fmt.Errorf("cloudflare tunnel is already running")
+	}
+	runCtx, runCancel := context.WithCancel(ctx)
+	s.running = true
 	s.token = token
 	s.logEnabled = logEnabled
+	s.ctx = runCtx
+	s.cancel = runCancel
+	s.mu.Unlock()
 
-	s.ctx, s.cancel = context.WithCancel(ctx)
-
-	s.logger.Info("Starting Cloudflare Tunnel service...")
+	s.getLogger().Info("Starting Cloudflare Tunnel service...")
 
 	// Ensure binary exists
 	// 确保二进制文件存在
 	binPath, err := s.DownloadBinary()
 	if err != nil {
+		s.mu.Lock()
+		if s.ctx == runCtx {
+			s.running = false
+			s.ctx = nil
+			s.cancel = nil
+		}
+		s.mu.Unlock()
+		runCancel()
 		return err
 	}
 
+	s.mu.Lock()
+	if runCtx.Err() != nil {
+		if s.ctx == runCtx {
+			s.running = false
+			s.ctx = nil
+			s.cancel = nil
+		}
+		s.mu.Unlock()
+		runCancel()
+		return runCtx.Err()
+	}
 	s.wg.Add(1)
-	safego.Go(&s.logger, func() {
+	s.mu.Unlock()
+
+	safego.Go(s.getLogger(), func() {
 		defer s.wg.Done()
-		if err := s.runTunnelProcess(s.ctx, binPath, token); err != nil {
-			s.logger.Error("Cloudflare Tunnel process failed", zap.Error(err))
+		defer func() {
+			s.mu.Lock()
+			if s.ctx == runCtx {
+				s.cmd = nil
+				s.running = false
+				s.ctx = nil
+				s.cancel = nil
+			}
+			s.mu.Unlock()
+			runCancel()
+		}()
+		if err := s.runTunnelProcess(runCtx, binPath, token, logEnabled); err != nil {
+			s.getLogger().Error("Cloudflare Tunnel process failed", zap.Error(err))
 		}
 	})
 
@@ -86,7 +157,7 @@ func (s *cloudflareService) Start(ctx context.Context, token string, logEnabled 
 // DownloadBinary implements active download logic
 // DownloadBinary 实现主动下载逻辑
 func (s *cloudflareService) DownloadBinary() (string, error) {
-	storageDir := "storage/cloudflared_tunnel"
+	storageDir := s.getStorageDir()
 	if err := os.MkdirAll(storageDir, 0755); err != nil {
 		return "", fmt.Errorf("failed to create storage directory: %w", err)
 	}
@@ -103,7 +174,7 @@ func (s *cloudflareService) DownloadBinary() (string, error) {
 
 	// If file already exists and is executable
 	// 如果文件已存在且可执行
-	if _, err := os.Stat(binPath); err == nil {
+	if info, err := os.Stat(binPath); err == nil && !info.IsDir() && info.Size() > 0 {
 		return binPath, nil
 	}
 
@@ -112,32 +183,37 @@ func (s *cloudflareService) DownloadBinary() (string, error) {
 	var downloadURL string
 	isTarGz := false
 
-	// Try to get the latest release tag for direct stable download link
-	// 尝试获取最新发布标签以构建稳定的直接下载链接
-	tag, err := s.getLatestReleaseTag()
-	if err == nil && tag != "" {
-		s.logger.Info("Found latest cloudflared release tag", zap.String("tag", tag))
-		if goos == "darwin" {
-			downloadURL = fmt.Sprintf("https://github.com/cloudflare/cloudflared/releases/download/%s/cloudflared-darwin-%s.tgz", tag, goarch)
-			isTarGz = true
-		} else {
-			downloadURL = fmt.Sprintf("https://github.com/cloudflare/cloudflared/releases/download/%s/%s", tag, fileName)
-		}
+	if s.downloadURLOverride != "" {
+		downloadURL = s.downloadURLOverride
+		isTarGz = s.downloadIsTarGz
 	} else {
-		s.logger.Warn("Failed to get latest release tag, fallback to latest download link", zap.Error(err))
-		if goos == "darwin" {
-			downloadURL = fmt.Sprintf("https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-%s.tgz", goarch)
-			isTarGz = true
+		// Try to get the latest release tag for direct stable download link
+		// 尝试获取最新发布标签以构建稳定的直接下载链接
+		tag, err := s.getLatestReleaseTag()
+		if err == nil && tag != "" {
+			s.getLogger().Info("Found latest cloudflared release tag", zap.String("tag", tag))
+			if goos == "darwin" {
+				downloadURL = fmt.Sprintf("https://github.com/cloudflare/cloudflared/releases/download/%s/cloudflared-darwin-%s.tgz", tag, goarch)
+				isTarGz = true
+			} else {
+				downloadURL = fmt.Sprintf("https://github.com/cloudflare/cloudflared/releases/download/%s/%s", tag, fileName)
+			}
 		} else {
-			downloadURL = "https://github.com/cloudflare/cloudflared/releases/latest/download/" + fileName
+			s.getLogger().Warn("Failed to get latest release tag, fallback to latest download link", zap.Error(err))
+			if goos == "darwin" {
+				downloadURL = fmt.Sprintf("https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-%s.tgz", goarch)
+				isTarGz = true
+			} else {
+				downloadURL = "https://github.com/cloudflare/cloudflared/releases/latest/download/" + fileName
+			}
 		}
 	}
 
-	s.logger.Info("Cloudflared binary not found, attempting to download...", zap.String("url", downloadURL))
+	s.getLogger().Info("Cloudflared binary not found, attempting to download...", zap.String("url", downloadURL))
 
 	// Execute download
 	// 执行下载
-	client := &http.Client{Timeout: 5 * time.Minute}
+	client := s.getHTTPClient(5 * time.Minute)
 	resp, err := client.Get(downloadURL)
 	if err != nil {
 		if code.GetGlobalDefaultLang() == "zh_cn" {
@@ -155,47 +231,79 @@ func (s *cloudflareService) DownloadBinary() (string, error) {
 	}
 
 	if isTarGz {
-		// Extract tar.gz content directly to binPath
-		// 将 tar.gz 内容直接解压到 binPath
+		// Extract tar.gz atomically via a same-directory temporary file
+		// 通过同目录临时文件原子解压 tar.gz
 		if err := extractTarGz(resp.Body, binPath); err != nil {
 			return "", fmt.Errorf("failed to extract tar.gz: %w", err)
 		}
 	} else {
-		// Save to file
-		// 保存到文件
-		out, err := os.Create(binPath)
-		if err != nil {
-			return "", fmt.Errorf("failed to create binary file: %w", err)
-		}
-		defer out.Close()
-
-		if _, err = io.Copy(out, resp.Body); err != nil {
+		// Stream into a same-directory temp file, verify completeness, chmod, and atomically rename
+		// 写入同目录临时文件并校验完整后赋权并原子替换，失败清理临时文件
+		if err := writeAtomicBinary(resp.Body, resp.ContentLength, binPath); err != nil {
 			return "", fmt.Errorf("failed to save binary: %w", err)
 		}
 	}
 
-	// Grant execution permission (Unix)
-	// 赋予执行权限 (Unix)
+	s.getLogger().Info("Cloudflared binary downloaded successfully", zap.String("path", binPath))
+	return binPath, nil
+}
+
+// writeAtomicBinary streams r into a temp file in destPath's directory, checks completeness,
+// sets executable permissions on Unix, and atomically renames it to destPath.
+// Any failure cleans up the temporary file and leaves destPath untouched.
+func writeAtomicBinary(r io.Reader, expectedSize int64, destPath string) error {
+	dir := filepath.Dir(destPath)
+	tmpFile, err := os.CreateTemp(dir, ".cloudflared-tmp-*")
+	if err != nil {
+		return fmt.Errorf("create temp file: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	written, err := io.Copy(tmpFile, r)
+	if err != nil {
+		return fmt.Errorf("copy binary stream: %w", err)
+	}
+	if written == 0 {
+		return fmt.Errorf("downloaded binary is empty")
+	}
+	if expectedSize > 0 && written != expectedSize {
+		return fmt.Errorf("incomplete download: wrote %d of %d bytes", written, expectedSize)
+	}
+	if err := tmpFile.Sync(); err != nil {
+		return fmt.Errorf("sync temp file: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("close temp file: %w", err)
+	}
 	if runtime.GOOS != "windows" {
-		if err := os.Chmod(binPath, 0755); err != nil {
-			return "", err
+		if err := os.Chmod(tmpPath, 0755); err != nil {
+			return fmt.Errorf("chmod temp file: %w", err)
 		}
 	}
-
-	s.logger.Info("Cloudflared binary downloaded successfully", zap.String("path", binPath))
-	return binPath, nil
+	if err := os.Rename(tmpPath, destPath); err != nil {
+		return fmt.Errorf("atomic rename binary: %w", err)
+	}
+	committed = true
+	return nil
 }
 
 // runTunnelProcess runs external process
 // runTunnelProcess 运行外部进程
-func (s *cloudflareService) runTunnelProcess(ctx context.Context, binPath, token string) error {
+func (s *cloudflareService) runTunnelProcess(ctx context.Context, binPath, token string, logEnabled bool) error {
 	var writers []io.Writer
 	writers = append(writers, os.Stdout)
 
 	var errWriters []io.Writer
 	errWriters = append(errWriters, os.Stderr)
 
-	if s.logEnabled {
+	if logEnabled {
 		// Ensure system log directory exists
 		// 确保统一日志目录存在
 		logDir := "storage/logs"
@@ -212,24 +320,31 @@ func (s *cloudflareService) runTunnelProcess(ctx context.Context, binPath, token
 
 		writers = append(writers, logFile)
 		errWriters = append(errWriters, logFile)
-		s.logger.Info("Cloudflare Tunnel logging enabled", zap.String("logPath", logPath))
+		s.getLogger().Info("Cloudflare Tunnel logging enabled", zap.String("logPath", logPath))
 	}
 
 	// Using context.WithCancel ensures child processes are killed when the main context is cancelled
 	// 使用 context.WithCancel 可以确保主 Context 取消时，子进程也被杀死
-	s.cmd = exec.CommandContext(ctx, binPath, "tunnel", "--no-autoupdate", "run", "--token", token)
+	cmd := exec.CommandContext(ctx, binPath, "tunnel", "--no-autoupdate", "run", "--token", token)
+	cmd.Stdout = io.MultiWriter(writers...)
+	cmd.Stderr = io.MultiWriter(errWriters...)
 
-	s.cmd.Stdout = io.MultiWriter(writers...)
-	s.cmd.Stderr = io.MultiWriter(errWriters...)
+	s.mu.Lock()
+	if ctx.Err() != nil {
+		s.mu.Unlock()
+		return nil
+	}
+	s.cmd = cmd
+	s.mu.Unlock()
 
-	s.logger.Info("Lauching cloudflared process...")
-	if err := s.cmd.Start(); err != nil {
+	s.getLogger().Info("Launching cloudflared process...")
+	if err := cmd.Start(); err != nil {
 		return err
 	}
 
 	// Wait for process completion
 	// 等待进程结束
-	if err := s.cmd.Wait(); err != nil && ctx.Err() == nil {
+	if err := cmd.Wait(); err != nil && ctx.Err() == nil {
 		return fmt.Errorf("cloudflared exited unexpectedly: %w", err)
 	}
 
@@ -239,22 +354,28 @@ func (s *cloudflareService) runTunnelProcess(ctx context.Context, binPath, token
 // Stop stops the Cloudflare tunnel
 // Stop 停止 Cloudflare 隧道
 func (s *cloudflareService) Stop(ctx context.Context) error {
-	s.logger.Info("Shutting down Cloudflare Tunnel service...")
-	if s.cancel != nil {
-		s.cancel()
+	s.getLogger().Info("Shutting down Cloudflare Tunnel service...")
+
+	s.mu.Lock()
+	cancel := s.cancel
+	s.cancel = nil
+	s.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
 	}
 
 	done := make(chan struct{})
-	safego.Go(&s.logger, func() {
+	safego.Go(s.getLogger(), func() {
 		s.wg.Wait()
 		close(done)
 	})
 
 	select {
 	case <-done:
-		s.logger.Info("Cloudflare Tunnel process terminated")
+		s.getLogger().Info("Cloudflare Tunnel process terminated")
 	case <-ctx.Done():
-		s.logger.Warn("Cloudflare Tunnel shutdown timed out")
+		s.getLogger().Warn("Cloudflare Tunnel shutdown timed out")
 	}
 
 	return nil
@@ -263,11 +384,14 @@ func (s *cloudflareService) Stop(ctx context.Context) error {
 // TunnelURL returns the current tunnel URL
 // TunnelURL 返回当前隧道 URL
 func (s *cloudflareService) TunnelURL() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.url
 }
 
-// extractTarGz extracts the cloudflared binary from tar.gz stream and writes to destPath
-// extractTarGz 从 tar.gz 流中解压出 cloudflared 二进制并写入 destPath
+// extractTarGz extracts the cloudflared binary from tar.gz stream into a same-directory
+// temporary file, verifies completeness, sets executable permissions, and atomically renames it to destPath.
+// extractTarGz 从 tar.gz 流中解压出 cloudflared 二进制至同目录临时文件，校验完整并赋权后原子替换到 destPath。
 func extractTarGz(gzipStream io.Reader, destPath string) error {
 	uncompressedStream, err := gzip.NewReader(gzipStream)
 	if err != nil {
@@ -286,14 +410,9 @@ func extractTarGz(gzipStream io.Reader, destPath string) error {
 			return fmt.Errorf("Next() failed: %w", err)
 		}
 
-		if filepath.Base(header.Name) == "cloudflared" {
-			outFile, err := os.OpenFile(destPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, header.FileInfo().Mode())
-			if err != nil {
-				return fmt.Errorf("OpenFile failed: %w", err)
-			}
-			defer outFile.Close()
-			if _, err := io.Copy(outFile, tarReader); err != nil {
-				return fmt.Errorf("io.Copy failed: %w", err)
+		if filepath.Base(header.Name) == "cloudflared" && header.Typeflag == tar.TypeReg {
+			if err := writeAtomicBinary(tarReader, header.Size, destPath); err != nil {
+				return fmt.Errorf("extract cloudflared binary failed: %w", err)
 			}
 			return nil
 		}
@@ -338,13 +457,13 @@ func (s *cloudflareService) getLatestReleaseTag() (string, error) {
 // IsBinaryExist checks if the cloudflared binary exists on the disk
 // IsBinaryExist 检查本地是否存在 cloudflared 隧道二进制程序
 func (s *cloudflareService) IsBinaryExist() bool {
-	storageDir := "storage/cloudflared_tunnel"
+	storageDir := s.getStorageDir()
 	ext := ""
 	if runtime.GOOS == "windows" {
 		ext = ".exe"
 	}
 	fileName := fmt.Sprintf("cloudflared-%s-%s%s", runtime.GOOS, runtime.GOARCH, ext)
 	binPath := filepath.Join(storageDir, fileName)
-	_, err := os.Stat(binPath)
-	return err == nil
+	info, err := os.Stat(binPath)
+	return err == nil && !info.IsDir() && info.Size() > 0
 }

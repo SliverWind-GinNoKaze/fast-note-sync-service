@@ -10,7 +10,7 @@ var oauthScopeFunctions = map[string]string{
 	"notes:write": "note_w",
 	"files:read":  "file_r",
 	"files:write": "file_w",
-	"vaults:read": "note_r",
+	"vaults:read": "vault_r",
 }
 
 func MapOAuthScopesToFNS(client string, scopes []string) (string, error) {

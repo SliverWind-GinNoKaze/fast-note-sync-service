@@ -5,6 +5,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/haierkeys/fast-note-sync-service/internal/app"
+	"github.com/haierkeys/fast-note-sync-service/internal/domain"
 	"github.com/haierkeys/fast-note-sync-service/internal/middleware"
 	"github.com/haierkeys/fast-note-sync-service/internal/routers/mcp_router"
 	pkgapp "github.com/haierkeys/fast-note-sync-service/pkg/app"
@@ -12,11 +13,15 @@ import (
 
 func registerMCPRoutes(api *gin.RouterGroup, appContainer *app.App, wss *pkgapp.WebsocketServer) {
 	cfg := appContainer.Config()
+	var userRepo domain.UserRepository
+	if appContainer.Repositories != nil {
+		userRepo = appContainer.UserRepo
+	}
 	// MCP routes (No Timeout)
 	// MCP 路由 (无超时限制)
 	mcpHandler := mcp_router.NewMCPHandler(appContainer, wss)
 	mcpGroup := api.Group("/mcp")
-	mcpGroup.Use(middleware.MCPOAuthWithConfig(cfg.OAuth, cfg.Security.AuthTokenKey, appContainer.TokenService, appContainer.UserRepo))
+	mcpGroup.Use(middleware.MCPOAuthWithConfig(cfg.OAuth, cfg.Security.AuthTokenKey, appContainer.TokenService, userRepo))
 	{
 		// Legacy SSE transport (backward compatible) / 旧版 SSE 传输（向后兼容）
 		mcpGroup.Match([]string{http.MethodGet, http.MethodHead}, "/sse", mcpHandler.HandleSSE)

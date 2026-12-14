@@ -71,6 +71,19 @@ func (m *MockFileRepository) Update(ctx context.Context, file *domain.File, uid 
 	return args.Get(0).(*domain.File), args.Error(1)
 }
 
+func (m *MockFileRepository) UpdateMeta(ctx context.Context, file *domain.File, uid int64) (*domain.File, error) {
+	args := m.Called(ctx, file, uid)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).(*domain.File), args.Error(1)
+}
+
+func (m *MockFileRepository) UpdateDelete(ctx context.Context, file *domain.File, uid int64) error {
+	args := m.Called(ctx, file, uid)
+	return args.Error(0)
+}
+
 func (m *MockFileRepository) UpdateMtime(ctx context.Context, mtime int64, id, uid int64) error {
 	args := m.Called(ctx, mtime, id, uid)
 	return args.Error(0)

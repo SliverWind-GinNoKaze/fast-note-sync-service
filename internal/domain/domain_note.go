@@ -66,8 +66,14 @@ type NoteRepository interface {
 	// GetByID 根据ID获取笔记
 	GetByID(ctx context.Context, id, uid int64) (*Note, error)
 
+	// GetMetaByID 根据ID获取笔记元数据（不读取磁盘正文/快照）
+	GetMetaByID(ctx context.Context, id, uid int64) (*Note, error)
+
 	// GetByPathHash 根据路径哈希获取笔记（排除已删除）
 	GetByPathHash(ctx context.Context, pathHash string, vaultID, uid int64) (*Note, error)
+
+	// GetMetaByPathHash 根据路径哈希获取笔记元数据（不读取磁盘正文/快照；includeDeleted 为 true 时包含已删除）
+	GetMetaByPathHash(ctx context.Context, pathHash string, vaultID, uid int64, includeDeleted bool) (*Note, error)
 
 	// GetByPathHashIncludeRecycle 根据路径哈希获取笔记（可选包含回收站）
 	GetByPathHashIncludeRecycle(ctx context.Context, pathHash string, vaultID, uid int64, isRecycle bool) (*Note, error)
@@ -125,6 +131,9 @@ type NoteRepository interface {
 	// paths: 逗号分隔的精确路径列表，非空时忽略 keyword 做 IN 查询
 	List(ctx context.Context, vaultID int64, page, pageSize int, uid int64, keyword string, isRecycle bool, searchMode string, searchContent bool, sortBy string, sortOrder string, paths []string) ([]*Note, error)
 
+	// ListMeta 分页获取笔记元数据列表（不读取磁盘正文/快照）
+	ListMeta(ctx context.Context, vaultID int64, page, pageSize int, uid int64, keyword string, isRecycle bool, searchMode string, searchContent bool, sortBy string, sortOrder string) ([]*Note, error)
+
 	// ListCount 获取笔记数量
 	// searchMode: path(默认), content, regex
 	ListCount(ctx context.Context, vaultID, uid int64, keyword string, isRecycle bool, searchMode string, searchContent bool, paths []string) (int64, error)
@@ -144,6 +153,9 @@ type NoteRepository interface {
 
 	// ListContentUnchanged 获取内容未变更的笔记列表
 	ListContentUnchanged(ctx context.Context, uid int64) ([]*Note, error)
+
+	// ListContentUnchangedMeta 获取内容未变更的笔记元数据列表（不读取磁盘正文/快照）
+	ListContentUnchangedMeta(ctx context.Context, uid int64) ([]*Note, error)
 
 	// CountSizeSum 获取笔记数量和大小总和
 	CountSizeSum(ctx context.Context, vaultID, uid int64) (*CountSizeResult, error)
@@ -166,8 +178,14 @@ type NoteRepository interface {
 	// ListByIDs 根据ID列表获取笔记列表
 	ListByIDs(ctx context.Context, ids []int64, uid int64) ([]*Note, error)
 
+	// ListByIDsMeta 根据ID列表获取笔记元数据列表（不读取磁盘正文/快照）
+	ListByIDsMeta(ctx context.Context, ids []int64, uid int64) ([]*Note, error)
+
 	// ListByPathPrefix 根据路径前缀获取笔记列表
 	ListByPathPrefix(ctx context.Context, pathPrefix string, vaultID, uid int64) ([]*Note, error)
+
+	// ListByPathPrefixMeta 根据路径前缀获取笔记元数据列表（不读取磁盘正文/快照）
+	ListByPathPrefixMeta(ctx context.Context, pathPrefix string, vaultID, uid int64) ([]*Note, error)
 
 	// RecycleClear 清理回收站
 	RecycleClear(ctx context.Context, path, pathHash string, vaultID, uid int64) error

@@ -5,6 +5,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -80,11 +81,20 @@ func init() {
 				return
 			}
 
+			var activeLogger atomic.Pointer[zap.Logger]
+			activeLogger.Store(s.logger)
+			getLogger := func() *zap.Logger {
+				if lg := activeLogger.Load(); lg != nil {
+					return lg
+				}
+				return bootstrapLogger
+			}
+
 			configChanged := make(chan struct{}, 1)
+			w := watcher.New()
+			defer w.Close()
+
 			go func() {
-
-				w := watcher.New()
-
 				// Set MaxEvents to 1 to receive at most 1 event in each listening cycle
 				// 将 SetMaxEvents 设置为 1，以便在每个监听周期中至多接收 1 个事件
 				// If SetMaxEvents is not set, all events are sent by default.
@@ -99,13 +109,13 @@ func init() {
 					for {
 						select {
 						case event := <-w.Event:
-							s.logger.Info("config watcher change detected", zap.String("event", event.Op.String()), zap.String("file", event.Path))
+							getLogger().Info("config watcher change detected", zap.String("event", event.Op.String()), zap.String("file", event.Path))
 							select {
 							case configChanged <- struct{}{}:
 							default:
 							}
 						case err := <-w.Error:
-							s.logger.Error("config watcher error", zap.Error(err))
+							getLogger().Error("config watcher error", zap.Error(err))
 						case <-w.Closed:
 							bootstrapLogger.Info("config watcher closed")
 							return
@@ -116,45 +126,76 @@ func init() {
 				// Watch config.yaml file
 				// 监听 config.yaml 文件
 				if err := w.Add(runEnv.config); err != nil {
-					s.logger.Error("config watcher file error", zap.Error(err))
+					getLogger().Error("config watcher file error", zap.Error(err))
+					return
 				}
 
 				// Start watching
 				// 启动监听
 				if err := w.Start(time.Second * 5); err != nil {
-					s.logger.Error("config watcher start error", zap.Error(err))
+					getLogger().Error("config watcher start error", zap.Error(err))
 				}
 			}()
 
 			quit1 := make(chan os.Signal, 1)
 			signal.Notify(quit1, syscall.SIGINT, syscall.SIGTERM)
+			defer signal.Stop(quit1)
+
+			serverRunning := true
 
 			for {
+				var upgradeCh <-chan string
+				if serverRunning && s != nil && s.GetApp() != nil {
+					upgradeCh = s.GetApp().UpgradeSignal
+				}
+
 				select {
 				case <-quit1:
-					s.logger.Info("Received shutdown signal, initiating graceful shutdown...")
-					s.sc.SendCloseSignal(nil)
+					if serverRunning && s != nil {
+						s.logger.Info("Received shutdown signal, initiating graceful shutdown...")
+						s.sc.SendCloseSignal(nil)
+					} else {
+						bootstrapLogger.Info("Received shutdown signal, exiting...")
+					}
 					// 等待并在处理后退出循环
 					goto wait_and_exit
 				case <-configChanged:
-					s.logger.Info("Reloading server due to config change...")
-					s.sc.SendCloseSignal(nil)
-					if err := s.sc.WaitClosed(); err != nil {
-						s.logger.Error("Failed to close old server during reload", zap.Error(err))
+					getLogger().Info("Validating new config before reload...", zap.String("file", runEnv.config))
+					if _, _, err := internalApp.LoadConfig(runEnv.config); err != nil {
+						getLogger().Error("Config validation failed, keeping current service running", zap.Error(err))
+						continue
 					}
+
+					if serverRunning && s != nil {
+						s.logger.Info("Reloading server due to config change...")
+						s.sc.SendCloseSignal(nil)
+						if err := s.sc.WaitClosed(); err != nil {
+							s.logger.Error("Failed to close old server during reload", zap.Error(err))
+						}
+						activeLogger.Store(bootstrapLogger)
+						s.CloseLogger()
+						serverRunning = false
+					}
+
 					// 重新初始化 server
 					newS, err := NewServer(runEnv)
 					if err != nil {
 						bootstrapLogger.Error("failed to re-initialize service after config change", zap.Error(err))
-						continue // 尝试继续运行旧实例（如果可能）或再次等待配置修复
+						continue // 等待配置修复后的下一次触发
 					}
 					s = newS
+					serverRunning = true
+					activeLogger.Store(s.logger)
 					s.logger.Info("Server re-initialized successfully")
 					continue // 重新进入 select 监听新 s 的 UpgradeSignal
-				case newBinaryPath := <-s.GetApp().UpgradeSignal:
+				case newBinaryPath := <-upgradeCh:
 					s.logger.Info("Received upgrade/restart signal, starting smooth restart...", zap.String("newBinary", newBinaryPath))
 
-					currentBinary, _ := os.Executable()
+					currentBinary, err := os.Executable()
+					if err != nil {
+						s.logger.Error("Failed to resolve current executable path, aborting upgrade", zap.Error(err))
+						continue
+					}
 					isRestartOnly := newBinaryPath == currentBinary
 
 					if !isRestartOnly {
@@ -162,14 +203,15 @@ func init() {
 						oldBinary := currentBinary + ".old"
 						_ = os.Remove(oldBinary)
 						if err := util.MoveFile(currentBinary, oldBinary); err != nil {
-							s.logger.Error("Failed to backup current binary", zap.Error(err))
-							return
+							s.logger.Error("Failed to backup current binary, keeping current service online", zap.Error(err))
+							continue
 						}
 						if err := util.MoveFile(newBinaryPath, currentBinary); err != nil {
-							s.logger.Error("Failed to replace binary", zap.Error(err))
-							// Try to restore?
-							_ = util.MoveFile(oldBinary, currentBinary)
-							return
+							s.logger.Error("Failed to replace binary, restoring backup and keeping current service online", zap.Error(err))
+							if restoreErr := util.MoveFile(oldBinary, currentBinary); restoreErr != nil {
+								s.logger.Error("Failed to restore original binary backup", zap.Error(restoreErr))
+							}
+							continue
 						}
 						if err := os.Chmod(currentBinary, 0755); err != nil {
 							s.logger.Error("Failed to set executable permission", zap.Error(err))
@@ -183,28 +225,36 @@ func init() {
 					}
 
 					// 2. Graceful shutdown (close servers, release ports)
+					w.Close()
 					s.sc.SendCloseSignal(nil)
 					if err := s.sc.WaitClosed(); err != nil {
 						s.logger.Error("Shutdown failed before restart", zap.Error(err))
 					}
+					activeLogger.Store(bootstrapLogger)
+					s.CloseLogger()
 
 					// 3. Restart
 					env := os.Environ()
 					args := os.Args
 					if err := internalApp.RestartProcess(currentBinary, args, env); err != nil {
-						s.logger.Error("Failed to restart process", zap.Error(err))
+						bootstrapLogger.Error("Failed to restart process", zap.Error(err))
 					}
 					return // 退出主循环
 				}
 			}
 
 		wait_and_exit:
+			w.Close()
 			// Wait for all shutdown handlers to complete (including App Container graceful shutdown)
 			// 等待所有关闭处理器完成（包括 App Container 的优雅关闭）
-			if err := s.sc.WaitClosed(); err != nil {
-				s.logger.Error("Shutdown completed with error", zap.Error(err))
-			} else {
-				s.logger.Info("Service has been shut down gracefully.")
+			if serverRunning && s != nil {
+				if err := s.sc.WaitClosed(); err != nil {
+					s.logger.Error("Shutdown completed with error", zap.Error(err))
+				} else {
+					s.logger.Info("Service has been shut down gracefully.")
+				}
+				activeLogger.Store(bootstrapLogger)
+				s.CloseLogger()
 			}
 
 		},

@@ -57,6 +57,46 @@ func TestProviderAuthCodeURLIncludesOIDCParameters(t *testing.T) {
 	}
 }
 
+func TestProviderAuthCodeURLMergesExistingEndpointQueryParams(t *testing.T) {
+	provider := &Provider{
+		config: ProviderConfig{
+			ClientID:    "fns",
+			RedirectURL: "https://fns.example.com/callback",
+			Scopes:      []string{"openid", "email"},
+		},
+		metadata: providerMetadata{
+			AuthorizationEndpoint: "https://idp.example.com/authorize?tenant=acme&prompt=login",
+		},
+	}
+
+	authURL := provider.AuthCodeURL("state-99", "nonce-99", "verifier-99")
+	if count := len(authURL) - len(url.QueryEscape("?")); count == 0 {
+		t.Fatal("unexpected empty url")
+	}
+	// Must contain exactly one '?' (no double '?')
+	qCount := 0
+	for i := 0; i < len(authURL); i++ {
+		if authURL[i] == '?' {
+			qCount++
+		}
+	}
+	if qCount != 1 {
+		t.Fatalf("AuthCodeURL(%q) contains %d '?' characters, want 1", authURL, qCount)
+	}
+
+	parsed, err := url.Parse(authURL)
+	if err != nil {
+		t.Fatalf("url.Parse(%q) error = %v", authURL, err)
+	}
+	q := parsed.Query()
+	if q.Get("tenant") != "acme" || q.Get("prompt") != "login" {
+		t.Fatalf("existing query params lost: %s", parsed.RawQuery)
+	}
+	if q.Get("client_id") != "fns" || q.Get("state") != "state-99" || q.Get("nonce") != "nonce-99" {
+		t.Fatalf("OIDC query params missing: %s", parsed.RawQuery)
+	}
+}
+
 func TestProviderExchangeVerifiesIDTokenAndNonce(t *testing.T) {
 	server, _ := newTestOIDCProvider(t, "nonce-1")
 	defer server.Close()

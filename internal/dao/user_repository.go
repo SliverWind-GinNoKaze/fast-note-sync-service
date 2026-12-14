@@ -109,15 +109,18 @@ func (r *userRepository) GetByUID(ctx context.Context, uid int64, onlyActive boo
 	return r.toDomain(m), nil
 }
 
-// GetByEmail retrieves user by email
-// GetByEmail 根据邮箱获取用户
+// GetByEmail retrieves user by email (case-insensitive to support legacy mixed-case emails, Issue #365)
+// GetByEmail 根据邮箱获取用户（大小写不敏感，兼容存量含大写字母邮箱）
 func (r *userRepository) GetByEmail(ctx context.Context, email string) (*domain.User, error) {
 	u := r.user().User
-	m, err := u.WithContext(ctx).Where(u.Email.Eq(email), u.IsDeleted.Eq(0)).First()
+	var m model.User
+	err := u.WithContext(ctx).UnderlyingDB().
+		Where("LOWER(email) = LOWER(?) AND is_deleted = 0", email).
+		First(&m).Error
 	if err != nil {
 		return nil, err
 	}
-	return r.toDomain(m), nil
+	return r.toDomain(&m), nil
 }
 
 // GetByUsername retrieves user by username

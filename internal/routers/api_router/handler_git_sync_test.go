@@ -105,7 +105,9 @@ func TestGitSyncHandler_DeleteConfig_Success(t *testing.T) {
 func TestGitSyncHandler_Validate_Success(t *testing.T) {
 	mockSvc := new(svcmocks.MockGitSyncService)
 
-	mockSvc.On("Validate", mock.Anything, mock.AnythingOfType("*dto.GitSyncValidateRequest")).Return(nil)
+	mockSvc.On("Validate", mock.Anything, mock.MatchedBy(func(req *dto.GitSyncValidateRequest) bool {
+		return req.UID == 1 && req.RepoURL == "https://github.com/user/repo.git"
+	})).Return(nil)
 
 	handler := newTestGitSyncHandler(mockSvc)
 	body := `{"repoUrl":"https://github.com/user/repo.git"}`

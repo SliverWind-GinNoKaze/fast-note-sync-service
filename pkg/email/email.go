@@ -23,6 +23,16 @@ func NewEmail(info *SMTPInfo) *Email {
 	return &Email{SMTPInfo: info}
 }
 
+func (e *Email) newDialer() *gomail.Dialer {
+	dialer := gomail.NewDialer(e.Host, e.Port, e.UserName, e.Password)
+	dialer.SSL = e.IsSSL
+	dialer.TLSConfig = &tls.Config{
+		ServerName:         e.Host,
+		InsecureSkipVerify: false,
+	}
+	return dialer
+}
+
 func (e *Email) SendMail(to []string, subject, body string) error {
 	m := gomail.NewMessage()
 	m.SetHeader("From", e.From)
@@ -30,7 +40,6 @@ func (e *Email) SendMail(to []string, subject, body string) error {
 	m.SetHeader("Subject", subject)
 	m.SetBody("text/html", body)
 
-	dialer := gomail.NewDialer(e.Host, e.Port, e.UserName, e.Password)
-	dialer.TLSConfig = &tls.Config{InsecureSkipVerify: e.IsSSL}
+	dialer := e.newDialer()
 	return dialer.DialAndSend(m)
 }

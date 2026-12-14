@@ -1,10 +1,15 @@
 package api_router
 
 import (
+	"bytes"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/haierkeys/fast-note-sync-service/internal/app"
@@ -12,8 +17,10 @@ import (
 	svcmocks "github.com/haierkeys/fast-note-sync-service/internal/service/mocks"
 	pkgapp "github.com/haierkeys/fast-note-sync-service/pkg/app"
 	"github.com/haierkeys/fast-note-sync-service/pkg/code"
+	"github.com/haierkeys/fast-note-sync-service/pkg/util"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 )
 
 // newFileTestContext creates a gin.Context suitable for FileHandler tests.
@@ -107,4 +114,81 @@ func TestFileHandler_Delete_Success(t *testing.T) {
 
 	assert.Equal(t, http.StatusOK, w.Code)
 	assertResponseCode(t, w, code.Success.Code())
+}
+
+func TestFileHandler_Upload_RejectsInvalidPath(t *testing.T) {
+	mockSvc := new(svcmocks.MockFileService)
+	testApp := app.NewTestApp(&app.Services{FileService: mockSvc})
+	wss := pkgapp.NewWebsocketServer(pkgapp.WSConfig{}, testApp)
+	handler := NewFileHandler(testApp, wss)
+
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	require.NoError(t, writer.WriteField("vault", "main"))
+	require.NoError(t, writer.WriteField("path", "../etc/passwd"))
+	part, err := writer.CreateFormFile("file", "passwd")
+	require.NoError(t, err)
+	_, err = part.Write([]byte("evil"))
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/file", &body)
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	c, _ := gin.CreateTestContext(w)
+	c.Request = req
+	c.Set("user_token", &pkgapp.UserEntity{UID: 1})
+
+	handler.Upload(c)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	assertResponseCode(t, w, code.ErrorInvalidPath.Code())
+	mockSvc.AssertNotCalled(t, "UpdateOrCreate", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+}
+
+func TestHashTempFile_MatchesEncodeHash32BytesForSmallAndLargeFiles(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{"empty", 0},
+		{"small", 12345},
+		{"large_over_10mb", util.FileHashThreshold + 4096},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := make([]byte, tc.size)
+			for i := range data {
+				data[i] = byte((i*31 + 7) & 0xff)
+			}
+			p := filepath.Join(tmpDir, tc.name+".bin")
+			require.NoError(t, os.WriteFile(p, data, 0644))
+
+			got, err := hashTempFile(p)
+			require.NoError(t, err)
+			assert.Equal(t, util.EncodeHash32Bytes(data), got)
+		})
+	}
+}
+
+func TestFileHandler_GetInfo_SetsSecureHeaders(t *testing.T) {
+	tmpDir := t.TempDir()
+	htmlPath := filepath.Join(tmpDir, "doc.html")
+	require.NoError(t, os.WriteFile(htmlPath, []byte("<html><script>alert(1)</script></html>"), 0644))
+
+	mockSvc := new(svcmocks.MockFileService)
+	mockSvc.On("GetContentInfo", mock.Anything, int64(1), mock.AnythingOfType("*dto.FileGetRequest")).
+		Return(htmlPath, "text/html; charset=utf-8", time.Now().UnixMilli(), `"etag"`, "doc.html", nil)
+
+	handler := newTestFileHandler(mockSvc)
+	c, w := newFileTestContext("GET", "/api/file?vault=main&path=doc.html", "", 1)
+
+	handler.GetInfo(c)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, "nosniff", w.Header().Get("X-Content-Type-Options"))
+	assert.Equal(t, "private, no-cache", w.Header().Get("Cache-Control"))
+	assert.Equal(t, "sandbox", w.Header().Get("Content-Security-Policy"))
+	assert.Contains(t, w.Header().Get("Content-Disposition"), "attachment")
 }

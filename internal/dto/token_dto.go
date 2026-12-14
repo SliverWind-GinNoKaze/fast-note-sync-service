@@ -13,21 +13,21 @@ type TokenIssueRequest struct {
 	Protocol    string `json:"protocol"`                      // Optional: explicit protocol dimension (p:) // 可选：明确的协议维度
 	Client      string `json:"client"`                        // Optional: explicit client dimension (c:) // 可选：明确的客户端维度
 	Function    string `json:"function"`                      // Optional: explicit function dimension (f:) // 可选：明确的功能维度
-	ExpiredDays int    `json:"expiredDays" binding:"min=1"`   // Expired days // 过期天数
-	BoundIP     string `json:"boundIp"`                       // Optional: Bound IP // 可选：绑定 IP
-	UserAgent   string `json:"userAgent"`                     // Optional: User Agent // 可选：User Agent
-	Vaults      string `json:"vaults"`                        // Optional: Restrict Vaults (comma-separated) // 可选：限制笔记库（逗号分隔）
+	ExpiredDays int    `json:"expiredDays" binding:"min=1,max=36500"` // Expired days (1-36500) // 过期天数（1-36500）
+	BoundIP     string `json:"boundIp"`                               // Optional: Bound IP // 可选：绑定 IP
+	UserAgent   string `json:"userAgent"`                             // Optional: User Agent // 可选：User Agent
+	Vaults      string `json:"vaults"`                                // Optional: Restrict Vaults (comma-separated) // 可选：限制笔记库（逗号分隔）
 }
 
 // TokenUpdateRequest defines the request to update a token's properties
 // TokenUpdateRequest 定义更新令牌属性的请求
 type TokenUpdateRequest struct {
-	ClientType  string `json:"clientType"`  // Client Type // 客户端类型
-	Scope       string `json:"scope"`       // Permission Scope // 权限范围
-	Protocol    string `json:"protocol"`    // Optional: explicit protocol dimension (p:) // 可选：明确的协议维度
-	Client      string `json:"client"`      // Optional: explicit client dimension (c:) // 可选：明确的客户端维度
-	Function    string `json:"function"`    // Optional: explicit function dimension (f:) // 可选：明确的功能维度
-	ExpiredDays int    `json:"expiredDays"` // Expired days // 过期天数
+	ClientType  string `json:"clientType"`                            // Client Type // 客户端类型
+	Scope       string `json:"scope"`                                 // Permission Scope // 权限范围
+	Protocol    string `json:"protocol"`                              // Optional: explicit protocol dimension (p:) // 可选：明确的协议维度
+	Client      string `json:"client"`                                // Optional: explicit client dimension (c:) // 可选：明确的客户端维度
+	Function    string `json:"function"`                              // Optional: explicit function dimension (f:) // 可选：明确的功能维度
+	ExpiredDays int    `json:"expiredDays" binding:"min=0,max=36500"` // Expired days (0 keeps existing expiry, 1-36500 updates expiry) // 过期天数（0 保持原有效期，1-36500 更新有效期）
 	BoundIP     string `json:"boundIp"`     // Optional: Bound IP // 可选：绑定 IP
 	UserAgent   string `json:"userAgent"`   // Optional: User Agent // 可选：User Agent
 	Vaults      string `json:"vaults"`      // Optional: Restrict Vaults (comma-separated) // 可选：限制笔记库（逗号分隔）

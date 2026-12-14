@@ -42,3 +42,26 @@ func TestNewLogger(t *testing.T) {
 	assert.NoError(t, err)
 	assert.True(t, stat.Size() > 0)
 }
+
+func TestNewLoggerWithCloser(t *testing.T) {
+	tmpDir := t.TempDir()
+	logFile := filepath.Join(tmpDir, "closer.log")
+
+	lg, closer, err := NewLoggerWithCloser(Config{
+		Level:      "info",
+		File:       logFile,
+		Production: true,
+	})
+	assert.NoError(t, err)
+	assert.NotNil(t, lg)
+	assert.NotNil(t, closer)
+
+	lg.Info("hello closer")
+	// Calling closer multiple times must be safe and idempotent
+	closer()
+	closer()
+
+	stat, err := os.Stat(logFile)
+	assert.NoError(t, err)
+	assert.True(t, stat.Size() > 0)
+}

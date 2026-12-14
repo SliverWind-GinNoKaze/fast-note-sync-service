@@ -56,7 +56,11 @@ func (t *UpdateSupportTask) Run(ctx context.Context) error {
 			url = fmt.Sprintf(SupportCNBRawURL, remoteLang)
 		}
 
-		records, err := t.fetchSupportRecords(url)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+
+		records, err := t.fetchSupportRecords(ctx, url)
 		if err != nil {
 			t.app.Logger().Warn("Failed to fetch support records", zap.String("lang", lang), zap.String("url", url), zap.Error(err))
 			continue
@@ -70,11 +74,15 @@ func (t *UpdateSupportTask) Run(ctx context.Context) error {
 	return nil
 }
 
-func (t *UpdateSupportTask) fetchSupportRecords(url string) ([]pkgapp.SupportRecord, error) {
+func (t *UpdateSupportTask) fetchSupportRecords(ctx context.Context, url string) ([]pkgapp.SupportRecord, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
 	client := http.Client{
 		Timeout: 10 * time.Second,
 	}
-	resp, err := client.Get(url)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}

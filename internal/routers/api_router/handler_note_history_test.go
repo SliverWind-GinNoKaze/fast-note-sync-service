@@ -35,10 +35,14 @@ func newNoteHistoryTestContext(method, url, body string, uid int64) (*gin.Contex
 	return c, w
 }
 
-func newTestNoteHistoryHandler(historySvc *svcmocks.MockNoteHistoryService) *NoteHistoryHandler {
-	testApp := app.NewTestApp(&app.Services{
+func newTestNoteHistoryHandler(historySvc *svcmocks.MockNoteHistoryService, vaultSvc ...*svcmocks.MockVaultService) *NoteHistoryHandler {
+	svcs := &app.Services{
 		NoteHistoryService: historySvc,
-	})
+	}
+	if len(vaultSvc) > 0 && vaultSvc[0] != nil {
+		svcs.VaultService = vaultSvc[0]
+	}
+	testApp := app.NewTestApp(svcs)
 	wss := pkgapp.NewWebsocketServer(pkgapp.WSConfig{}, testApp)
 	return NewNoteHistoryHandler(testApp, wss)
 }
@@ -91,12 +95,21 @@ func TestNoteHistoryHandler_List_Success(t *testing.T) {
 // TestNoteHistoryHandler_Restore_Success verifies successful restore from history
 func TestNoteHistoryHandler_Restore_Success(t *testing.T) {
 	mockSvc := new(svcmocks.MockNoteHistoryService)
+	mockVaultSvc := new(svcmocks.MockVaultService)
+
+	mockVaultSvc.On("MustGetID", mock.Anything, int64(1), "main").Return(int64(100), nil)
+	mockSvc.On("Get", mock.Anything, int64(1), int64(10)).Return(&dto.NoteHistoryDTO{
+		ID:      10,
+		NoteID:  1,
+		VaultID: 100,
+		Path:    "note1.md",
+	}, nil)
 
 	restoredNote := &dto.NoteDTO{ID: 1, Path: "note1.md", Action: ""}
 	mockSvc.On("RestoreFromHistory", mock.Anything, int64(1), int64(10)).
 		Return(restoredNote, nil)
 
-	handler := newTestNoteHistoryHandler(mockSvc)
+	handler := newTestNoteHistoryHandler(mockSvc, mockVaultSvc)
 	body := `{"vault":"main", "historyId":10}`
 	c, w := newNoteHistoryTestContext("PUT", "/api/note/history/restore", body, 1)
 
@@ -105,4 +118,62 @@ func TestNoteHistoryHandler_Restore_Success(t *testing.T) {
 	assert.Equal(t, http.StatusOK, w.Code)
 	assertResponseCode(t, w, code.Success.Code())
 	mockSvc.AssertExpectations(t)
+	mockVaultSvc.AssertExpectations(t)
+}
+
+func TestNoteHistoryHandler_Get_VaultAllowlistEnforced(t *testing.T) {
+	mockSvc := new(svcmocks.MockNoteHistoryService)
+	mockVaultSvc := new(svcmocks.MockVaultService)
+
+	mockSvc.On("Get", mock.Anything, int64(1), int64(10)).Return(&dto.NoteHistoryDTO{
+		ID:      10,
+		NoteID:  1,
+		VaultID: 100,
+		Path:    "secret.md",
+	}, nil)
+	mockVaultSvc.On("Get", mock.Anything, int64(1), int64(100)).Return(&dto.VaultDTO{
+		ID:   100,
+		Name: "VaultA",
+	}, nil)
+
+	handler := newTestNoteHistoryHandler(mockSvc, mockVaultSvc)
+
+	// Restricted to VaultB -> must reject VaultA history
+	c, w := newNoteHistoryTestContext("GET", "/api/note/history?id=10", "", 1)
+	c.Set("vaults", "VaultB")
+	handler.Get(c)
+	assert.Equal(t, http.StatusOK, w.Code)
+	assertResponseCode(t, w, code.ErrorAuthTokenScopeRestricted.Code())
+
+	// Restricted to VaultA -> allowed
+	c2, w2 := newNoteHistoryTestContext("GET", "/api/note/history?id=10", "", 1)
+	c2.Set("vaults", "VaultA")
+	handler.Get(c2)
+	assert.Equal(t, http.StatusOK, w2.Code)
+	assertResponseCode(t, w2, code.Success.Code())
+}
+
+func TestNoteHistoryHandler_Restore_CrossVaultHistoryRejected(t *testing.T) {
+	mockSvc := new(svcmocks.MockNoteHistoryService)
+	mockVaultSvc := new(svcmocks.MockVaultService)
+
+	// Request claims vault=VaultB (ID=200), but historyId=10 belongs to VaultA (ID=100)
+	mockVaultSvc.On("MustGetID", mock.Anything, int64(1), "VaultB").Return(int64(200), nil)
+	mockSvc.On("Get", mock.Anything, int64(1), int64(10)).Return(&dto.NoteHistoryDTO{
+		ID:      10,
+		NoteID:  1,
+		VaultID: 100,
+		Path:    "note-in-vault-a.md",
+	}, nil)
+
+	handler := newTestNoteHistoryHandler(mockSvc, mockVaultSvc)
+	body := `{"vault":"VaultB", "historyId":10}`
+	c, w := newNoteHistoryTestContext("PUT", "/api/note/history/restore", body, 1)
+	c.Set("vaults", "VaultB")
+
+	handler.Restore(c)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	assertResponseCode(t, w, code.ErrorAuthTokenScopeRestricted.Code())
+	mockSvc.AssertNotCalled(t, "RestoreFromHistory", mock.Anything, mock.Anything, mock.Anything)
 }

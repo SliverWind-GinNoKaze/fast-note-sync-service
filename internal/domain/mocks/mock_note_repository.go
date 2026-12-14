@@ -24,8 +24,24 @@ func (m *MockNoteRepository) GetByID(ctx context.Context, id, uid int64) (*domai
 	return args.Get(0).(*domain.Note), args.Error(1)
 }
 
+func (m *MockNoteRepository) GetMetaByID(ctx context.Context, id, uid int64) (*domain.Note, error) {
+	args := m.Called(ctx, id, uid)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).(*domain.Note), args.Error(1)
+}
+
 func (m *MockNoteRepository) GetByPathHash(ctx context.Context, pathHash string, vaultID, uid int64) (*domain.Note, error) {
 	args := m.Called(ctx, pathHash, vaultID, uid)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).(*domain.Note), args.Error(1)
+}
+
+func (m *MockNoteRepository) GetMetaByPathHash(ctx context.Context, pathHash string, vaultID, uid int64, includeDeleted bool) (*domain.Note, error) {
+	args := m.Called(ctx, pathHash, vaultID, uid, includeDeleted)
 	if args.Get(0) == nil {
 		return nil, args.Error(1)
 	}
@@ -136,6 +152,14 @@ func (m *MockNoteRepository) List(ctx context.Context, vaultID int64, page, page
 	return args.Get(0).([]*domain.Note), args.Error(1)
 }
 
+func (m *MockNoteRepository) ListMeta(ctx context.Context, vaultID int64, page, pageSize int, uid int64, keyword string, isRecycle bool, searchMode string, searchContent bool, sortBy string, sortOrder string) ([]*domain.Note, error) {
+	args := m.Called(ctx, vaultID, page, pageSize, uid, keyword, isRecycle, searchMode, searchContent, sortBy, sortOrder)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).([]*domain.Note), args.Error(1)
+}
+
 func (m *MockNoteRepository) ListCount(ctx context.Context, vaultID, uid int64, keyword string, isRecycle bool, searchMode string, searchContent bool, paths []string) (int64, error) {
 	args := m.Called(ctx, vaultID, uid, keyword, isRecycle, searchMode, searchContent, paths)
 	return args.Get(0).(int64), args.Error(1)
@@ -174,6 +198,14 @@ func (m *MockNoteRepository) ListByUpdatedTimestampPageMeta(ctx context.Context,
 }
 
 func (m *MockNoteRepository) ListContentUnchanged(ctx context.Context, uid int64) ([]*domain.Note, error) {
+	args := m.Called(ctx, uid)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).([]*domain.Note), args.Error(1)
+}
+
+func (m *MockNoteRepository) ListContentUnchangedMeta(ctx context.Context, uid int64) ([]*domain.Note, error) {
 	args := m.Called(ctx, uid)
 	if args.Get(0) == nil {
 		return nil, args.Error(1)
@@ -231,7 +263,23 @@ func (m *MockNoteRepository) ListByIDs(ctx context.Context, ids []int64, uid int
 	return args.Get(0).([]*domain.Note), args.Error(1)
 }
 
+func (m *MockNoteRepository) ListByIDsMeta(ctx context.Context, ids []int64, uid int64) ([]*domain.Note, error) {
+	args := m.Called(ctx, ids, uid)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).([]*domain.Note), args.Error(1)
+}
+
 func (m *MockNoteRepository) ListByPathPrefix(ctx context.Context, pathPrefix string, vaultID, uid int64) ([]*domain.Note, error) {
+	args := m.Called(ctx, pathPrefix, vaultID, uid)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).([]*domain.Note), args.Error(1)
+}
+
+func (m *MockNoteRepository) ListByPathPrefixMeta(ctx context.Context, pathPrefix string, vaultID, uid int64) ([]*domain.Note, error) {
 	args := m.Called(ctx, pathPrefix, vaultID, uid)
 	if args.Get(0) == nil {
 		return nil, args.Error(1)
@@ -253,7 +301,6 @@ func (m *MockNoteRepository) RebuildVaultIndex(ctx context.Context, uid, vaultID
 	args := m.Called(ctx, uid, vaultID)
 	return args.Error(0)
 }
-
 
 // Compile-time check: MockNoteRepository must implement domain.NoteRepository.
 // 编译时检查：MockNoteRepository 必须实现 domain.NoteRepository 接口。

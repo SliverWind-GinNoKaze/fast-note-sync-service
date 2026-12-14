@@ -5,11 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/haierkeys/fast-note-sync-service/internal/config"
@@ -18,7 +21,6 @@ import (
 	"github.com/haierkeys/fast-note-sync-service/pkg/app"
 	"github.com/haierkeys/fast-note-sync-service/pkg/code"
 	"github.com/haierkeys/fast-note-sync-service/pkg/safego"
-	"github.com/haierkeys/fast-note-sync-service/pkg/storage"
 	pkgstorage "github.com/haierkeys/fast-note-sync-service/pkg/storage"
 	"github.com/haierkeys/fast-note-sync-service/pkg/timex"
 	"github.com/haierkeys/fast-note-sync-service/pkg/util"
@@ -27,6 +29,20 @@ import (
 )
 
 var errNoUpdates = errors.New("no updates found")
+
+const backupResourcePageSize = 200
+
+// backupHistoryByIDDeleter is an optional extension interface that BackupRepository
+// implementations can satisfy to support deleting individual backup history records.
+// backupHistoryByIDDeleter 是可选扩展接口，供 BackupRepository 实现按单条 ID 删除历史记录。
+type backupHistoryByIDDeleter interface {
+	DeleteHistoryByID(ctx context.Context, id, uid int64) error
+}
+
+type runningBackupTask struct {
+	token  uint64
+	cancel context.CancelFunc
+}
 
 // DefaultRetentionDays is the fallback retention period (in days) applied when a
 // config's RetentionDays is left at 0. Must match the design intent in scripts/db.sql
@@ -49,23 +65,29 @@ type BackupService interface {
 }
 
 type backupService struct {
-	backupRepo     domain.BackupRepository
-	noteRepo       domain.NoteRepository
-	folderRepo     domain.FolderRepository
-	fileRepo       domain.FileRepository
-	vaultRepo      domain.VaultRepository
-	storageService StorageService
-	storageConfig  *config.StorageConfig
-	tempPath       string
-	logger         *zap.Logger
-	syncTimers     map[int64]*time.Timer
-	timerMu        sync.Mutex
-	ctx            context.Context
-	cancel         context.CancelFunc
-	wg             sync.WaitGroup
-	pendingSyncs   sync.Map                     // key: uid (int64), value: bool
-	runningTasks   map[int64]context.CancelFunc // key: configID
-	runningMu      sync.Mutex
+	backupRepo           domain.BackupRepository
+	noteRepo             domain.NoteRepository
+	folderRepo           domain.FolderRepository
+	fileRepo             domain.FileRepository
+	vaultRepo            domain.VaultRepository
+	storageService       StorageService
+	storageConfig        *config.StorageConfig
+	tempPath             string
+	logger               *zap.Logger
+	syncTimers           map[int64]*time.Timer
+	timerMu              sync.Mutex
+	ctx                  context.Context
+	cancel               context.CancelFunc
+	wg                   sync.WaitGroup
+	pendingMu            sync.Mutex
+	uidChangeVersion     map[int64]uint64             // uid -> monotonic change version
+	configConsumedVer    map[int64]uint64             // configID -> last consumed uid change version
+	configForcePending   map[int64]bool               // configID -> explicitly flagged pending (e.g. UpdateConfig)
+	runningTasks         map[int64]runningBackupTask  // key: configID
+	runningMu            sync.Mutex
+	stopped              bool
+	nextRunToken         atomic.Uint64
+	storageClientFactory func(ctx context.Context, uid int64, stDTO *dto.StorageDTO) (pkgstorage.Storager, error)
 }
 
 // NewBackupService creates BackupService instance
@@ -84,21 +106,27 @@ func NewBackupService(
 	if tempPath == "" {
 		tempPath = "storage/temp"
 	}
+	if logger == nil {
+		logger = zap.NewNop()
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &backupService{
-		backupRepo:     backupRepo,
-		noteRepo:       noteRepo,
-		folderRepo:     folderRepo,
-		fileRepo:       fileRepo,
-		vaultRepo:      vaultRepo,
-		storageService: storageService,
-		storageConfig:  storageConfig,
-		tempPath:       tempPath,
-		logger:         logger,
-		syncTimers:     make(map[int64]*time.Timer),
-		runningTasks:   make(map[int64]context.CancelFunc),
-		ctx:            ctx,
-		cancel:         cancel,
+		backupRepo:         backupRepo,
+		noteRepo:           noteRepo,
+		folderRepo:         folderRepo,
+		fileRepo:           fileRepo,
+		vaultRepo:          vaultRepo,
+		storageService:     storageService,
+		storageConfig:      storageConfig,
+		tempPath:           tempPath,
+		logger:             logger,
+		syncTimers:         make(map[int64]*time.Timer),
+		uidChangeVersion:   make(map[int64]uint64),
+		configConsumedVer:  make(map[int64]uint64),
+		configForcePending: make(map[int64]bool),
+		runningTasks:       make(map[int64]runningBackupTask),
+		ctx:                ctx,
+		cancel:             cancel,
 	}
 
 	// Startup sweep: reclaim orphaned backup staging files left behind by a
@@ -107,14 +135,82 @@ func NewBackupService(
 	// 启动清理：回收上次进程被杀/OOM 后残留的备份暂存文件（该场景下 per-run defer 不会执行）。
 	// 服务构造时不可能有正在进行的备份，因此可以安全地整体清空。
 	stagingDir := s.backupStagingDir()
-	if err := os.RemoveAll(stagingDir); err != nil && logger != nil {
+	if err := os.RemoveAll(stagingDir); err != nil {
 		logger.Warn("Failed to sweep stale backup staging dir", zap.String("dir", stagingDir), zap.Error(err))
 	}
-	if err := os.MkdirAll(stagingDir, 0o755); err != nil && logger != nil {
+	if err := os.MkdirAll(stagingDir, 0o755); err != nil {
 		logger.Warn("Failed to recreate backup staging dir", zap.String("dir", stagingDir), zap.Error(err))
 	}
 
 	return s
+}
+
+func (s *backupService) getLogger() *zap.Logger {
+	if s.logger != nil {
+		return s.logger
+	}
+	return zap.NewNop()
+}
+
+func (s *backupService) serviceCtx() context.Context {
+	if s.ctx != nil {
+		return s.ctx
+	}
+	return context.Background()
+}
+
+func (s *backupService) isServiceStopped() bool {
+	return s.ctx != nil && s.ctx.Err() != nil
+}
+
+func (s *backupService) markUIDPending(uid int64) {
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
+	if s.uidChangeVersion == nil {
+		s.uidChangeVersion = make(map[int64]uint64)
+	}
+	s.uidChangeVersion[uid]++
+}
+
+func (s *backupService) markConfigPending(configID int64) {
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
+	if s.configForcePending == nil {
+		s.configForcePending = make(map[int64]bool)
+	}
+	s.configForcePending[configID] = true
+}
+
+func (s *backupService) clearConfigPending(configID int64) {
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
+	delete(s.configForcePending, configID)
+	delete(s.configConsumedVer, configID)
+}
+
+func (s *backupService) consumeSyncPending(configID, uid int64) bool {
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
+	if s.uidChangeVersion == nil {
+		s.uidChangeVersion = make(map[int64]uint64)
+	}
+	if s.configConsumedVer == nil {
+		s.configConsumedVer = make(map[int64]uint64)
+	}
+	if s.configForcePending == nil {
+		s.configForcePending = make(map[int64]bool)
+	}
+
+	uidVer := s.uidChangeVersion[uid]
+	consumedVer := s.configConsumedVer[configID]
+	forced := s.configForcePending[configID]
+
+	if forced || uidVer > consumedVer {
+		s.configForcePending[configID] = false
+		s.configConsumedVer[configID] = uidVer
+		return true
+	}
+	return false
 }
 
 // backupStagingDir returns the directory used to stage in-progress backup
@@ -194,6 +290,13 @@ func (s *backupService) reconcileLastStatusFromHistory(ctx context.Context, conf
 	}
 
 	status, message := aggregateHistoryRunStatus(runRecords)
+	// Never downgrade a persisted Failed/Stopped status back to Success/NoUpdate based on
+	// an earlier run's history (failed runs do not advance LastRunTime).
+	// 切勿依据较早一次运行的成功历史将持久化的失败/停止状态覆盖回成功（失败运行不会推进 LastRunTime）。
+	if (config.LastStatus == domain.BackupStatusFailed || config.LastStatus == domain.BackupStatusStopped) &&
+		(status == domain.BackupStatusSuccess || status == domain.BackupStatusNoUpdate) {
+		return
+	}
 	// Only rewrite when the status itself is wrong. If the status already matches, keep
 	// the existing message written by finishTask, which carries richer context.
 	// 仅当状态本身错误时才覆盖；状态一致时保留 finishTask 写入的、更完整的消息。
@@ -313,10 +416,8 @@ func (s *backupService) UpdateConfig(ctx context.Context, uid int64, req *dto.Ba
 	}
 
 	// Trigger sync check immediately if enabled and type is sync
-	if updated.IsEnabled && (updated.Type == "sync") {
-
-		fmt.Println("Trigger sync check immediately if enabled and type is sync")
-		s.pendingSyncs.Store(uid, true)
+	if updated.IsEnabled && updated.Type == "sync" {
+		s.markConfigPending(updated.ID)
 	}
 
 	return s.configToDTO(ctx, updated), nil
@@ -333,6 +434,8 @@ func (s *backupService) DeleteConfig(ctx context.Context, uid int64, configID in
 	if config == nil {
 		return code.ErrorBackupConfigNotFound
 	}
+
+	s.clearConfigPending(configID)
 
 	return s.backupRepo.DeleteConfig(ctx, configID, uid)
 }
@@ -425,21 +528,11 @@ func (s *backupService) ExecuteUserBackup(ctx context.Context, uid int64, config
 	if !config.IsEnabled {
 		return code.ErrorBackupConfigDisabled
 	}
-	// Record error and propagate it back so the API layer can surface failures to the UI
-	// 记录错误并向上抛出，便于 API 层将失败状态展示到 UI（避免弹窗"假成功"）
-	if err := s.handleBackupSync(ctx, config, true); err != nil {
-		// Service shutdown errors bypass finishTask and are not persisted to history
-		if s.ctx.Err() != nil {
-			return err
-		}
-		s.logger.Warn("Manual backup completed with errors",
-			zap.Int64("uid", uid),
-			zap.Int64("configID", configID),
-			zap.Error(err),
-		)
-		return err
-	}
-	return nil
+
+	// Execute asynchronously bound to the service lifecycle context (not the HTTP request context)
+	// so long-running vault archives are not aborted by the 60s HTTP ContextTimeout.
+	// 使用服务级 context 在后台异步执行，解绑 HTTP 60s 请求超时，防止大库备份被中途掐断。
+	return s.startBackupAsync(config, true)
 }
 
 // ExecuteTaskBackups Poll and process all scheduled backup tasks
@@ -456,35 +549,124 @@ func (s *backupService) ExecuteTaskBackups(ctx context.Context) error {
 			continue
 		}
 
-		// Check if user has pending changes
-		_, pending := s.pendingSyncs.LoadAndDelete(config.UID)
-
 		isScheduled := config.NextRunTime.Before(now)
+		pending := false
 		shouldTrigger := false
 
-		if isScheduled {
-			shouldTrigger = true
-		} else if pending && config.Type == "sync" {
-			// Only "sync" type tasks are allowed to be triggered directly by changes (debounced)
+		if config.Type == "sync" {
+			// Consume per-config pending state without interfering with other configs of the same UID.
+			// 按 configID 独立消费待同步标记，不与同用户其他配置互相抢占。
+			pending = s.consumeSyncPending(config.ID, config.UID)
+			if isScheduled || pending {
+				shouldTrigger = true
+			}
+		} else if isScheduled {
+			// Full and incremental scheduled backups run strictly on schedule without consuming
+			// sync pending notifications or being gated by volatile in-memory pending flags.
+			// 全量与增量定时备份仅按计划触发，既不消费 sync 通知，也不受易失内存标记拦截。
 			shouldTrigger = true
 		}
 
 		if shouldTrigger {
-			s.logger.Info("Triggering backup task",
+			s.getLogger().Info("Triggering backup task",
 				zap.Int64("uid", config.UID),
+				zap.Int64("configID", config.ID),
 				zap.String("type", config.Type),
 				zap.Bool("isScheduled", isScheduled),
 				zap.Bool("isPending", pending),
 			)
-			safego.Go(s.logger, func() {
-				// Use service context to support graceful shutdown
-				if err := s.handleBackupSync(s.ctx, config, pending); err != nil {
-					s.logger.Error("Backup execution failed", zap.Int64("uid", config.UID), zap.Error(err))
-				}
-			})
+			if err := s.startBackupAsync(config, pending); err != nil {
+				s.getLogger().Warn("Failed to dispatch backup task",
+					zap.Int64("uid", config.UID),
+					zap.Int64("configID", config.ID),
+					zap.Error(err),
+				)
+			}
 		}
 	}
 
+	return nil
+}
+
+// acquireRunningTask registers a new task run under s.runningMu with a unique run token
+// and increments s.wg before returning so Shutdown's wg.Wait() cannot race with task launch.
+// Returns started=false when a non-sync task for the same configID is already running.
+func (s *backupService) acquireRunningTask(parentCtx context.Context, config *domain.BackupConfig) (taskCtx context.Context, release func(), started bool, err error) {
+	uid := config.UID
+	configID := config.ID
+
+	s.runningMu.Lock()
+	if s.stopped || s.isServiceStopped() {
+		s.runningMu.Unlock()
+		if s.ctx != nil && s.ctx.Err() != nil {
+			return nil, nil, false, s.ctx.Err()
+		}
+		return nil, nil, false, context.Canceled
+	}
+	if s.runningTasks == nil {
+		s.runningTasks = make(map[int64]runningBackupTask)
+	}
+
+	if existing, running := s.runningTasks[configID]; running {
+		if config.Type == "sync" {
+			// Sync task strategy: cancel old task, execute new one
+			// 同步任务策略：取消旧任务，执行新任务
+			s.getLogger().Info("Cancelling existing sync task to start a newer one", zap.Int64("uid", uid), zap.Int64("configID", configID))
+			existing.cancel()
+			delete(s.runningTasks, configID)
+		} else {
+			// Full/Incremental backup strategy: keep old task, ignore new one
+			// 全量/增量备份策略：保留旧任务，忽略新任务
+			s.runningMu.Unlock()
+			s.getLogger().Info("Backup task already running, skipping this trigger", zap.Int64("uid", uid), zap.Int64("configID", configID), zap.String("type", config.Type))
+			return nil, nil, false, nil
+		}
+	}
+
+	taskCtx, taskCancel := context.WithCancel(parentCtx)
+	runToken := s.nextRunToken.Add(1)
+	s.runningTasks[configID] = runningBackupTask{
+		token:  runToken,
+		cancel: taskCancel,
+	}
+	s.wg.Add(1)
+	s.runningMu.Unlock()
+
+	release = func() {
+		s.runningMu.Lock()
+		if cur, ok := s.runningTasks[configID]; ok && cur.token == runToken {
+			delete(s.runningTasks, configID)
+		}
+		s.runningMu.Unlock()
+		taskCancel()
+		s.wg.Done()
+	}
+	return taskCtx, release, true, nil
+}
+
+// startBackupAsync acquires the running slot and executes the backup task asynchronously
+// using the service-level context.
+func (s *backupService) startBackupAsync(config *domain.BackupConfig, isPending bool) error {
+	taskCtx, release, started, err := s.acquireRunningTask(s.serviceCtx(), config)
+	if err != nil {
+		return err
+	}
+	if !started {
+		return nil
+	}
+
+	// Clone config snapshot to avoid concurrent mutation across goroutines.
+	cfgCopy := *config
+	safego.Go(s.getLogger(), func() {
+		defer release()
+		if runErr := s.executeBackupTask(taskCtx, &cfgCopy, isPending); runErr != nil {
+			s.getLogger().Error("Backup execution failed",
+				zap.Int64("uid", cfgCopy.UID),
+				zap.Int64("configID", cfgCopy.ID),
+				zap.Error(runErr),
+			)
+		}
+	})
 	return nil
 }
 
@@ -528,49 +710,20 @@ func (s *backupService) calculateNextRunTime(config *domain.BackupConfig) {
 // handleBackupSync Core entry point for performing backup/sync
 // 执行备份/同步的核心入口
 func (s *backupService) handleBackupSync(ctx context.Context, config *domain.BackupConfig, isPending bool) error {
-	uid := config.UID
-	configID := config.ID
-
-	// 1. Concurrency conflict handling strategy
-	// 1. 并发冲突处理策略
-	s.runningMu.Lock()
-	if cancel, running := s.runningTasks[configID]; running {
-		if config.Type == "sync" {
-			// Sync task strategy: cancel old task, execute new one
-			// 同步任务策略：取消旧任务，执行新任务
-			s.logger.Info("Cancelling existing sync task to start a newer one", zap.Int64("uid", uid), zap.Int64("configID", configID))
-			cancel()
-			delete(s.runningTasks, configID)
-		} else {
-			// Full/Incremental backup strategy: keep old task, ignore new one
-			// 全量/增量备份策略：保留旧任务，忽略新任务
-			s.runningMu.Unlock()
-			s.logger.Info("Backup task already running, skipping this trigger", zap.Int64("uid", uid), zap.Int64("configID", configID), zap.String("type", config.Type))
-			return nil
-		}
+	taskCtx, release, started, err := s.acquireRunningTask(ctx, config)
+	if err != nil {
+		return err
 	}
+	if !started {
+		return nil
+	}
+	defer release()
 
-	// Create context with cancel function
-	// 创建带取消功能的 context
-	taskCtx, taskCancel := context.WithCancel(ctx)
-	s.runningTasks[configID] = taskCancel
-	s.runningMu.Unlock()
+	return s.executeBackupTask(taskCtx, config, isPending)
+}
 
-	// Cleanup on task finish
-	// 任务结束时的清理
-	defer func() {
-		s.runningMu.Lock()
-		if _, ok := s.runningTasks[configID]; ok {
-			// Ensure current cancel record is cleaned up
-			// 确保清理当前的 cancel 记录
-			delete(s.runningTasks, configID)
-		}
-		s.runningMu.Unlock()
-		taskCancel() // Release resources // 释放资源
-	}()
-
-	s.wg.Add(1)
-	defer s.wg.Done()
+func (s *backupService) executeBackupTask(taskCtx context.Context, config *domain.BackupConfig, isPending bool) error {
+	uid := config.UID
 
 	// Check if context is already done
 	select {
@@ -584,9 +737,11 @@ func (s *backupService) handleBackupSync(ctx context.Context, config *domain.Bac
 
 	shouldRun := false
 	switch config.Type {
-	case "full":
+	case "full", "incremental":
+		// Incremental backups are never gated by volatile in-memory pending flags;
+		// they query DB changes since prevRunTime and short-circuit cleanly when count == 0.
 		shouldRun = true
-	case "incremental", "sync":
+	case "sync":
 		// Exception: If it's the first run (prevRunTime is zero), we must execute to create a base backup.
 		if isPending || prevRunTime.IsZero() {
 			shouldRun = true
@@ -596,12 +751,12 @@ func (s *backupService) handleBackupSync(ctx context.Context, config *domain.Bac
 	}
 
 	if !shouldRun {
-		s.logger.Info("Skipping backup: no pending changes", zap.Int64("uid", uid), zap.String("type", config.Type))
+		s.getLogger().Info("Skipping backup: no pending changes", zap.Int64("uid", uid), zap.String("type", config.Type))
 		s.recordNoUpdateHistory(taskCtx, config, startTime)
 		return s.finishTask(taskCtx, config, errNoUpdates, 0, 0, startTime)
 	}
 
-	s.logger.Info("handleBackupSync start", zap.Int64("uid", uid), zap.String("type", config.Type))
+	s.getLogger().Info("handleBackupSync start", zap.Int64("uid", uid), zap.String("type", config.Type))
 
 	// 2. Set running status (Running)
 	// 2. 设置运行状态 (Running)
@@ -758,8 +913,10 @@ func (s *backupService) runSync(ctx context.Context, config *domain.BackupConfig
 			s.logger.Info("Storage is disabled, skipping", zap.Int64("sid", sid))
 			continue
 		}
-		if st.Type == storage.LOCAL {
-			st.CustomPath = filepath.Join(strconv.FormatInt(config.UID, 10), strconv.FormatInt(config.VaultID, 10), st.CustomPath)
+		if st.Type == pkgstorage.LOCAL {
+			stCopy := *st
+			stCopy.CustomPath = filepath.Join(strconv.FormatInt(config.UID, 10), strconv.FormatInt(config.VaultID, 10), st.CustomPath)
+			st = &stCopy
 		}
 		if _, err := s.syncFiles(ctx, config.UID, config.VaultID, config.ID, st, startTime, lastRun, config.IncludeVaultName); err != nil {
 			s.logger.Warn("Sync to storage failed", zap.Int64("sid", sid), zap.String("type", st.Type), zap.Error(err))
@@ -775,23 +932,28 @@ func (s *backupService) runSync(ctx context.Context, config *domain.BackupConfig
 // finishTask Update final status and cleanup after task completion
 // 任务完成后的状态更新与清理
 func (s *backupService) finishTask(ctx context.Context, config *domain.BackupConfig, err error, fileCount, fileSize int64, startTime time.Time) error {
-	config.LastRunTime = startTime // Update last run time // 更新最后执行时间
+	isCancelled := s.isServiceStopped() || (ctx != nil && ctx.Err() != nil)
 
-	if s.ctx.Err() != nil {
-		// Service shutdown or context cancelled
+	if isCancelled {
+		// Service shutdown or context cancelled — never advance LastRunTime watermark
 		config.LastStatus = domain.BackupStatusStopped // 4: Stopped // 4: 停止
 		config.LastMessage = "Backup stopped by system"
 		if err != nil {
 			config.LastMessage += fmt.Sprintf(": %v", err)
 		}
 	} else if err == nil {
+		// Only advance watermark when the backup succeeded completely
+		config.LastRunTime = startTime
 		config.LastStatus = domain.BackupStatusSuccess // 2: Success // 2: 成功
 		config.LastMessage = "Backup completed successfully"
 	} else if errors.Is(err, errNoUpdates) {
+		// No updates found is a clean watermark advance
+		config.LastRunTime = startTime
 		config.LastStatus = domain.BackupStatusNoUpdate // 5: No update // 5: 无更新
 		config.LastMessage = "Backup success, no updates found"
 		err = nil // Clear error for return
 	} else {
+		// Any failure (export, DB, zip, upload, sync) must NOT advance LastRunTime
 		config.LastStatus = domain.BackupStatusFailed // 3: Failed // 3: 失败
 		config.LastMessage = fmt.Sprintf("Backup failed: %v", err)
 	}
@@ -814,46 +976,168 @@ func (s *backupService) finishTask(ctx context.Context, config *domain.BackupCon
 		}
 
 		if !cutoffTime.IsZero() {
-			// 1. Fetch old history before deleting from DB
-			// 1. 在从 DB 删除前获取旧的历史记录
-			oldHistories, err := s.backupRepo.ListOldHistory(saveCtx, config.UID, config.ID, cutoffTime)
-			if err != nil {
-				s.logger.Error("Failed to list old backup history for cleanup", zap.Error(err))
-			} else {
-				// 2. Delete corresponding files in storage for non-sync backups
-				// 2. 对于非同步备份，删除存储中对应的文件
-				for _, history := range oldHistories {
-					if history.Type != "sync" && history.FilePath != "" {
-						st, err := s.storageService.Get(saveCtx, history.UID, history.StorageID)
-						if err != nil || st == nil || !st.IsEnabled {
-							s.logger.Warn("Could not get storage client for cleanup or storage disabled", zap.Int64("sid", history.StorageID), zap.Error(err))
-							continue
-						}
-
-						client, err := s.getStorageClient(saveCtx, history.UID, st)
-						if err != nil {
-							s.logger.Warn("Failed to initialize storage client for cleanup", zap.Error(err))
-							continue
-						}
-
-						if err := client.Delete(history.FilePath); err != nil {
-							s.logger.Warn("Failed to delete old backup file", zap.String("file", history.FilePath), zap.Error(err))
-						} else {
-							s.logger.Info("Successfully deleted old backup file", zap.String("file", history.FilePath))
-						}
-					}
-				}
-			}
-
-			// 3. Delete records from database
-			// 3. 从数据库中删除记录
-			if err := s.backupRepo.DeleteOldHistory(saveCtx, config.UID, config.ID, cutoffTime); err != nil {
-				s.logger.Error("Failed to delete old backup history records from database", zap.Error(err))
-			}
+			s.cleanupOldHistory(saveCtx, config, cutoffTime)
 		}
 	}
 
 	return err
+}
+
+// isStorageObjectNotFound returns true when a storage delete error indicates the
+// remote object is already absent (so removing the DB history record will not leak an orphan).
+func isStorageObjectNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, fs.ErrNotExist) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "nosuchkey") ||
+		strings.Contains(msg, "not found") ||
+		strings.Contains(msg, "404") ||
+		strings.Contains(msg, "no such file") ||
+		strings.Contains(msg, "does not exist")
+}
+
+// effectiveArchivePath constructs the stored remote archive path snapshot including CustomPath.
+func effectiveArchivePath(customPath, fileName string) string {
+	trimmed := strings.Trim(customPath, "/")
+	if trimmed == "" {
+		return fileName
+	}
+	return path.Join(trimmed, fileName)
+}
+
+// cleanupOldHistory deletes expired remote backup files first and only deletes
+// backup_history DB records whose remote objects were confirmed removed (or absent).
+func (s *backupService) cleanupOldHistory(ctx context.Context, config *domain.BackupConfig, cutoffTime time.Time) {
+	// 1. Fetch old history before deleting anything from DB.
+	// If listing fails, abort cleanup completely so remote files cannot become permanent orphans.
+	oldHistories, err := s.backupRepo.ListOldHistory(ctx, config.UID, config.ID, cutoffTime)
+	if err != nil {
+		s.getLogger().Error("Failed to list old backup history for cleanup, aborting", zap.Error(err))
+		return
+	}
+	if len(oldHistories) == 0 {
+		return
+	}
+
+	byIDDeleter, supportsByID := s.backupRepo.(backupHistoryByIDDeleter)
+	var (
+		failedCount    int
+		earliestFailed time.Time
+		succeededTimes []time.Time
+	)
+
+	// 2. Delete remote files one by one; only delete DB rows when remote deletion is confirmed.
+	for _, history := range oldHistories {
+		remoteDeleted := true
+		if history.Type != "sync" && history.FilePath != "" {
+			remoteDeleted = s.deleteOldBackupFile(ctx, history)
+		}
+
+		if !remoteDeleted {
+			failedCount++
+			if !history.CreatedAt.IsZero() && (earliestFailed.IsZero() || history.CreatedAt.Before(earliestFailed)) {
+				earliestFailed = history.CreatedAt
+			}
+			continue
+		}
+
+		if supportsByID {
+			if err := byIDDeleter.DeleteHistoryByID(ctx, history.ID, history.UID); err != nil {
+				s.getLogger().Error("Failed to delete old backup history record by ID",
+					zap.Int64("historyID", history.ID),
+					zap.Error(err),
+				)
+			}
+		} else {
+			succeededTimes = append(succeededTimes, history.CreatedAt)
+		}
+	}
+
+	if supportsByID {
+		return
+	}
+
+	// 3. Fallback when BackupRepository only supports cutoff-based DeleteOldHistory:
+	// - If all remote deletions succeeded, remove all records before cutoffTime.
+	// - If any failed, only remove records strictly older than earliestFailed so no failed record is lost.
+	if failedCount == 0 {
+		if err := s.backupRepo.DeleteOldHistory(ctx, config.UID, config.ID, cutoffTime); err != nil {
+			s.getLogger().Error("Failed to delete old backup history records from database", zap.Error(err))
+		}
+		return
+	}
+
+	if !earliestFailed.IsZero() {
+		hasOlderSuccess := false
+		for _, ts := range succeededTimes {
+			if !ts.IsZero() && ts.Before(earliestFailed) {
+				hasOlderSuccess = true
+				break
+			}
+		}
+		if hasOlderSuccess {
+			if err := s.backupRepo.DeleteOldHistory(ctx, config.UID, config.ID, earliestFailed); err != nil {
+				s.getLogger().Error("Failed to delete partially cleaned backup history records", zap.Error(err))
+			}
+		}
+	}
+}
+
+func (s *backupService) deleteOldBackupFile(ctx context.Context, history *domain.BackupHistory) bool {
+	st, err := s.storageService.Get(ctx, history.UID, history.StorageID)
+	if err != nil || st == nil || !st.IsEnabled {
+		s.getLogger().Warn("Could not get storage client for cleanup or storage disabled; keeping history record for retry",
+			zap.Int64("historyID", history.ID),
+			zap.Int64("sid", history.StorageID),
+			zap.Error(err),
+		)
+		return false
+	}
+
+	stCopy := *st
+	deleteKey := history.FilePath
+	// If FilePath already includes a CustomPath snapshot (contains '/'), clear CustomPath on the
+	// client so changes to the storage's CustomPath do not break deletion of older archives.
+	// Legacy bare filenames (no '/') keep st.CustomPath for backward compatibility.
+	if strings.Contains(deleteKey, "/") {
+		stCopy.CustomPath = ""
+		deleteKey = strings.TrimPrefix(deleteKey, "/")
+	}
+
+	client, err := s.getStorageClient(ctx, history.UID, &stCopy)
+	if err != nil {
+		s.getLogger().Warn("Failed to initialize storage client for cleanup; keeping history record for retry",
+			zap.Int64("historyID", history.ID),
+			zap.Error(err),
+		)
+		return false
+	}
+
+	if err := client.Delete(deleteKey); err != nil {
+		if isStorageObjectNotFound(err) {
+			s.getLogger().Info("Old backup file already absent in storage, treating cleanup as succeeded",
+				zap.Int64("historyID", history.ID),
+				zap.String("file", history.FilePath),
+			)
+			return true
+		}
+		s.getLogger().Warn("Failed to delete old backup file; keeping history record for retry",
+			zap.Int64("historyID", history.ID),
+			zap.String("file", history.FilePath),
+			zap.Error(err),
+		)
+		return false
+	}
+
+	s.getLogger().Info("Successfully deleted old backup file",
+		zap.Int64("historyID", history.ID),
+		zap.String("file", history.FilePath),
+	)
+	return true
 }
 
 // exportArchiveFiles Export files to be backed up to temp directory for subsequent archiving
@@ -894,13 +1178,16 @@ func (s *backupService) exportArchiveFiles(ctx context.Context, uid, vaultID int
 				// This can happen when the DB record exists but the file
 				// has been manually deleted or lost due to data inconsistency.
 				if os.IsNotExist(err) {
-					s.logger.Warn("Skipping backup of missing file",
+					s.getLogger().Warn("Skipping backup of missing file",
 						zap.String("path", path),
 						zap.String("localPath", localPath))
 					return nil
 				}
 				return err
 			}
+		}
+		if !mtime.IsZero() {
+			_ = os.Chtimes(destPath, mtime, mtime)
 		}
 		totalCount++
 		totalSize += localSize
@@ -925,7 +1212,7 @@ func (s *backupService) uploadArchive(ctx context.Context, uid, configId int64, 
 		Status:    domain.BackupStatusRunning,
 		FileCount: count,
 		FileSize:  size,
-		FilePath:  fileName,
+		FilePath:  effectiveArchivePath(stDTO.CustomPath, fileName),
 		Password:  password,
 	}
 
@@ -1093,46 +1380,117 @@ func (s *backupService) forEachResource(ctx context.Context, uid int64, v *domai
 		return ctx.Err()
 	}
 
-	// 1. Handle notes
-	// 1. 处理笔记
-	var notes []*domain.Note
-	var err error
+	// 1. Handle notes in paginated batches to bound peak memory usage
+	// 1. 分页流式处理笔记，避免大库一次性加载导致内存峰值
 	if incremental && !lastRun.IsZero() {
-		notes, err = s.noteRepo.ListByUpdatedTimestamp(ctx, lastRun.UnixMilli(), v.ID, uid)
+		sinceTs := lastRun.UnixMilli()
+		for offset := 0; ; offset += backupResourcePageSize {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			notes, err := s.noteRepo.ListByUpdatedTimestampPage(ctx, sinceTs, v.ID, uid, offset, backupResourcePageSize)
+			if err != nil {
+				return err
+			}
+			if len(notes) == 0 {
+				break
+			}
+			if err := s.processResourceNotes(ctx, v, notes, action); err != nil {
+				return err
+			}
+			if len(notes) < backupResourcePageSize {
+				break
+			}
+		}
 	} else {
-		// List notes // 列出笔记
-		// List(ctx, vaultID, page, pageSize, uid, keyword, isDeleted, sort, isAsc, tag, folder)
-		notes, err = s.noteRepo.List(ctx, v.ID, 1, 1000000, uid, "", false, "", false, "", "", nil)
+		for page := 1; ; page++ {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			// List(ctx, vaultID, page, pageSize, uid, keyword, isRecycle, searchMode, searchContent, sortBy, sortOrder, paths)
+			notes, err := s.noteRepo.List(ctx, v.ID, page, backupResourcePageSize, uid, "", false, "", false, "", "", nil)
+			if err != nil {
+				return err
+			}
+			if len(notes) == 0 {
+				break
+			}
+			if err := s.processResourceNotes(ctx, v, notes, action); err != nil {
+				return err
+			}
+			if len(notes) < backupResourcePageSize {
+				break
+			}
+		}
 	}
 
-	if err != nil {
-		return err
+	// 2. Handle attachments in paginated batches
+	// 2. 分页流式处理附件
+	if incremental && !lastRun.IsZero() {
+		sinceTs := lastRun.UnixMilli()
+		for offset := 0; ; offset += backupResourcePageSize {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			files, err := s.fileRepo.ListByUpdatedTimestampPage(ctx, sinceTs, v.ID, uid, offset, backupResourcePageSize)
+			if err != nil {
+				return err
+			}
+			if len(files) == 0 {
+				break
+			}
+			if err := s.processResourceFiles(ctx, v, files, action); err != nil {
+				return err
+			}
+			if len(files) < backupResourcePageSize {
+				break
+			}
+		}
+	} else {
+		for page := 1; ; page++ {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			files, err := s.fileRepo.List(ctx, v.ID, page, backupResourcePageSize, uid, "", false, "", "")
+			if err != nil {
+				return err
+			}
+			if len(files) == 0 {
+				break
+			}
+			if err := s.processResourceFiles(ctx, v, files, action); err != nil {
+				return err
+			}
+			if len(files) < backupResourcePageSize {
+				break
+			}
+		}
 	}
+
+	return nil
+}
+
+func (s *backupService) processResourceNotes(ctx context.Context, v *domain.Vault, notes []*domain.Note, action resourceAction) error {
 	for _, n := range notes {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		path := n.Path
-		if filepath.Ext(path) != ".md" {
-			path += ".md"
+		notePath := n.Path
+		if filepath.Ext(notePath) == "" {
+			notePath += ".md"
 		}
-		if err := action(v, path, true, []byte(n.Content), int64(len(n.Content)), "", time.UnixMilli(n.Mtime), n.IsDeleted()); err != nil {
+		var mtime time.Time
+		if n.Mtime > 0 {
+			mtime = time.UnixMilli(n.Mtime)
+		}
+		if err := action(v, notePath, true, []byte(n.Content), int64(len(n.Content)), "", mtime, n.IsDeleted()); err != nil {
 			return err
 		}
 	}
+	return nil
+}
 
-	// 2. Handle attachments
-	// 2. 处理附件
-	var files []*domain.File
-	if incremental && !lastRun.IsZero() {
-		files, err = s.fileRepo.ListByUpdatedTimestamp(ctx, lastRun.UnixMilli(), v.ID, uid)
-	} else {
-		files, err = s.fileRepo.List(ctx, v.ID, 1, 1000000, uid, "", false, "", "")
-	}
-
-	if err != nil {
-		return err
-	}
+func (s *backupService) processResourceFiles(ctx context.Context, v *domain.Vault, files []*domain.File, action resourceAction) error {
 	for _, f := range files {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -1144,17 +1502,27 @@ func (s *backupService) forEachResource(ctx context.Context, uid int64, v *domai
 				size = info.Size()
 			}
 		}
-		if err := action(v, f.Path, false, nil, size, f.SavePath, time.UnixMilli(f.Mtime), f.IsDeleted()); err != nil {
+		var mtime time.Time
+		if f.Mtime > 0 {
+			mtime = time.UnixMilli(f.Mtime)
+		}
+		if err := action(v, f.Path, false, nil, size, f.SavePath, mtime, f.IsDeleted()); err != nil {
 			return err
 		}
 	}
-
 	return nil
 }
 
 // getStorageClient Get and initialize storage client
 // 获取并初始化存储客户端
 func (s *backupService) getStorageClient(ctx context.Context, uid int64, stDTO *dto.StorageDTO) (pkgstorage.Storager, error) {
+	if s.storageClientFactory != nil {
+		return s.storageClientFactory(ctx, uid, stDTO)
+	}
+	savePath := ""
+	if s.storageConfig != nil {
+		savePath = s.storageConfig.LocalFS.SavePath
+	}
 	sConfig := &pkgstorage.Config{
 		Type:            stDTO.Type,
 		CustomPath:      stDTO.CustomPath,
@@ -1166,7 +1534,7 @@ func (s *backupService) getStorageClient(ctx context.Context, uid int64, stDTO *
 		AccountID:       stDTO.AccountID,
 		User:            stDTO.User,
 		Password:        stDTO.Password,
-		SavePath:        s.storageConfig.LocalFS.SavePath,
+		SavePath:        savePath,
 	}
 
 	return pkgstorage.NewClient(sConfig)
@@ -1211,42 +1579,58 @@ func (s *backupService) recordNoUpdateHistory(ctx context.Context, config *domai
 const syncDebounceDelay = 30 * time.Second
 
 // NotifyUpdated Trigger debounced incremental sync task
-// Called when note/file/folder changes, executes ExecuteUserBackup after syncDebounceDelay
+// Called when note/file/folder changes, marks UID change version after syncDebounceDelay
 // 触发防抖的增量同步任务
-// 当笔记/文件/目录发生变更时调用，会在延迟 syncDebounceDelay 后执行 ExecuteUserBackup
+// 当笔记/文件/目录发生变更时调用，会在延迟 syncDebounceDelay 后递增该用户的变更版本号
 func (s *backupService) NotifyUpdated(uid int64) {
 	s.timerMu.Lock()
 	defer s.timerMu.Unlock()
 
+	if s.syncTimers == nil {
+		s.syncTimers = make(map[int64]*time.Timer)
+	}
 	if timer, ok := s.syncTimers[uid]; ok {
 		timer.Stop()
 	}
 
-	s.syncTimers[uid] = time.AfterFunc(syncDebounceDelay, func() {
-		s.logger.Info("Triggering debounced sync (memory flag)", zap.Int64("uid", uid))
+	var curTimer *time.Timer
+	curTimer = time.AfterFunc(syncDebounceDelay, func() {
+		s.getLogger().Info("Triggering debounced sync (memory version)", zap.Int64("uid", uid))
 
-		// Set in-memory flag instead of DB write // 设置内存标志而非 DB 写入
-		s.pendingSyncs.Store(uid, true)
+		// Increment monotonic per-UID change version so every sync config for this UID sees it independently
+		s.markUIDPending(uid)
 
 		s.timerMu.Lock()
-		delete(s.syncTimers, uid)
+		if s.syncTimers[uid] == curTimer {
+			delete(s.syncTimers, uid)
+		}
 		s.timerMu.Unlock()
 	})
+	s.syncTimers[uid] = curTimer
 }
 
 // Shutdown Clean up resources and handle state changes during shutdown
 // 停止服务，清理资源并处理关闭时的状态变更
 func (s *backupService) Shutdown(ctx context.Context) error {
-	// 1. Signal all background tasks to stop
-	// 1. 通知所有后台任务停止
-	s.cancel()
+	// 1. Mark stopped under runningMu and signal all background tasks to stop so no new
+	// goroutine can call s.wg.Add(1) after this point.
+	// 1. 在 runningMu 下标记停止并取消所有活跃任务，防止与 wg.Wait() 产生竞态。
+	s.runningMu.Lock()
+	s.stopped = true
+	if s.cancel != nil {
+		s.cancel()
+	}
+	for _, task := range s.runningTasks {
+		task.cancel()
+	}
+	s.runningMu.Unlock()
 
 	s.timerMu.Lock()
 	// Stop all pending sync timers
 	// 停止所有待执行的同步定时器
 	for uid, timer := range s.syncTimers {
 		if timer.Stop() {
-			s.logger.Info("Stopped pending sync timer during shutdown", zap.Int64("uid", uid))
+			s.getLogger().Info("Stopped pending sync timer during shutdown", zap.Int64("uid", uid))
 		}
 	}
 	// Clear the map
@@ -1256,8 +1640,6 @@ func (s *backupService) Shutdown(ctx context.Context) error {
 
 	// 2. Wait for active backup/sync tasks to finish or abort
 	// 2. 等待活跃的备份/同步任务完成或中止
-	// We use a channel to support timeout if needed, though ctx passed to Shutdown usually handles timeout
-	// 我们使用 channel 来支持必要的超时，尽管传给 Shutdown 的 ctx 通常会处理超时
 	done := make(chan struct{})
 	go func() {
 		s.wg.Wait()
@@ -1266,9 +1648,9 @@ func (s *backupService) Shutdown(ctx context.Context) error {
 
 	select {
 	case <-done:
-		s.logger.Info("All backup tasks finished successfully during shutdown")
+		s.getLogger().Info("All backup tasks finished successfully during shutdown")
 	case <-ctx.Done():
-		s.logger.Warn("Shutdown context expired before all backup tasks finished")
+		s.getLogger().Warn("Shutdown context expired before all backup tasks finished")
 		return ctx.Err()
 	}
 

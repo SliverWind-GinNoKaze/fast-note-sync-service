@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -173,6 +174,8 @@ func (s *fileService) domainToDTO(file *domain.File) *dto.FileDTO {
 // Get retrieves a single file
 // Get 获取单条文件
 func (s *fileService) Get(ctx context.Context, uid int64, params *dto.FileGetRequest) (*dto.FileDTO, error) {
+	params.Path, params.PathHash = normalizePathAndHash(params.Path, params.PathHash)
+
 	// Use VaultService.MustGetID to retrieve VaultID
 	// 使用 VaultService.MustGetID 获取 VaultID
 	vaultID, err := s.vaultService.MustGetID(ctx, uid, params.Vault)
@@ -191,6 +194,10 @@ func (s *fileService) Get(ctx context.Context, uid int64, params *dto.FileGetReq
 // UpdateCheck checks if file needs updating
 // UpdateCheck 检查文件是否需要更新
 func (s *fileService) UpdateCheck(ctx context.Context, uid int64, params *dto.FileUpdateCheckRequest) (string, *dto.FileDTO, error) {
+	params.Path, params.PathHash = normalizePathAndHash(params.Path, params.PathHash)
+	params.Mtime = util.NormalizeTimestampMillis(params.Mtime)
+	params.Ctime = util.NormalizeTimestampMillis(params.Ctime)
+
 	// Use VaultService.MustGetID to retrieve VaultID
 	// 使用 VaultService.MustGetID 获取 VaultID
 	vaultID, err := s.vaultService.MustGetID(ctx, uid, params.Vault)
@@ -202,9 +209,12 @@ func (s *fileService) UpdateCheck(ctx context.Context, uid int64, params *dto.Fi
 	if file != nil {
 		fileDTO := s.domainToDTO(file)
 
-		// Check if file is deleted
-		// 检查文件是否已删除
+		// Check if file is deleted (tombstone time arbitration, PR #480)
+		// 检查文件是否已删除（软删墓碑时间仲裁，PR #480）
 		if file.Action == domain.FileActionDelete {
+			if isStaleOverTombstone(params.Mtime, params.Ctime, file.UpdatedTimestamp) {
+				return "Delete", fileDTO, nil
+			}
 			return "Create", nil, nil
 		}
 
@@ -238,7 +248,10 @@ func (s *fileService) UpdateCheck(ctx context.Context, uid int64, params *dto.Fi
 // UpdateOrCreate creates or modifies a file
 // UpdateOrCreate 创建或修改文件
 func (s *fileService) UpdateOrCreate(ctx context.Context, uid int64, params *dto.FileUpdateRequest, mtimeCheck bool) (bool, *dto.FileDTO, error) {
-	// Use VaultService.MustGetID to retrieve VaultID
+	params.Path, params.PathHash = normalizePathAndHash(params.Path, params.PathHash)
+	params.Mtime = util.NormalizeTimestampMillis(params.Mtime)
+	params.Ctime = util.NormalizeTimestampMillis(params.Ctime)
+
 	// Use VaultService.MustGetID to retrieve VaultID
 	// 使用 VaultService.MustGetID 获取 VaultID
 	vaultID, err := s.vaultService.MustGetID(ctx, uid, params.Vault)
@@ -268,6 +281,12 @@ func (s *fileService) UpdateOrCreate(ctx context.Context, uid int64, params *dto
 
 		if file != nil {
 			isNew = false
+			// Tombstone time arbitration: reject stale uploads from offline clients trying to resurrect a deleted file (PR #480)
+			// 软删墓碑时间仲裁：拒绝陈旧离线客户端复活已删除附件（PR #480）
+			if mtimeCheck && file.Action == domain.FileActionDelete && isStaleOverTombstone(params.Mtime, params.Ctime, file.UpdatedTimestamp) {
+				return &result{isNew: false, dto: s.domainToDTO(file)}, nil
+			}
+
 			// Check if content is consistent, excluding files marked as deleted
 			// 检查内容是否一致,排除掉已被标记删除的文件
 			if mtimeCheck && file.Action != domain.FileActionDelete && file.Mtime == params.Mtime && file.ContentHash == params.ContentHash {
@@ -275,12 +294,13 @@ func (s *fileService) UpdateOrCreate(ctx context.Context, uid int64, params *dto
 			}
 
 			// If content is consistent but modification time is different, only update modification time
-			// 检查内容是否一致但修改时间不同，则只更新修改时间
-			if mtimeCheck && file.Mtime < params.Mtime && file.ContentHash == params.ContentHash {
+			// 检查内容是否一致但修改时间不同，则只更新修改时间（排除已删除文件）
+			if mtimeCheck && file.Action != domain.FileActionDelete && file.Mtime < params.Mtime && file.ContentHash == params.ContentHash {
 				err := s.fileRepo.UpdateActionMtime(ctx, domain.FileActionModify, params.Mtime, file.ID, uid)
 				if err != nil {
 					return nil, code.ErrorDBQuery.WithDetails(err.Error())
 				}
+				file.Action = domain.FileActionModify
 				file.Mtime = params.Mtime
 				// Log mtime-only update // 记录仅 mtime 变更日志
 				if s.syncLogService != nil {
@@ -388,26 +408,53 @@ func (s *fileService) UpdateOrCreate(ctx context.Context, uid int64, params *dto
 	return res.isNew, res.dto, nil
 }
 
-// Delete deletes a file
-// Delete 删除文件
+// Delete deletes a file idempotently without touching disk file.dat (#449, #520, PR #478)
+// Delete 幂等软删除附件且不触碰磁盘 file.dat（#449, #520, PR #478）
 func (s *fileService) Delete(ctx context.Context, uid int64, params *dto.FileDeleteRequest) (*dto.FileDTO, error) {
+	params.Path, params.PathHash = normalizePathAndHash(params.Path, params.PathHash)
+
 	// Use VaultService.MustGetID to retrieve VaultID // 使用 VaultService.MustGetID 获取 VaultID
 	vaultID, err := s.vaultService.MustGetID(ctx, uid, params.Vault)
 	if err != nil {
 		return nil, err
 	}
 
+	key := fmt.Sprintf("update_or_create_%d_%d_%s", uid, vaultID, params.PathHash)
+	unlock := s.kmu.Lock(key)
+	defer unlock()
+
 	file, err := s.fileRepo.GetByPathHash(ctx, params.PathHash, vaultID, uid)
 	if err != nil {
-		return nil, err
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			// Idempotent delete: already absent on server // 幂等删除：服务端已不存在
+			return &dto.FileDTO{
+				Action:           string(domain.FileActionDelete),
+				Path:             params.Path,
+				PathHash:         params.PathHash,
+				UpdatedTimestamp: timex.Now().UnixMilli(),
+			}, nil
+		}
+		return nil, code.ErrorDBQuery.WithDetails(err.Error())
+	}
+	if file == nil {
+		return &dto.FileDTO{
+			Action:           string(domain.FileActionDelete),
+			Path:             params.Path,
+			PathHash:         params.PathHash,
+			UpdatedTimestamp: timex.Now().UnixMilli(),
+		}, nil
+	}
+	if file.Action == domain.FileActionDelete {
+		// Idempotent delete: already marked deleted // 幂等删除：已处于软删除状态
+		return s.domainToDTO(file), nil
 	}
 
-	// Update to deleted status // 更新为删除状态
+	// Update to deleted status via UpdateDelete (never moves/touches file.dat)
+	// 通过 UpdateDelete 标记为删除状态（不触碰磁盘 file.dat，避免文件缺失报 ENOENT）
 	file.Action = domain.FileActionDelete
 	file.Rename = 0
 
-	updated, err := s.fileRepo.Update(ctx, file, uid)
-	if err != nil {
+	if err := s.fileRepo.UpdateDelete(ctx, file, uid); err != nil {
 		return nil, code.ErrorDBQuery.WithDetails(err.Error())
 	}
 
@@ -423,40 +470,41 @@ func (s *fileService) Delete(ctx context.Context, uid int64, params *dto.FileDel
 	if s.gitSyncService != nil {
 		go s.gitSyncService.NotifyUpdated(uid, vaultID)
 	}
-	return s.domainToDTO(updated), nil
+	return s.domainToDTO(file), nil
 }
 
-// Restore restores a file (from recycle bin)
-// Restore 恢复文件（从回收站恢复）
+// Restore restores a file (from recycle bin) using metadata update (#449, #520)
+// Restore 使用元数据更新从回收站恢复附件（#449, #520）
 func (s *fileService) Restore(ctx context.Context, uid int64, params *dto.FileRestoreRequest) (*dto.FileDTO, error) {
+	params.Path, params.PathHash = normalizePathAndHash(params.Path, params.PathHash)
+
 	// Use VaultService.MustGetID to retrieve VaultID // 使用 VaultService.MustGetID 获取 VaultID
 	vaultID, err := s.vaultService.MustGetID(ctx, uid, params.Vault)
 	if err != nil {
 		return nil, err
 	}
 
-	// Calculate PathHash if not provided // 如果未提供，则计算 PathHash
-	if params.PathHash == "" {
-		params.PathHash = util.EncodeHash32(params.Path)
-	}
+	key := fmt.Sprintf("update_or_create_%d_%d_%s", uid, vaultID, params.PathHash)
+	unlock := s.kmu.Lock(key)
+	defer unlock()
 
 	// Get file from recycle bin
 	file, err := s.fileRepo.GetByPathHash(ctx, params.PathHash, vaultID, uid)
 	if err != nil {
-		return nil, code.ErrorNoteNotFound
+		return nil, code.ErrorFileNotFound
 	}
 
 	// Check if file is deleted // 检查文件是否已删除
 	if file.Action != domain.FileActionDelete {
-		return nil, code.ErrorNoteNotFound
+		return nil, code.ErrorFileNotFound
 	}
 
-	// Update to modified status and update modification time
+	// Update to modified status and update modification time without moving disk files
 	file.Action = domain.FileActionModify
 	file.Mtime = time.Now().UnixMilli()
 	file.Rename = 0
 
-	updated, err := s.fileRepo.Update(ctx, file, uid)
+	updated, err := s.fileRepo.UpdateMeta(ctx, file, uid)
 	if err != nil {
 		return nil, code.ErrorDBQuery.WithDetails(err.Error())
 	}
@@ -616,10 +664,8 @@ func (s *fileService) GetContent(ctx context.Context, uid int64, params *dto.Fil
 
 	// 2. Confirm path hash
 	// 2. 确认路径哈希
+	params.Path, params.PathHash = normalizePathAndHash(params.Path, params.PathHash)
 	pathHash := params.PathHash
-	if pathHash == "" {
-		pathHash = util.EncodeHash32(params.Path)
-	}
 
 	// 4. Attempt to get from File table (attachment/binary file)
 	// 4. 尝试从 File 表获取 (附件/二进制文件)
@@ -679,10 +725,8 @@ func (s *fileService) GetContentInfo(ctx context.Context, uid int64, params *dto
 
 	// 2. Confirm path hash
 	// 2. 确认路径哈希
+	params.Path, params.PathHash = normalizePathAndHash(params.Path, params.PathHash)
 	pathHash := params.PathHash
-	if pathHash == "" {
-		pathHash = util.EncodeHash32(params.Path)
-	}
 
 	// 3. Attempt to get from File table
 	// 3. 尝试从 File 表获取
@@ -766,7 +810,11 @@ func (s *fileService) resolveNoteFileReference(ctx context.Context, uid int64, v
 		}
 	}
 
-	normalizedRef := normalizeShareVaultPath(ref)
+	decodedRef := ref
+	if unescaped, err := url.PathUnescape(ref); err == nil && unescaped != "" {
+		decodedRef = unescaped
+	}
+	normalizedRef := normalizeShareVaultPath(decodedRef)
 	if normalizedRef != "" && !strings.Contains(normalizedRef, "/") {
 		file, err := s.fileRepo.GetByPathLike(ctx, normalizedRef, vaultID, uid)
 		if err == nil && file != nil && file.Action != domain.FileActionDelete {
@@ -803,108 +851,120 @@ func (s *fileService) Rename(ctx context.Context, uid int64, params *dto.FileRen
 		return nil, nil, err
 	}
 
-	newPath := strings.Trim(params.Path, "/")
-	newPathHash := params.PathHash
-	if newPathHash == "" {
-		newPathHash = util.EncodeHash32(newPath)
+	newPath, newPathHash := normalizePathAndHash(params.Path, params.PathHash)
+	oldPath, oldPathHash := normalizePathAndHash(params.OldPath, params.OldPathHash)
+	if newPath == "" || oldPath == "" {
+		return nil, nil, code.ErrorInvalidParams.WithDetails("path and oldPath are required")
 	}
 
-	oldPath := strings.Trim(params.OldPath, "/")
-	oldPathHash := params.OldPathHash
-	if oldPathHash == "" {
-		oldPathHash = util.EncodeHash32(oldPath)
+	// Share the same keyedmutex namespace as UpdateOrCreate and lock in lexicographical order (#395)
+	// 与 UpdateOrCreate 共享同一按 key 互斥锁命名空间，并按字典序锁定新旧 pathHash（#395）
+	oldKey := fmt.Sprintf("update_or_create_%d_%d_%s", uid, vaultID, oldPathHash)
+	newKey := fmt.Sprintf("update_or_create_%d_%d_%s", uid, vaultID, newPathHash)
+	unlock := lockTwoKeys(s.kmu, oldKey, newKey)
+	defer unlock()
+
+	// 1. Check if target path has valid file
+	// 1. 判断目标路径是否存在有效文件
+	existFile, _ := s.fileRepo.GetByPathHash(ctx, newPathHash, vaultID, uid)
+	if existFile != nil && existFile.Action != domain.FileActionDelete {
+		return nil, nil, code.ErrorFileExist
 	}
 
-	key := fmt.Sprintf("rename_%d_%d_%s_%s", uid, vaultID, oldPathHash, newPathHash)
-	type result struct {
-		oldFile *dto.FileDTO
-		newFile *dto.FileDTO
+	// 2. Get old file and reject deleted files (#395)
+	// 2. 获取旧文件并拒绝重命名已删除附件（#395）
+	f, err := s.fileRepo.GetByPathHash(ctx, oldPathHash, vaultID, uid)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil, code.ErrorFileNotFound
+		}
+		return nil, nil, code.ErrorDBQuery.WithDetails(err.Error())
+	}
+	if f.Action == domain.FileActionDelete {
+		return nil, nil, code.ErrorFileNotFound
 	}
 
-	val, err, _ := s.sf.Do(key, func() (any, error) {
-		// 1. Check if target path has valid file
-		// 1. 判断目标路径是否存在有效文件
-		existFile, _ := s.fileRepo.GetByPathHash(ctx, newPathHash, vaultID, uid)
-		if existFile != nil && existFile.Action != domain.FileActionDelete {
-			return nil, code.ErrorFileExist
+	// Check whether physical file.dat exists on disk before mutating DB rows (#356, #449, #520)
+	hasDiskFile := false
+	if f.SavePath != "" {
+		if _, statErr := os.Stat(f.SavePath); statErr == nil {
+			hasDiskFile = true
 		}
+	}
 
-		// 2. Get old file
-		// 2. Get old file
-		// 2. 获取旧文件
-		f, err := s.fileRepo.GetByPathHash(ctx, oldPathHash, vaultID, uid)
-		if err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return nil, code.ErrorFileNotFound
-			}
-			return nil, code.ErrorDBQuery.WithDetails(err.Error())
-		}
+	// 3. Mark old file as deleted via UpdateDelete (never triggers disk move)
+	// 3. 通过 UpdateDelete 标记旧文件删除（不触碰磁盘移动）
+	f.Action = domain.FileActionDelete
+	f.Rename = 1
+	f.UpdatedTimestamp = timex.Now().UnixMilli()
+	if err := s.fileRepo.UpdateDelete(ctx, f, uid); err != nil {
+		return nil, nil, code.ErrorDBQuery.WithDetails(err.Error())
+	}
+	oldFile := f
 
-		// 3. Mark old file as deleted
-		// 3. Mark old file as deleted
-		// 3. 标记旧文件删除
-		f.Action = domain.FileActionDelete
-		f.Rename = 1
-		f.UpdatedTimestamp = timex.Now().UnixMilli()
-		oldFile, err := s.fileRepo.Update(ctx, f, uid)
-		if err != nil {
-			return nil, code.ErrorDBQuery.WithDetails(err.Error())
-		}
+	// 4. Create new or reuse file record
+	// 4. 新建或复用文件记录
+	newPathDir := ""
+	if idx := strings.LastIndex(newPath, "/"); idx >= 0 {
+		newPathDir = newPath[:idx]
+	}
+	var targetFID int64
+	if s.folderService != nil {
+		targetFID, _ = s.folderService.EnsurePathFID(ctx, uid, vaultID, newPathDir)
+	}
 
-		// 4. Create new or reuse file record
-		// 4. 新建或复用文件记录
-		var newFileCreated *domain.File
-		if existFile != nil {
-			// 复用已删除的记录
-			existFile.Action = domain.FileActionCreate
-			existFile.Rename = 0 // Reset rename flag to ensure correct file count statistics
-			existFile.Path = newPath
-			existFile.PathHash = newPathHash
-			newPathDir := ""
-			if idx := strings.LastIndex(newPath, "/"); idx >= 0 {
-				newPathDir = newPath[:idx]
-			}
-			existFile.FID, _ = s.folderService.EnsurePathFID(ctx, uid, vaultID, newPathDir)
-			existFile.ContentHash = f.ContentHash
+	var newFileCreated *domain.File
+	if existFile != nil {
+		// Reuse deleted record // 复用已删除的记录
+		existFile.Action = domain.FileActionCreate
+		existFile.Rename = 0 // Reset rename flag to ensure correct file count statistics
+		existFile.Path = newPath
+		existFile.PathHash = newPathHash
+		existFile.FID = targetFID
+		existFile.ContentHash = f.ContentHash
+		existFile.Size = f.Size
+		existFile.Ctime = f.Ctime // Preserve original ctime // 保留原始创建时间
+		existFile.Mtime = f.Mtime // Preserve original mtime // 保留原始修改时间
+		existFile.UpdatedTimestamp = timex.Now().UnixMilli()
+		if hasDiskFile {
 			existFile.SavePath = f.SavePath
-			existFile.Size = f.Size
-			existFile.Mtime = f.Mtime // Preserve original mtime // 保留原始修改时间
-			existFile.UpdatedTimestamp = timex.Now().UnixMilli()
 			newFileCreated, err = s.fileRepo.Update(ctx, existFile, uid)
 		} else {
-			// 创建新记录
-			newFile := &domain.File{
-				VaultID:          vaultID,
-				Action:           domain.FileActionCreate,
-				Path:             newPath,
-				PathHash:         newPathHash,
-				FID:              f.FID,
-				Ctime:            f.Ctime,
-				Mtime:            f.Mtime, // Preserve original mtime // 保留原始修改时间
-				UpdatedTimestamp: timex.Now().UnixMilli(),
-				ContentHash:      f.ContentHash,
-				SavePath:         f.SavePath,
-				Size:             f.Size,
-			}
-			newPathDir := ""
-			if idx := strings.LastIndex(newPath, "/"); idx >= 0 {
-				newPathDir = newPath[:idx]
-			}
-			// 确保 FID 正确
-			newFile.FID, _ = s.folderService.EnsurePathFID(ctx, uid, vaultID, newPathDir)
-			newFileCreated, err = s.fileRepo.Create(ctx, newFile, uid)
+			newFileCreated, err = s.fileRepo.UpdateMeta(ctx, existFile, uid)
 		}
-
-		if err != nil {
-			return nil, code.ErrorDBQuery.WithDetails(err.Error())
+	} else {
+		// Create new record // 创建新记录
+		savePath := ""
+		if hasDiskFile {
+			savePath = f.SavePath
 		}
-
-		// Log rename // 记录重命名日志
-		if s.syncLogService != nil {
-			s.syncLogService.Log(uid, vaultID, domain.SyncLogTypeFile, domain.SyncLogActionRename, "path", newFileCreated.Path, newFileCreated.PathHash, s.clientType, s.clientName, s.clientVer, newFileCreated.Size)
+		newFile := &domain.File{
+			VaultID:          vaultID,
+			Action:           domain.FileActionCreate,
+			Path:             newPath,
+			PathHash:         newPathHash,
+			FID:              targetFID,
+			Ctime:            f.Ctime,
+			Mtime:            f.Mtime, // Preserve original mtime // 保留原始修改时间
+			UpdatedTimestamp: timex.Now().UnixMilli(),
+			ContentHash:      f.ContentHash,
+			SavePath:         savePath,
+			Size:             f.Size,
 		}
+		newFileCreated, err = s.fileRepo.Create(ctx, newFile, uid)
+	}
 
-		// 修正目录FID
+	if err != nil {
+		return nil, nil, code.ErrorDBQuery.WithDetails(err.Error())
+	}
+
+	// Log rename // 记录重命名日志
+	if s.syncLogService != nil {
+		s.syncLogService.Log(uid, vaultID, domain.SyncLogTypeFile, domain.SyncLogActionRename, "path", newFileCreated.Path, newFileCreated.PathHash, s.clientType, s.clientName, s.clientVer, newFileCreated.Size)
+	}
+
+	// Fix folder FID // 修正目录FID
+	if s.folderService != nil {
 		safego.Go(zap.L(), func() {
 			s.folderService.SyncResourceFID(context.Background(), uid, vaultID, nil, []int64{newFileCreated.ID})
 		})
@@ -916,44 +976,26 @@ func (s *fileService) Rename(ctx context.Context, uid int64, params *dto.FileRen
 				zap.Error(err),
 			)
 		}
-
-		if s.backupService != nil {
-			safego.Go(zap.L(), func() { s.backupService.NotifyUpdated(uid) })
-		}
-		if s.gitSyncService != nil {
-			go s.gitSyncService.NotifyUpdated(uid, vaultID)
-		}
-
-		return &result{oldFile: s.domainToDTO(oldFile), newFile: s.domainToDTO(newFileCreated)}, nil
-	})
-
-	if err != nil {
-		return nil, nil, err
 	}
 
-	res := val.(*result)
-	return res.oldFile, res.newFile, nil
+	if s.backupService != nil {
+		safego.Go(zap.L(), func() { s.backupService.NotifyUpdated(uid) })
+	}
+	if s.gitSyncService != nil {
+		go s.gitSyncService.NotifyUpdated(uid, vaultID)
+	}
+
+	return s.domainToDTO(oldFile), s.domainToDTO(newFileCreated), nil
 }
 
 // WithClient sets client info, returns new FileService instance
 // WithClient 设置客户端信息，返回新 FileService 实例
 func (s *fileService) WithClient(clientType, name, version string) FileService {
-	return &fileService{
-		fileRepo:       s.fileRepo,
-		noteRepo:       s.noteRepo,
-		vaultService:   s.vaultService,
-		folderService:  s.folderService,
-		syncLogService: s.syncLogService,
-		sf:             s.sf,
-		kmu:            s.kmu,
-		clientType:     clientType,
-		clientName:     name,
-		clientVer:      version,
-		config:         s.config,
-		backupService:  s.backupService,
-		gitSyncService: s.gitSyncService,
-		countTimers:    s.countTimers, // Share the same timer map // 共享同一个计时器 map
-	}
+	ns := *s
+	ns.clientType = clientType
+	ns.clientName = name
+	ns.clientVer = version
+	return &ns
 }
 
 // RecycleClear 清理回收站
@@ -963,8 +1005,8 @@ func (s *fileService) RecycleClear(ctx context.Context, uid int64, params *dto.F
 		return err
 	}
 
-	if params.Path != "" && params.PathHash == "" {
-		params.PathHash = util.EncodeHash32(params.Path)
+	if params.Path != "" {
+		params.Path, params.PathHash = normalizePathAndHash(params.Path, params.PathHash)
 	}
 
 	// Capture items to be deleted for detailed logging
@@ -1032,11 +1074,13 @@ func (s *fileService) CleanDuplicateFiles(ctx context.Context, uid int64, vaultI
 				continue
 			}
 
-			// 比较逻辑
+			// 比较逻辑：create 与 modify 同为活跃态，按 UpdatedTimestamp DESC, ID DESC 决胜
 			isBetter := false
-			if f.Action != domain.FileActionDelete && bestFile.Action == domain.FileActionDelete {
+			fActive := f.Action != domain.FileActionDelete
+			bestActive := bestFile.Action != domain.FileActionDelete
+			if fActive && !bestActive {
 				isBetter = true
-			} else if f.Action == bestFile.Action {
+			} else if fActive == bestActive {
 				if f.UpdatedTimestamp > bestFile.UpdatedTimestamp {
 					isBetter = true
 				} else if f.UpdatedTimestamp == bestFile.UpdatedTimestamp && f.ID > bestFile.ID {

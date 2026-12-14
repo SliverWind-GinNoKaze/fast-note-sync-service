@@ -71,6 +71,12 @@ type FileRepository interface {
 	// Update 更新文件
 	Update(ctx context.Context, file *File, uid int64) (*File, error)
 
+	// UpdateMeta 仅更新文件元数据（不触碰磁盘文件移动）
+	UpdateMeta(ctx context.Context, file *File, uid int64) (*File, error)
+
+	// UpdateDelete 更新文件为删除状态（不触碰磁盘文件移动）
+	UpdateDelete(ctx context.Context, file *File, uid int64) error
+
 	// UpdateMtime 更新文件修改时间
 	UpdateMtime(ctx context.Context, mtime int64, id, uid int64) error
 

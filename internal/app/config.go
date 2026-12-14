@@ -78,6 +78,12 @@ func LoadConfig(f string) (*AppConfig, string, error) {
 	if err := defaults.Set(c); err != nil {
 		return nil, realpath, errors.Wrap(err, "re-set default config failed")
 	}
+	// Apply default database type only to primary database so omitted user-database.type stays empty
+	// and falls back to inheriting the primary database (Issue #408).
+	// 仅为默认主库填充 sqlite 类型，使未显式配置的 user-database.type 保持为空以启用继承主库的 Fallback 模式。
+	if c.Database.Type == "" {
+		c.Database.Type = "sqlite"
+	}
 	c.OAuth.Normalize()
 	if err := c.OAuth.Validate(); err != nil {
 		return nil, realpath, errors.Wrap(err, "validate oauth config failed")
@@ -130,12 +136,12 @@ func (c *AppConfig) GetWriteQueueConfig() writequeue.Config {
 		cfg.QueueCapacity = c.App.WriteQueueCapacity
 	}
 	if c.App.WriteQueueTimeout != "" {
-		if timeout, err := util.ParseDuration(c.App.WriteQueueTimeout); err == nil {
+		if timeout, err := util.ParseDuration(c.App.WriteQueueTimeout); err == nil && timeout > 0 {
 			cfg.WriteTimeout = timeout
 		}
 	}
 	if c.App.WriteQueueIdleTime != "" {
-		if idleTime, err := util.ParseDuration(c.App.WriteQueueIdleTime); err == nil {
+		if idleTime, err := util.ParseDuration(c.App.WriteQueueIdleTime); err == nil && idleTime > 0 {
 			cfg.IdleTimeout = idleTime
 		}
 	}
@@ -146,19 +152,17 @@ func (c *AppConfig) GetWriteQueueConfig() writequeue.Config {
 // GetTokenExpiry gets Token expiry duration
 // GetTokenExpiry 获取 Token 过期时间
 func (c *AppConfig) GetTokenExpiry() time.Duration {
-	if expiry, err := util.ParseDuration(c.Security.TokenExpiry); err == nil {
+	if expiry, err := util.ParseDuration(c.Security.TokenExpiry); err == nil && expiry > 0 {
 		return expiry
 	}
-	return 365 * 24 * time.Hour // Theoretically will not reach here because of default values
-	// 理论上不会走到这里，因为有默认值
+	return 365 * 24 * time.Hour
 }
 
 // GetShareTokenExpiry gets share Token expiry duration
 // GetShareTokenExpiry 获取分享 Token 过期时间
 func (c *AppConfig) GetShareTokenExpiry() time.Duration {
-	if expiry, err := util.ParseDuration(c.Security.ShareTokenExpiry); err == nil {
+	if expiry, err := util.ParseDuration(c.Security.ShareTokenExpiry); err == nil && expiry > 0 {
 		return expiry
 	}
-	return 30 * 24 * time.Hour // Theoretically will not reach here because of default values
-	// 理论上不会走到这里，因为有默认值
+	return 30 * 24 * time.Hour
 }

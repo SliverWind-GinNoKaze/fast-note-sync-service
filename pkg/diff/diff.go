@@ -2,6 +2,10 @@ package diff
 
 import (
 	"errors"
+	"net/url"
+	"strconv"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/sergi/go-diff/diffmatchpatch"
 )
@@ -26,6 +30,372 @@ const diffCheckLinesThreshold = 4096
 // shouldCheckLines 根据 base 文本大小决定 DiffMain 的 checklines 参数
 func shouldCheckLines(base string) bool {
 	return len(base) > diffCheckLinesThreshold
+}
+
+// patchUnescaper matches go-diff's unescaper for compatibility with diff-match-patch / JS encodeURI.
+var patchUnescaper = strings.NewReplacer(
+	"%21", "!", "%7E", "~", "%27", "'",
+	"%28", "(", "%29", ")", "%3B", ";",
+	"%2F", "/", "%3F", "?", "%3A", ":",
+	"%40", "@", "%26", "&", "%3D", "=",
+	"%2B", "+", "%24", "$", "%2C", ",", "%23", "#", "%2A", "*",
+)
+
+// PatchTextSafe computes a diff-match-patch compatible textual patch transforming text1 into text2
+// without allocating O(N*M) intermediate full-document postpatchText copies or pinning large
+// text1/text2 backing arrays in memory (Issue #499).
+// PatchTextSafe 安全生成兼容 diff-match-patch 的补丁文本，避免 go-diff PatchMake 反复拼接整篇
+// postpatchText 导致大笔记内存暴涨，并确保产出文本可被 dmp.PatchFromText / dmp.PatchApply 精确还原。
+func PatchTextSafe(text1, text2 string) string {
+	if text1 == text2 {
+		return ""
+	}
+	dmp := diffmatchpatch.New()
+	diffs := diffForPatchSafe(dmp, text1, text2)
+	// History patches target an exact snapshot and can use longer anchors.
+	return buildPatchTextFromDiffs(dmp, diffs, 12)
+}
+
+func commonPrefixBytesUTF8(a, b string) int {
+	n := len(a)
+	if len(b) < n {
+		n = len(b)
+	}
+	i := 0
+	for i < n && a[i] == b[i] {
+		i++
+	}
+	// An append or truncation can end the common prefix at either string's EOF.
+	for i > 0 && ((i < len(a) && !utf8.RuneStart(a[i])) || (i < len(b) && !utf8.RuneStart(b[i]))) {
+		i--
+	}
+	return i
+}
+
+func commonSuffixBytesUTF8(a, b string) int {
+	na, nb := len(a), len(b)
+	maxLen := na
+	if nb < maxLen {
+		maxLen = nb
+	}
+	i := 0
+	for i < maxLen && a[na-1-i] == b[nb-1-i] {
+		i++
+	}
+	// For i > 0 the first shared byte is in bounds and identical in both strings.
+	for i > 0 && !utf8.RuneStart(a[na-i]) {
+		i--
+	}
+	return i
+}
+
+// diffForPatchSafe computes diffs between text1 and text2 while avoiding full-document
+// rune conversions and full-document DiffCleanupSemanticLossless on large texts.
+func diffForPatchSafe(dmp *diffmatchpatch.DiffMatchPatch, text1, text2 string) []diffmatchpatch.Diff {
+	prefixLen := commonPrefixBytesUTF8(text1, text2)
+	prefix := text1[:prefixLen]
+	rem1 := text1[prefixLen:]
+	rem2 := text2[prefixLen:]
+
+	suffixLen := commonSuffixBytesUTF8(rem1, rem2)
+	suffix := rem1[len(rem1)-suffixLen:]
+	mid1 := rem1[:len(rem1)-suffixLen]
+	mid2 := rem2[:len(rem2)-suffixLen]
+
+	var midDiffs []diffmatchpatch.Diff
+	switch {
+	case len(mid1) == 0 && len(mid2) == 0:
+		// Identical
+	case len(mid1) == 0:
+		midDiffs = []diffmatchpatch.Diff{{Type: diffmatchpatch.DiffInsert, Text: mid2}}
+	case len(mid2) == 0:
+		midDiffs = []diffmatchpatch.Diff{{Type: diffmatchpatch.DiffDelete, Text: mid1}}
+	case len(mid1) > diffCheckLinesThreshold || len(mid2) > diffCheckLinesThreshold:
+		runes1, runes2, lineArray := dmp.DiffLinesToRunes(mid1, mid2)
+		lineDiffs := dmp.DiffMainRunes(runes1, runes2, false)
+		hydrated := dmp.DiffCharsToLines(lineDiffs, lineArray)
+
+		// Refine small adjacent Delete+Insert hunks at char-level without running
+		// full-document DiffCleanupSemanticLossless across megabyte equal chunks.
+		const maxCharRefineBytes = 8192
+		midDiffs = make([]diffmatchpatch.Diff, 0, len(hydrated))
+		for i := 0; i < len(hydrated); i++ {
+			cur := hydrated[i]
+			if cur.Type == diffmatchpatch.DiffDelete && i+1 < len(hydrated) && hydrated[i+1].Type == diffmatchpatch.DiffInsert {
+				next := hydrated[i+1]
+				if len(cur.Text)+len(next.Text) <= maxCharRefineBytes {
+					sub := dmp.DiffMain(cur.Text, next.Text, false)
+					if len(sub) > 2 {
+						sub = dmp.DiffCleanupSemantic(sub)
+						sub = dmp.DiffCleanupEfficiency(sub)
+					}
+					midDiffs = append(midDiffs, sub...)
+					i++
+					continue
+				}
+			}
+			midDiffs = append(midDiffs, cur)
+		}
+	default:
+		midDiffs = dmp.DiffMain(mid1, mid2, false)
+		if len(midDiffs) > 2 {
+			midDiffs = dmp.DiffCleanupSemantic(midDiffs)
+			midDiffs = dmp.DiffCleanupEfficiency(midDiffs)
+		}
+	}
+
+	result := make([]diffmatchpatch.Diff, 0, len(midDiffs)+2)
+	if len(prefix) > 0 {
+		result = append(result, diffmatchpatch.Diff{Type: diffmatchpatch.DiffEqual, Text: prefix})
+	}
+	result = append(result, midDiffs...)
+	if len(suffix) > 0 {
+		result = append(result, diffmatchpatch.Diff{Type: diffmatchpatch.DiffEqual, Text: suffix})
+	}
+	return result
+}
+
+// MakePatchesSafe computes diff-match-patch Patches transforming text1 into text2 without
+// O(N*M) postpatchText copies or retaining slices into the original text1/text2 buffers.
+// MakePatchesSafe 安全构造 Patch 列表，避免大笔记内存钉死并完全兼容 dmp.PatchApply。
+func MakePatchesSafe(text1, text2 string) []diffmatchpatch.Patch {
+	if text1 == text2 {
+		return []diffmatchpatch.Patch{}
+	}
+	patchText := PatchTextSafe(text1, text2)
+	if patchText == "" {
+		return []diffmatchpatch.Patch{}
+	}
+	dmp := diffmatchpatch.New()
+	patches, err := dmp.PatchFromText(patchText)
+	if err != nil {
+		// Fallback to library implementation if parsing ever fails unexpectedly
+		return dmp.PatchMake(text1, text2)
+	}
+	return patches
+}
+
+// makePatchesFromDiffsSafe builds Patches from a valid text1->text2 diff slice safely.
+func makePatchesFromDiffsSafe(dmp *diffmatchpatch.DiffMatchPatch, diffs []diffmatchpatch.Diff) []diffmatchpatch.Patch {
+	// Limit fuzzy merge anchors to avoid pulling in edits on nearby lines.
+	patchText := buildPatchTextFromDiffs(dmp, diffs, dmp.PatchMargin)
+	if patchText == "" {
+		return []diffmatchpatch.Patch{}
+	}
+	patches, err := dmp.PatchFromText(patchText)
+	if err != nil {
+		return dmp.PatchMake(diffs)
+	}
+	return patches
+}
+
+const contextBufCap = 32
+
+type rollingContext struct {
+	buf []byte
+}
+
+func (rc *rollingContext) appendString(s string) {
+	if len(s) == 0 {
+		return
+	}
+	if len(s) >= contextBufCap {
+		start := len(s) - contextBufCap
+		for start < len(s) && !utf8.RuneStart(s[start]) {
+			start++
+		}
+		rc.buf = append(rc.buf[:0], s[start:]...)
+		return
+	}
+	rc.buf = append(rc.buf, s...)
+	if len(rc.buf) > contextBufCap {
+		trim := len(rc.buf) - contextBufCap
+		for trim < len(rc.buf) && !utf8.RuneStart(rc.buf[trim]) {
+			trim++
+		}
+		n := copy(rc.buf, rc.buf[trim:])
+		rc.buf = rc.buf[:n]
+	}
+}
+
+func (rc *rollingContext) tail(want int) string {
+	if len(rc.buf) == 0 || want <= 0 {
+		return ""
+	}
+	if want >= len(rc.buf) {
+		return string(rc.buf)
+	}
+	start := len(rc.buf) - want
+	for start > 0 && !utf8.RuneStart(rc.buf[start]) {
+		start--
+	}
+	return string(rc.buf[start:])
+}
+
+func takeHeadUTF8Safe(s string, want int) string {
+	if len(s) == 0 || want <= 0 {
+		return ""
+	}
+	if want >= len(s) {
+		return strings.Clone(s)
+	}
+	end := want
+	for end < len(s) && !utf8.RuneStart(s[end]) {
+		end++
+	}
+	return strings.Clone(s[:end])
+}
+
+func writePatchHunk(sb *strings.Builder, start1, start2, length1, length2 int, prefix string, diffs []diffmatchpatch.Diff, suffix string) {
+	if len(prefix) > 0 {
+		start1 -= len(prefix)
+		start2 -= len(prefix)
+		length1 += len(prefix)
+		length2 += len(prefix)
+	}
+	if len(suffix) > 0 {
+		length1 += len(suffix)
+		length2 += len(suffix)
+	}
+
+	sb.WriteString("@@ -")
+	writePatchCoords(sb, start1, length1)
+	sb.WriteString(" +")
+	writePatchCoords(sb, start2, length2)
+	sb.WriteString(" @@\n")
+
+	if len(prefix) > 0 {
+		writePatchDiffLine(sb, diffmatchpatch.DiffEqual, prefix)
+	}
+	for _, d := range diffs {
+		writePatchDiffLine(sb, d.Type, d.Text)
+	}
+	if len(suffix) > 0 {
+		writePatchDiffLine(sb, diffmatchpatch.DiffEqual, suffix)
+	}
+}
+
+func writePatchCoords(sb *strings.Builder, start, length int) {
+	switch length {
+	case 0:
+		sb.WriteString(strconv.Itoa(start))
+		sb.WriteString(",0")
+	case 1:
+		sb.WriteString(strconv.Itoa(start + 1))
+	default:
+		sb.WriteString(strconv.Itoa(start + 1))
+		sb.WriteByte(',')
+		sb.WriteString(strconv.Itoa(length))
+	}
+}
+
+func writePatchDiffLine(sb *strings.Builder, op diffmatchpatch.Operation, text string) {
+	switch op {
+	case diffmatchpatch.DiffInsert:
+		sb.WriteByte('+')
+	case diffmatchpatch.DiffDelete:
+		sb.WriteByte('-')
+	case diffmatchpatch.DiffEqual:
+		sb.WriteByte(' ')
+	}
+	escaped := strings.ReplaceAll(url.QueryEscape(text), "+", " ")
+	sb.WriteString(patchUnescaper.Replace(escaped))
+	sb.WriteByte('\n')
+}
+
+// buildPatchTextFromDiffs converts a valid diff slice into standard diff-match-patch text
+// in a single linear pass using O(1) context memory and cloned diff strings.
+func buildPatchTextFromDiffs(dmp *diffmatchpatch.DiffMatchPatch, diffs []diffmatchpatch.Diff, maxContext int) string {
+	if len(diffs) == 0 {
+		return ""
+	}
+
+	margin := dmp.PatchMargin
+	if margin <= 0 {
+		margin = 4
+	}
+	maxContext = max(margin, maxContext)
+	maxBits := dmp.MatchMaxBits
+	if maxBits <= 0 {
+		maxBits = 32
+	}
+
+	var sb strings.Builder
+	var prevCtx rollingContext
+	prevCtx.buf = make([]byte, 0, contextBufCap*2)
+
+	var hunkDiffs []diffmatchpatch.Diff
+	var hunkStart1, hunkStart2, hunkLen1, hunkLen2 int
+	var hunkPrefixBuf string
+
+	charCount1 := 0
+	charCount2 := 0
+
+	flushHunk := func(suffixSource string) {
+		if len(hunkDiffs) == 0 {
+			return
+		}
+		pad := max(margin, min(maxContext, (maxBits-hunkLen1)/2))
+		prefix := hunkPrefixBuf
+		if len(prefix) > pad {
+			start := len(prefix) - pad
+			for start > 0 && !utf8.RuneStart(prefix[start]) {
+				start--
+			}
+			prefix = prefix[start:]
+		}
+		suffix := takeHeadUTF8Safe(suffixSource, pad)
+		writePatchHunk(&sb, hunkStart1, hunkStart2, hunkLen1, hunkLen2, prefix, hunkDiffs, suffix)
+		hunkDiffs = hunkDiffs[:0]
+		hunkLen1 = 0
+		hunkLen2 = 0
+		hunkPrefixBuf = ""
+		// Rolling context coordinate update matching go-diff's patchMake2
+		charCount1 = charCount2
+	}
+
+	for i, aDiff := range diffs {
+		if len(hunkDiffs) == 0 && aDiff.Type != diffmatchpatch.DiffEqual {
+			hunkStart1 = charCount1
+			hunkStart2 = charCount2
+			hunkPrefixBuf = prevCtx.tail(maxContext)
+		}
+
+		switch aDiff.Type {
+		case diffmatchpatch.DiffInsert:
+			cloned := strings.Clone(aDiff.Text)
+			hunkDiffs = append(hunkDiffs, diffmatchpatch.Diff{Type: diffmatchpatch.DiffInsert, Text: cloned})
+			hunkLen2 += len(cloned)
+			prevCtx.appendString(cloned)
+		case diffmatchpatch.DiffDelete:
+			cloned := strings.Clone(aDiff.Text)
+			hunkDiffs = append(hunkDiffs, diffmatchpatch.Diff{Type: diffmatchpatch.DiffDelete, Text: cloned})
+			hunkLen1 += len(cloned)
+		case diffmatchpatch.DiffEqual:
+			if len(aDiff.Text) < 2*margin && len(hunkDiffs) != 0 && i != len(diffs)-1 {
+				cloned := strings.Clone(aDiff.Text)
+				hunkDiffs = append(hunkDiffs, diffmatchpatch.Diff{Type: diffmatchpatch.DiffEqual, Text: cloned})
+				hunkLen1 += len(cloned)
+				hunkLen2 += len(cloned)
+			} else if len(hunkDiffs) != 0 {
+				flushHunk(aDiff.Text)
+			}
+			prevCtx.appendString(aDiff.Text)
+		}
+
+		if aDiff.Type != diffmatchpatch.DiffInsert {
+			charCount1 += len(aDiff.Text)
+		}
+		if aDiff.Type != diffmatchpatch.DiffDelete {
+			charCount2 += len(aDiff.Text)
+		}
+	}
+
+	if len(hunkDiffs) != 0 {
+		flushHunk("")
+	}
+
+	return sb.String()
 }
 
 // textRange represents a region in text // textRange 表示文本中的一个区域
@@ -74,12 +444,12 @@ func MergeTexts(base, pc1, pc2 string, pc1First bool) (MergeResult, error) {
 	// Calculate diff of PC1 relative to base (keep delete operations)
 	// 计算 PC1 相对于 base 的 diff（保留删除操作）
 	pc1Diffs := dmp.DiffMain(base, pc1, shouldCheckLines(base))
-	pc1Patches := dmp.PatchMake(base, pc1Diffs)
+	pc1Patches := makePatchesFromDiffsSafe(dmp, pc1Diffs)
 
 	// Calculate diff of PC2 relative to base (keep delete operations)
 	// 计算 PC2 相对于 base 的 diff（保留删除操作）
 	pc2Diffs := dmp.DiffMain(base, pc2, shouldCheckLines(base))
-	pc2Patches := dmp.PatchMake(base, pc2Diffs)
+	pc2Patches := makePatchesFromDiffsSafe(dmp, pc2Diffs)
 
 	// Detect conflicts
 	// 检测冲突
@@ -237,29 +607,20 @@ func hasConflict(pc1Diffs, pc2Diffs []diffmatchpatch.Diff) bool {
 
 	// Check if there are line-level conflicts
 	// 检查是否有行级别的冲突
-	for lineNum, change1 := range pc1Changes {
-		if change2, exists := pc2Changes[lineNum]; exists {
-			// Both side operated on the same line
+	for lineNum, changes1 := range pc1Changes {
+		if changes2, exists := pc2Changes[lineNum]; exists {
+			// Both sides operated on the same line
 			// 两方都操作了同一行
 
-			// If both are inserting new lines at the end (starting with newline), not a conflict
+			// If both are only inserting new lines at the end (starting with newline), not a conflict
 			// 如果两方都是在末尾添加新行（以换行符开头），不是冲突
-			if change1.changeType == lineInserted && change2.changeType == lineInserted &&
-				change1.isAtEnd && change2.isAtEnd &&
-				len(change1.newContent) > 0 && change1.newContent[0] == '\n' &&
-				len(change2.newContent) > 0 && change2.newContent[0] == '\n' {
+			if isAllNewLineAppendsAtEnd(changes1) && isAllNewLineAppendsAtEnd(changes2) {
 				continue
 			}
 
-			// If both are deleting the same line, not a conflict
-			// 如果两方都是删除同一行，不是冲突
-			if change1.changeType == lineDeleted && change2.changeType == lineDeleted {
-				continue
-			}
-
-			// If modification/insertion result is the same, not a conflict
-			// 如果两方修改/插入结果相同，不是冲突
-			if change1.newContent == change2.newContent {
+			// If both sides made the exact same sequence of changes on this line, not a conflict
+			// 如果两方在该行上的全部变更序列完全一致，不是冲突
+			if lineChangesEqual(changes1, changes2) {
 				continue
 			}
 
@@ -281,46 +642,73 @@ const (
 	lineInserted                       // New line inserted // 新插入的行
 )
 
-// lineChange represents the change to a line // lineChange 表示对某一行的变更
+// lineChange represents a single change to a line // lineChange 表示对某一行的单次变更
 type lineChange struct {
 	changeType lineChangeType
-	newContent string // Content after modification (if modified or inserted) // 修改后的内容（如果是修改或插入）
+	col        int    // Byte offset within the line in base text // 在原文该行中的列偏移
+	oldContent string // Deleted text segment (if deleted or modified) // 删除的原文片段
+	newContent string // Inserted/replacement text (if modified or inserted) // 修改/插入后的内容
 	isAtEnd    bool   // Whether it is an operation at the end of the file // 是否是在文件末尾的操作
 }
 
-// extractLineChangesFromDiffs extracts line-level changes from diff
-// extractLineChangesFromDiffs 从 diff 中提取行级别的变更
-func extractLineChangesFromDiffs(diffs []diffmatchpatch.Diff) map[int]lineChange {
-	changes := make(map[int]lineChange)
+func lineChangesEqual(a, b []lineChange) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].changeType != b[i].changeType ||
+			a[i].col != b[i].col ||
+			a[i].oldContent != b[i].oldContent ||
+			a[i].newContent != b[i].newContent {
+			return false
+		}
+	}
+	return true
+}
+
+func isAllNewLineAppendsAtEnd(changes []lineChange) bool {
+	if len(changes) == 0 {
+		return false
+	}
+	for _, c := range changes {
+		if c.changeType != lineInserted || !c.isAtEnd || len(c.newContent) == 0 || c.newContent[0] != '\n' {
+			return false
+		}
+	}
+	return true
+}
+
+// extractLineChangesFromDiffs extracts all line-level changes from diffs without overwriting
+// multiple non-contiguous edits on the same line.
+// extractLineChangesFromDiffs 从 diff 中提取每行的全部变更序列，避免同行多处编辑后者覆盖前者导致冲突漏检。
+func extractLineChangesFromDiffs(diffs []diffmatchpatch.Diff) map[int][]lineChange {
+	changes := make(map[int][]lineChange)
 	lineNum := 0
+	col := 0
 	totalLines := 0
 
 	// First calculate total lines of original text
 	// 首先计算原文总行数
 	for _, d := range diffs {
 		if d.Type == diffmatchpatch.DiffEqual || d.Type == diffmatchpatch.DiffDelete {
-			for _, ch := range d.Text {
-				if ch == '\n' {
-					totalLines++
-				}
-			}
+			totalLines += strings.Count(d.Text, "\n")
 		}
 	}
 
-	// Traverse diff, record changes for each line
-	// 遍历 diff，记录每行的变更
+	// Traverse diff, record all changes for each line
+	// 遍历 diff，记录每行的全部变更
 	for i, d := range diffs {
 		switch d.Type {
 		case diffmatchpatch.DiffEqual:
-			for _, ch := range d.Text {
-				if ch == '\n' {
-					lineNum++
-				}
+			if lastNL := strings.LastIndexByte(d.Text, '\n'); lastNL >= 0 {
+				lineNum += strings.Count(d.Text, "\n")
+				col = len(d.Text) - lastNL - 1
+			} else {
+				col += len(d.Text)
 			}
-		case diffmatchpatch.DiffDelete:
-			startLine := lineNum
-			deletedText := d.Text
 
+		case diffmatchpatch.DiffDelete:
+			// Check if immediately followed by insert (represents modification)
 			// 检查是否紧跟插入（表示修改）
 			isModify := i+1 < len(diffs) && diffs[i+1].Type == diffmatchpatch.DiffInsert
 			var newContent string
@@ -328,41 +716,37 @@ func extractLineChangesFromDiffs(diffs []diffmatchpatch.Diff) map[int]lineChange
 				newContent = diffs[i+1].Text
 			}
 
-			// Record every line affected by delete/modify
-			// 记录删除/修改影响的每一行
-			currentLine := startLine
-			for _, ch := range deletedText {
-				if isModify {
-					changes[currentLine] = lineChange{
-						changeType: lineModified,
-						newContent: newContent,
-						isAtEnd:    currentLine >= totalLines-1,
-					}
-				} else {
-					changes[currentLine] = lineChange{
-						changeType: lineDeleted,
-						isAtEnd:    currentLine >= totalLines-1,
-					}
+			parts := strings.Split(d.Text, "\n")
+			for idx, part := range parts {
+				hasNewline := idx < len(parts)-1
+				if !hasNewline && part == "" {
+					// Deleted text ended with '\n'; do not mark the following line.
+					continue
 				}
-				if ch == '\n' {
-					currentLine++
+
+				oldSeg := part
+				if hasNewline {
+					oldSeg += "\n"
+				}
+
+				changeType := lineDeleted
+				if isModify {
+					changeType = lineModified
+				}
+
+				changes[lineNum] = append(changes[lineNum], lineChange{
+					changeType: changeType,
+					col:        col,
+					oldContent: oldSeg,
+					newContent: newContent,
+					isAtEnd:    lineNum >= totalLines-1,
+				})
+
+				if hasNewline {
 					lineNum++
-				}
-			}
-			// If deleted text doesn't end with a newline, also record current line
-			// 如果删除的文本不以换行结尾，也要记录当前行
-			if len(deletedText) > 0 && deletedText[len(deletedText)-1] != '\n' {
-				if isModify {
-					changes[currentLine] = lineChange{
-						changeType: lineModified,
-						newContent: newContent,
-						isAtEnd:    currentLine >= totalLines-1,
-					}
+					col = 0
 				} else {
-					changes[currentLine] = lineChange{
-						changeType: lineDeleted,
-						isAtEnd:    currentLine >= totalLines-1,
-					}
+					col += len(part)
 				}
 			}
 
@@ -370,13 +754,12 @@ func extractLineChangesFromDiffs(diffs []diffmatchpatch.Diff) map[int]lineChange
 			// Pure insertion (no preceding delete)
 			// 纯插入（前面不是删除）
 			if i == 0 || diffs[i-1].Type != diffmatchpatch.DiffDelete {
-				// Insert at current line position
-				// 在当前行位置插入
-				changes[lineNum] = lineChange{
+				changes[lineNum] = append(changes[lineNum], lineChange{
 					changeType: lineInserted,
+					col:        col,
 					newContent: d.Text,
 					isAtEnd:    lineNum >= totalLines,
-				}
+				})
 			}
 		}
 	}
@@ -388,26 +771,12 @@ func extractLineChangesFromDiffs(diffs []diffmatchpatch.Diff) map[int]lineChange
 // Note: Appending content at the end of an existing line is not considered "adding new lines at the end"
 // isOnlyAppendAtEnd 检查变更是否只是在文件末尾添加新行
 // 注意：在现有行末尾追加内容不算"末尾添加新行"
-func isOnlyAppendAtEnd(changes map[int]lineChange) bool {
+func isOnlyAppendAtEnd(changes map[int][]lineChange) bool {
 	if len(changes) == 0 {
 		return false
 	}
-	for _, change := range changes {
-		// Must be insertion type
-		// 必须是插入类型
-		if change.changeType != lineInserted {
-			return false
-		}
-		// Must be at the end
-		// 必须是在末尾
-		if !change.isAtEnd {
-			return false
-		}
-		// Inserted content must start with a newline (representing adding a new line)
-		// If it doesn't start with a newline, it means appending content at the end of an existing line
-		// 插入的内容必须以换行符开头（表示添加新行）
-		// 如果不以换行符开头，说明是在现有行末尾追加内容
-		if len(change.newContent) == 0 || change.newContent[0] != '\n' {
+	for _, lineChanges := range changes {
+		if !isAllNewLineAppendsAtEnd(lineChanges) {
 			return false
 		}
 	}

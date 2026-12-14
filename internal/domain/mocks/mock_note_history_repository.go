@@ -70,6 +70,11 @@ func (m *MockNoteHistoryRepository) DeleteOldVersions(ctx context.Context, noteI
 	return args.Error(0)
 }
 
+func (m *MockNoteHistoryRepository) DeleteExcessByNoteID(ctx context.Context, noteID int64, keepVersions int, uid int64) error {
+	args := m.Called(ctx, noteID, keepVersions, uid)
+	return args.Error(0)
+}
+
 func (m *MockNoteHistoryRepository) Delete(ctx context.Context, id, uid int64) error {
 	args := m.Called(ctx, id, uid)
 	return args.Error(0)

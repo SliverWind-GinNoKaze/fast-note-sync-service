@@ -91,6 +91,7 @@ message NoteSyncRequest {
     repeated NoteSyncDelNote missingNotes = 6;
     int32 batchIndex = 7;
     int32 totalBatches = 8;
+    string direction = 9; // "pull", "push", or empty for bidirectional sync
 }
 
 message NoteModifyOrCreateRequest {
@@ -227,6 +228,7 @@ message FileSyncRequest {
     repeated FileSyncDelFile missingFiles = 6;
     int32 batchIndex = 7;
     int32 totalBatches = 8;
+    string direction = 9; // "pull", "push", or empty for bidirectional sync
 }
 
 message FileSyncCheckRequest {
@@ -512,6 +514,7 @@ message FolderSyncRequest {
     repeated FolderSyncDelFolder missingFolders = 6;
     int32 batchIndex = 7;
     int32 totalBatches = 8;
+    string direction = 9; // "pull", "push", or empty for bidirectional sync
 }
 
 message FolderCreateRequest {

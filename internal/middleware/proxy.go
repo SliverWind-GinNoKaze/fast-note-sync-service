@@ -1,11 +1,19 @@
 package middleware
 
 import (
+	"context"
 	"crypto/tls"
 	"net"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 )
+
+// TrustedProxyContextKey is the context key used to mark requests arriving from a configured trusted proxy.
+const TrustedProxyContextKey = "trusted_proxy"
+
+// TrustedProxyForwardedKey distinguishes forwarded requests from direct loopback clients.
+const TrustedProxyForwardedKey = "trusted_proxy_forwarded"
 
 // Proxy handles proxy headers and restores original request information based on trusted proxies
 // Proxy 根据可信代理处理代理头部并恢复原始请求信息
@@ -20,6 +28,7 @@ func Proxy(trustedProxies []string) gin.HandlerFunc {
 	var trustedSubnets []*net.IPNet
 
 	for _, proxy := range trustedProxies {
+		proxy = strings.TrimSpace(proxy)
 		if ip := net.ParseIP(proxy); ip != nil {
 			trustedIPs = append(trustedIPs, ip)
 		} else if _, subnet, err := net.ParseCIDR(proxy); err == nil {
@@ -46,8 +55,24 @@ func Proxy(trustedProxies []string) gin.HandlerFunc {
 	}
 
 	return func(c *gin.Context) {
-		remoteHost, _, _ := net.SplitHostPort(c.Request.RemoteAddr)
+		remoteHost, _, err := net.SplitHostPort(c.Request.RemoteAddr)
+		if err != nil {
+			remoteHost = strings.Trim(c.Request.RemoteAddr, "[]")
+		}
 		trusted := isTrusted(remoteHost)
+
+		if trusted {
+			c.Set(TrustedProxyContextKey, true)
+			ctx := context.WithValue(c.Request.Context(), TrustedProxyContextKey, true)
+			for _, header := range []string{"X-Forwarded-Host", "X-Forwarded-For", "X-Forwarded-Proto", "CF-Connecting-IP"} {
+				if strings.TrimSpace(c.GetHeader(header)) != "" {
+					c.Set(TrustedProxyForwardedKey, true)
+					ctx = context.WithValue(ctx, TrustedProxyForwardedKey, true)
+					break
+				}
+			}
+			c.Request = c.Request.WithContext(ctx)
+		}
 
 		proto := ""
 		if trusted {
@@ -91,9 +116,11 @@ func Proxy(trustedProxies []string) gin.HandlerFunc {
 		// 仅当 TCP 直连来源为回环地址（127.0.0.1 / ::1）时，才信任 CF-Connecting-IP 头。
 		// 这是本地 cloudflared 进程的唯一特征——它是唯一从回环地址连接并注入该头的实体。
 		// 外部攻击者直连源站时，无法在 TCP 层伪造回环地址，因此此头会被忽略。
-		if cfIP := c.GetHeader("CF-Connecting-IP"); cfIP != "" {
+		if cfIP := strings.TrimSpace(c.GetHeader("CF-Connecting-IP")); cfIP != "" {
 			if remoteHost == "127.0.0.1" || remoteHost == "::1" {
-				c.Request.RemoteAddr = cfIP + ":0"
+				if parsedIP := net.ParseIP(cfIP); parsedIP != nil {
+					c.Request.RemoteAddr = net.JoinHostPort(parsedIP.String(), "0")
+				}
 			}
 		}
 

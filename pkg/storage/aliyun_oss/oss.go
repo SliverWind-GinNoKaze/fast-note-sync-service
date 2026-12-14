@@ -1,15 +1,20 @@
 package aliyun_oss
 
 import (
+	"errors"
 	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss"
 	"github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss/credentials"
 )
 
-func cacheKey(conf *Config) string {
-	return conf.AccessKeyID + ":" + conf.AccessKeySecret + ":" + conf.Endpoint + ":" + conf.Region
+type clientCacheKey struct {
+	Endpoint        string
+	Region          string
+	AccessKeyID     string
+	AccessKeySecret string
 }
 
 type Config struct {
@@ -26,42 +31,67 @@ type OSS struct {
 	Config *Config
 }
 
-var clients = make(map[string]*OSS)
+var (
+	clientsMu sync.RWMutex
+	clients   = make(map[clientCacheKey]*oss.Client)
+)
 
 func NewClient(conf *Config) (*OSS, error) {
-	key := cacheKey(conf)
-	if clients[key] != nil {
-		return clients[key], nil
+	if conf == nil {
+		return nil, errors.New("aliyun_oss: config is nil")
 	}
 
-	region := conf.Region
-	if region == "" && conf.Endpoint != "" {
-		region = extractRegionFromEndpoint(conf.Endpoint)
+	cfgCopy := *conf
+	region := cfgCopy.Region
+	if region == "" && cfgCopy.Endpoint != "" {
+		region = extractRegionFromEndpoint(cfgCopy.Endpoint)
 	}
 
-	cfg := oss.LoadDefaultConfig().
-		WithCredentialsProvider(credentials.NewStaticCredentialsProvider(conf.AccessKeyID, conf.AccessKeySecret)).
-		WithRegion(region)
-
-	if conf.Endpoint != "" {
-		cfg.WithEndpoint(conf.Endpoint)
+	key := clientCacheKey{
+		Endpoint:        cfgCopy.Endpoint,
+		Region:          region,
+		AccessKeyID:     cfgCopy.AccessKeyID,
+		AccessKeySecret: cfgCopy.AccessKeySecret,
 	}
 
-	ossClient := oss.NewClient(cfg)
+	clientsMu.RLock()
+	ossClient := clients[key]
+	clientsMu.RUnlock()
 
-	clients[key] = &OSS{
+	if ossClient == nil {
+		cfg := oss.LoadDefaultConfig().
+			WithCredentialsProvider(credentials.NewStaticCredentialsProvider(cfgCopy.AccessKeyID, cfgCopy.AccessKeySecret)).
+			WithRegion(region)
+
+		if cfgCopy.Endpoint != "" {
+			cfg.WithEndpoint(cfgCopy.Endpoint)
+		}
+
+		candidate := oss.NewClient(cfg)
+
+		clientsMu.Lock()
+		if existing := clients[key]; existing != nil {
+			ossClient = existing
+		} else {
+			clients[key] = candidate
+			ossClient = candidate
+		}
+		clientsMu.Unlock()
+	}
+
+	return &OSS{
 		Client: ossClient,
-		Config: conf,
-	}
-	return clients[key], nil
+		Config: &cfgCopy,
+	}, nil
 }
+
+var ossEndpointRegionRe = regexp.MustCompile(`oss-([a-z0-9-]+)(?:-internal)?\.aliyuncs\.com`)
 
 func extractRegionFromEndpoint(endpoint string) string {
 	// Pattern to match region in standard OSS endpoints
 	// oss-cn-hangzhou.aliyuncs.com -> cn-hangzhou
 	// oss-cn-hangzhou-internal.aliyuncs.com -> cn-hangzhou
-	re := regexp.MustCompile(`oss-([a-z0-9-]+)(?:-internal)?\.aliyuncs\.com`)
-	matches := re.FindStringSubmatch(endpoint)
+	matches := ossEndpointRegionRe.FindStringSubmatch(endpoint)
 	if len(matches) > 1 {
 		return matches[1]
 	}

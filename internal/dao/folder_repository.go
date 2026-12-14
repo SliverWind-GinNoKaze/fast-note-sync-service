@@ -114,7 +114,18 @@ func (r *folderRepository) Update(ctx context.Context, folder *domain.Folder, ui
 		m.UpdatedAt = timex.Now()
 		m.UpdatedTimestamp = timex.Now().UnixMilli()
 		f := r.folder(uid).Folder
-		_, err := f.WithContext(ctx).Where(f.ID.Eq(m.ID)).Updates(m)
+		_, err := f.WithContext(ctx).Where(f.ID.Eq(m.ID)).Select(
+			f.VaultID,
+			f.Action,
+			f.Path,
+			f.PathHash,
+			f.Level,
+			f.FID,
+			f.Ctime,
+			f.Mtime,
+			f.UpdatedTimestamp,
+			f.UpdatedAt,
+		).Updates(m)
 		if err != nil {
 			return err
 		}

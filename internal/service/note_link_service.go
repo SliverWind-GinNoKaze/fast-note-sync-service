@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/haierkeys/fast-note-sync-service/internal/domain"
 	"github.com/haierkeys/fast-note-sync-service/internal/dto"
@@ -54,6 +55,8 @@ func (s *noteLinkService) GetBacklinks(ctx context.Context, uid int64, params *d
 		return nil, err
 	}
 
+	params.Path, params.PathHash = normalizePathAndHash(params.Path, params.PathHash)
+
 	// Generate all path variations for matching
 	// 生成所有用于匹配的路径变体
 	// e.g., "projects/folder/note.md" -> ["note", "folder/note", "projects/folder/note"]
@@ -82,8 +85,8 @@ func (s *noteLinkService) GetBacklinks(ctx context.Context, uid int64, params *d
 		// Get source note to get its path and content for context
 		// 获取源笔记以获取其路径和内容作为上下文
 		sourceNote, err := s.noteRepo.GetByID(ctx, link.SourceNoteID, uid)
-		if err != nil {
-			continue // Skip if note not found / 如果未找到笔记则跳过
+		if err != nil || sourceNote == nil || sourceNote.Action == domain.NoteActionDelete {
+			continue // Skip if note not found or deleted / 如果未找到或已删除则跳过
 		}
 
 		item := &dto.NoteLinkItem{
@@ -115,9 +118,7 @@ func (s *noteLinkService) GetOutlinks(ctx context.Context, uid int64, params *dt
 		return nil, err
 	}
 
-	if params.PathHash == "" {
-		params.PathHash = util.EncodeHash32(params.Path)
-	}
+	params.Path, params.PathHash = normalizePathAndHash(params.Path, params.PathHash)
 
 	// Get note by path to get its ID
 	// 通过路径获取笔记以获取其 ID
@@ -179,12 +180,16 @@ func (s *noteLinkService) extractLinkContext(content, targetPath string) string 
 		return ""
 	}
 
-	// Extract context: 25 chars before and after the link
-	// 提取上下文：链接前后各 25 个字符
+	// Extract context: 25 runes before and after the link (UTF-8 boundary safe)
+	// 提取上下文：链接前后各 25 个 UTF-8 字符（按 rune 边界安全截取，不切碎多字节字符）
 	contextRadius := 25
-	start := pos - contextRadius
-	if start < 0 {
-		start = 0
+	start := pos
+	for r := 0; r < contextRadius && start > 0; r++ {
+		_, size := utf8.DecodeLastRuneInString(content[:start])
+		if size <= 0 {
+			break
+		}
+		start -= size
 	}
 
 	// Find the end of the link (closing ]])
@@ -196,9 +201,16 @@ func (s *noteLinkService) extractLinkContext(content, targetPath string) string 
 		linkEnd += 2 // Include ]] / 包含 ]]
 	}
 
-	end := pos + linkEnd + contextRadius
+	end := pos + linkEnd
 	if end > len(content) {
 		end = len(content)
+	}
+	for r := 0; r < contextRadius && end < len(content); r++ {
+		_, size := utf8.DecodeRuneInString(content[end:])
+		if size <= 0 {
+			break
+		}
+		end += size
 	}
 
 	context := content[start:end]

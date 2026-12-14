@@ -1,6 +1,8 @@
 package util
 
 import (
+	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -80,22 +82,51 @@ func TimeParse(layout string, in string) time.Time {
 	return timer
 }
 
-// ParseDuration parses duration string, supports 'd' (day) suffix
-// ParseDuration 解析时间字符串，支持 'd' (天) 后缀
+const (
+	// maxDurationDays is the maximum whole number of days representable by time.Duration (int64 nanoseconds) without overflow.
+	maxDurationDays = math.MaxInt64 / int64(24*time.Hour)
+	// secondsTimestampThreshold distinguishes 10-digit Unix timestamps in seconds from 13-digit millisecond timestamps.
+	secondsTimestampThreshold int64 = 1e11
+)
+
+// ParseDuration parses duration string, supports 'd' (day) suffix.
+// Rejects negative durations and day counts that would overflow time.Duration.
+// ParseDuration 解析时间字符串，支持 'd' (天) 后缀。
+// 拒绝负数时长以及会导致 time.Duration 溢出的天数。
 func ParseDuration(s string) (time.Duration, error) {
 	s = strings.TrimSpace(s)
 	if strings.HasSuffix(s, "d") {
 		daysStr := strings.TrimSuffix(s, "d")
-		days, err := strconv.Atoi(daysStr)
+		days, err := strconv.ParseInt(daysStr, 10, 64)
 		if err != nil {
 			return 0, err
+		}
+		if days < 0 || days > maxDurationDays {
+			return 0, fmt.Errorf("duration days out of range: %s", s)
 		}
 		return time.Duration(days) * 24 * time.Hour, nil
 	}
 	// If it is pure numbers, default to seconds
 	// 如果是纯数字，默认为秒
-	if _, err := strconv.Atoi(s); err == nil {
+	if _, err := strconv.ParseInt(s, 10, 64); err == nil {
 		s += "s"
 	}
-	return time.ParseDuration(s)
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return 0, err
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("duration must not be negative: %s", s)
+	}
+	return d, nil
+}
+
+// NormalizeTimestampMillis converts 10-digit Unix timestamps in seconds (0 < ts < 1e11) to milliseconds.
+// Values <= 0 or already in milliseconds (>= 1e11) are returned unchanged.
+// NormalizeTimestampMillis 将 10 位秒级时间戳（0 < ts < 1e11）自动乘以 1000 转为毫秒，其他值原样返回。
+func NormalizeTimestampMillis(ts int64) int64 {
+	if ts > 0 && ts < secondsTimestampThreshold {
+		return ts * 1000
+	}
+	return ts
 }

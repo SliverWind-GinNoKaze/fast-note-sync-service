@@ -2,9 +2,13 @@ package api_router
 
 import (
 	"context"
+	"io"
+	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -135,16 +139,115 @@ func (h *FileHandler) GetInfo(c *gin.Context) {
 	}
 	defer file.Close()
 
-	// Set response headers
+	// Set secure response headers
+	setSecureFileResponseHeaders(c, contentType, fileName, etag)
+
+	http.ServeContent(c.Writer, c.Request, fileName, time.UnixMilli(mtime), file)
+}
+
+// isScriptableMIME reports whether the media type can execute scripts when rendered inline in a browser.
+func isScriptableMIME(contentType, fileName string) bool {
+	mediaType := ""
+	if contentType != "" {
+		if parsed, _, err := mime.ParseMediaType(contentType); err == nil {
+			mediaType = strings.ToLower(strings.TrimSpace(parsed))
+		} else {
+			mediaType = strings.ToLower(strings.TrimSpace(strings.Split(contentType, ";")[0]))
+		}
+	}
+	if mediaType == "" && fileName != "" {
+		if extType := mime.TypeByExtension(strings.ToLower(filepath.Ext(fileName))); extType != "" {
+			if parsed, _, err := mime.ParseMediaType(extType); err == nil {
+				mediaType = strings.ToLower(strings.TrimSpace(parsed))
+			}
+		}
+	}
+	switch mediaType {
+	case "text/html",
+		"application/xhtml+xml",
+		"image/svg+xml",
+		"application/javascript",
+		"text/javascript",
+		"application/x-javascript",
+		"text/xml",
+		"application/xml":
+		return true
+	default:
+		return false
+	}
+}
+
+// setSecureFileResponseHeaders configures private caching, nosniff, and sandbox/attachment headers for scriptable MIME types.
+func setSecureFileResponseHeaders(c *gin.Context, contentType, fileName, etag string) {
 	if contentType != "" {
 		c.Header("Content-Type", contentType)
 	}
-	c.Header("Cache-Control", "public, s-maxage=31536000, max-age=31536000, must-revalidate")
+	c.Header("X-Content-Type-Options", "nosniff")
+	c.Header("Cache-Control", "private, no-cache")
 	if etag != "" {
 		c.Header("ETag", etag)
 	}
+	if isScriptableMIME(contentType, fileName) {
+		c.Header("Content-Security-Policy", "sandbox")
+		baseName := filepath.Base(fileName)
+		if baseName == "" || baseName == "." || baseName == "/" {
+			c.Header("Content-Disposition", "attachment")
+		} else {
+			disposition := mime.FormatMediaType("attachment", map[string]string{"filename": baseName})
+			if disposition == "" {
+				disposition = "attachment"
+			}
+			c.Header("Content-Disposition", disposition)
+		}
+	}
+}
 
-	http.ServeContent(c.Writer, c.Request, fileName, time.UnixMilli(mtime), file)
+type hash32StreamWriter struct {
+	hash int32
+}
+
+func (w *hash32StreamWriter) Write(p []byte) (int, error) {
+	h := w.hash
+	for _, b := range p {
+		h = (h << 5) - h + int32(b)
+	}
+	w.hash = h
+	return len(p), nil
+}
+
+// hashTempFile computes the exact same 32-bit content hash as util.EncodeHash32Bytes
+// using streaming io.Copy/io.CopyN (constant memory, no OOM on large attachments).
+func hashTempFile(filePath string) (string, error) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	size := info.Size()
+
+	var hw hash32StreamWriter
+	if size <= util.FileHashThreshold {
+		if _, err := io.Copy(&hw, f); err != nil {
+			return "", err
+		}
+	} else {
+		// Hash first 5MB + last 5MB, matching util.EncodeHash32Bytes
+		if _, err := io.CopyN(&hw, f, util.FileHashSliceSize); err != nil {
+			return "", err
+		}
+		if _, err := f.Seek(size-util.FileHashSliceSize, io.SeekStart); err != nil {
+			return "", err
+		}
+		if _, err := io.CopyN(&hw, f, util.FileHashSliceSize); err != nil {
+			return "", err
+		}
+	}
+	return strconv.Itoa(int(hw.hash)), nil
 }
 
 // GetSharedContent retrieves shared file content
@@ -493,6 +596,13 @@ func (h *FileHandler) Upload(c *gin.Context) {
 		return
 	}
 
+	// Validate path
+	// 校验路径合法性，防止路径遍历
+	if !util.ValidatePath(input.Path) {
+		response.ToResponse(code.ErrorInvalidPath)
+		return
+	}
+
 	// Calculate PathHash
 	if input.PathHash == "" {
 		input.PathHash = util.EncodeHash32(input.Path)
@@ -531,10 +641,11 @@ func (h *FileHandler) Upload(c *gin.Context) {
 	}
 	defer os.Remove(tempPath) // Clean up temp file
 
-	// Read file to calculate hash
-	data, err := os.ReadFile(tempPath)
+	// Compute content hash via streaming io.Copy/io.CopyN to avoid OOM on large files
+	// 流式计算内容哈希，避免大附件一次性读入内存导致 OOM
+	contentHash, err := hashTempFile(tempPath)
 	if err != nil {
-		h.logError(c.Request.Context(), "FileHandler.Upload.ReadFile", err)
+		h.logError(c.Request.Context(), "FileHandler.Upload.HashFile", err)
 		response.ToResponse(code.Failed.WithDetails("failed to read temp file"))
 		return
 	}
@@ -544,7 +655,7 @@ func (h *FileHandler) Upload(c *gin.Context) {
 		Vault:       input.Vault,
 		Path:        input.Path,
 		PathHash:    input.PathHash,
-		ContentHash: util.EncodeHash32Bytes(data),
+		ContentHash: contentHash,
 		SavePath:    tempPath,
 		Size:        file.Size,
 		Ctime:       ctime,

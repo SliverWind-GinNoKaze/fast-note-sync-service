@@ -1,8 +1,24 @@
 package webdav
 
 import (
+	"errors"
+	"net/http"
+	"sync"
+	"time"
+
 	"github.com/studio-b12/gowebdav"
 )
+
+type clientCacheKey struct {
+	Endpoint string
+	User     string
+	Password string
+}
+
+type cachedClient struct {
+	davClient  *gowebdav.Client
+	httpClient *http.Client
+}
 
 // Config 结构体用于存储 WebDAV 连接信息。
 type Config struct {
@@ -14,28 +30,55 @@ type Config struct {
 
 // WebDAV 结构体表示 WebDAV 客户端。
 type WebDAV struct {
-	Client *gowebdav.Client
-	Config *Config
+	Client     *gowebdav.Client
+	Config     *Config
+	httpClient *http.Client
 }
 
-var clients = make(map[string]*WebDAV)
+var (
+	clientsMu sync.RWMutex
+	clients   = make(map[clientCacheKey]*cachedClient)
+)
 
 // NewClient 创建一个新的 WebDAV 客户端实例。
 func NewClient(conf *Config) (*WebDAV, error) {
-	var endpoint = conf.Endpoint
-	var user = conf.User
-	var customPath = conf.CustomPath
-
-	if clients[endpoint+user+customPath] != nil {
-		return clients[endpoint+user+customPath], nil
+	if conf == nil {
+		return nil, errors.New("webdav: config is nil")
 	}
 
-	c := gowebdav.NewClient(endpoint, user, conf.Password)
-	c.Connect()
-
-	clients[endpoint+user+customPath] = &WebDAV{
-		Client: c,
-		Config: conf,
+	cfgCopy := *conf
+	key := clientCacheKey{
+		Endpoint: cfgCopy.Endpoint,
+		User:     cfgCopy.User,
+		Password: cfgCopy.Password,
 	}
-	return clients[endpoint+user+customPath], nil
+
+	clientsMu.RLock()
+	cached := clients[key]
+	clientsMu.RUnlock()
+
+	if cached == nil {
+		c := gowebdav.NewClient(cfgCopy.Endpoint, cfgCopy.User, cfgCopy.Password)
+		_ = c.Connect()
+
+		candidate := &cachedClient{
+			davClient:  c,
+			httpClient: &http.Client{Timeout: 30 * time.Second},
+		}
+
+		clientsMu.Lock()
+		if existing := clients[key]; existing != nil {
+			cached = existing
+		} else {
+			clients[key] = candidate
+			cached = candidate
+		}
+		clientsMu.Unlock()
+	}
+
+	return &WebDAV{
+		Client:     cached.davClient,
+		Config:     &cfgCopy,
+		httpClient: cached.httpClient,
+	}, nil
 }

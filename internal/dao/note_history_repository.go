@@ -190,14 +190,31 @@ func (r *noteHistoryRepository) Create(ctx context.Context, history *domain.Note
 			return createErr
 		}
 
-		// Save to file
-		// 保存到文件
+		// Save to file; roll back DB row and partial folder on any write error.
+		// 保存到文件；任一文件写盘失败时立即回滚删除 DB 行并清理目录。
 		folder := r.dao.GetNoteHistoryFolderPath(uid, m.ID)
+		rollback := func(writeErr error) error {
+			r.dao.Logger().Error("failed to save note history file after Create, rolling back DB row",
+				zap.Int64(logger.FieldUID, uid),
+				zap.Int64("historyId", m.ID),
+				zap.String("folder", folder),
+				zap.Error(writeErr),
+			)
+			if _, delErr := u.WithContext(ctx).Where(u.ID.Eq(m.ID)).Delete(); delErr != nil {
+				r.dao.Logger().Error("failed to roll back orphaned history row after SaveContentToFile failure",
+					zap.Int64(logger.FieldUID, uid),
+					zap.Int64("historyId", m.ID),
+					zap.Error(delErr),
+				)
+			}
+			_ = r.dao.RemoveContentFolder(folder)
+			return writeErr
+		}
 		if err := r.dao.SaveContentToFile(folder, "diff.patch", diffPatch); err != nil {
-			return err
+			return rollback(err)
 		}
 		if err := r.dao.SaveContentToFile(folder, "content.txt", content); err != nil {
-			return err
+			return rollback(err)
 		}
 
 		hRes, err := r.toDomain(m, uid)
@@ -357,6 +374,61 @@ func (r *noteHistoryRepository) DeleteOldVersions(ctx context.Context, noteID in
 			}
 		}
 
+		return nil
+	})
+}
+
+// DeleteExcessByNoteID deletes history records for a note beyond the latest keepVersions
+// without loading any diff/content files into memory.
+// DeleteExcessByNoteID 仅保留某笔记最新的 keepVersions 个历史版本，批量删除超出版本的记录与物理目录（无需加载历史正文）。
+func (r *noteHistoryRepository) DeleteExcessByNoteID(ctx context.Context, noteID int64, keepVersions int, uid int64) error {
+	if keepVersions < 0 {
+		return nil
+	}
+	return r.dao.ExecuteWrite(ctx, uid, r, func(db *gorm.DB) error {
+		u := r.noteHistory(uid).NoteHistory
+
+		histories, err := u.WithContext(ctx).
+			Select(u.ID).
+			Where(u.NoteID.Eq(noteID)).
+			Order(u.Version.Desc(), u.ID.Desc()).
+			Find()
+		if err != nil {
+			return err
+		}
+
+		if len(histories) <= keepVersions {
+			return nil
+		}
+
+		excess := histories[keepVersions:]
+		toDeleteIDs := make([]int64, 0, len(excess))
+		for _, h := range excess {
+			toDeleteIDs = append(toDeleteIDs, h.ID)
+		}
+
+		const batchSize = 500
+		for i := 0; i < len(toDeleteIDs); i += batchSize {
+			end := i + batchSize
+			if end > len(toDeleteIDs) {
+				end = len(toDeleteIDs)
+			}
+			if _, err := u.WithContext(ctx).Where(u.ID.In(toDeleteIDs[i:end]...)).Delete(); err != nil {
+				return err
+			}
+		}
+
+		for _, id := range toDeleteIDs {
+			folder := r.dao.GetNoteHistoryFolderPath(uid, id)
+			if err := r.dao.RemoveContentFolder(folder); err != nil {
+				r.dao.Logger().Warn("failed to delete excess history folder",
+					zap.Int64(logger.FieldUID, uid),
+					zap.Int64("historyId", id),
+					zap.String("folder", folder),
+					zap.Error(err),
+				)
+			}
+		}
 		return nil
 	})
 }

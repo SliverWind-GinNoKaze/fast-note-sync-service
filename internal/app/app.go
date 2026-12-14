@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/haierkeys/fast-note-sync-service/internal/service"
@@ -45,7 +46,7 @@ type App struct {
 	pluginReleases   []pkgapp.HistoricalVersion // Cached filtered plugin releases // 缓存的已过滤插件版本列表
 	supportRecordsMu sync.RWMutex
 	supportRecords   map[string][]pkgapp.SupportRecord
-	wss              *pkgapp.WebsocketServer // WebSocket server reference // WebSocket 服务器引用
+	wss              atomic.Pointer[pkgapp.WebsocketServer] // WebSocket server reference // WebSocket 服务器引用
 }
 
 // NewApp creates application container instance
@@ -96,11 +97,20 @@ func NewApp(cfg *AppConfig, logger *zap.Logger, db *gorm.DB, efs embed.FS) (*App
 // Close releases resources held by application container
 // Close 释放应用容器持有的资源
 func (a *App) Close() error {
-	if a.Dao != nil && a.Dao.BleveMgr != nil {
-		if err := a.Dao.BleveMgr.CloseAll(); err != nil {
-			a.logger.Error("failed to close all Bleve indexes", zap.Error(err))
-		} else {
-			a.logger.Info("All Bleve indexes closed")
+	if a.Dao != nil {
+		if a.Dao.BleveMgr != nil {
+			if err := a.Dao.BleveMgr.CloseAll(); err != nil {
+				a.logger.Error("failed to close all Bleve indexes", zap.Error(err))
+			} else {
+				a.logger.Info("All Bleve indexes closed")
+			}
+		}
+		if closer, ok := any(a.Dao).(interface{ CloseAll() error }); ok {
+			if err := closer.CloseAll(); err != nil {
+				a.logger.Error("failed to close Dao cached connections", zap.Error(err))
+			} else {
+				a.logger.Info("All Dao cached connections closed")
+			}
 		}
 	}
 
@@ -252,29 +262,37 @@ func (a *App) SetCheckVersionReleases(serviceReleases, pluginReleases []pkgapp.H
 // SetWSS sets WebSocket server reference and binds sync hooks
 // SetWSS 设置 WebSocket 服务器引用并绑定同步钩子
 func (a *App) SetWSS(wss *pkgapp.WebsocketServer) {
-	a.wss = wss
-	if a.wss != nil && a.Services != nil && a.Services.TokenService != nil {
+	a.wss.Store(wss)
+	if wss != nil && a.Services != nil && a.Services.TokenService != nil {
 		a.Services.TokenService.SetSyncHandler(func(uid int64, tokenID int64, scope string, kick bool) {
 			if kick {
-				a.wss.KickToken(uid, tokenID)
+				wss.KickToken(uid, tokenID)
 			} else {
-				a.wss.UpdateTokenScope(uid, tokenID, scope)
+				wss.UpdateTokenScope(uid, tokenID, scope)
 			}
 		})
+		if wsExt, ok := a.Services.TokenService.(service.TokenServiceWSSyncExt); ok {
+			wsExt.SetPermissionsSyncHandler(func(uid int64, tokenID int64, scope string, vaults string) {
+				wss.UpdateTokenPermissions(uid, tokenID, scope, vaults)
+			})
+			wsExt.SetUserKickHandler(func(uid int64) {
+				wss.KickUserConnections(uid)
+			})
+		}
 	}
 }
 
 // GetWSS gets WebSocket server reference
 // GetWSS 获取 WebSocket 服务器引用
 func (a *App) GetWSS() *pkgapp.WebsocketServer {
-	return a.wss
+	return a.wss.Load()
 }
 
 // BroadcastClientInfo broadcasts version information to all connected clients
 // BroadcastClientInfo 向所有连接的客户端广播版本信息
 func (a *App) BroadcastClientInfo() {
-	if a.wss != nil {
-		a.wss.BroadcastClientInfo()
+	if wss := a.wss.Load(); wss != nil {
+		wss.BroadcastClientInfo()
 	}
 }
 
@@ -454,12 +472,20 @@ func (a *App) loadSupportRecords(efs embed.FS) {
 
 }
 
-// GetSupportRecords gets all support records
-// GetSupportRecords 获取所有打赏记录
+// GetSupportRecords gets all support records (returns a shallow-cloned map with copied slices for concurrency safety)
+// GetSupportRecords 获取所有打赏记录（返回拷贝后的新 map 防止并发读写竞态）
 func (a *App) GetSupportRecords() map[string][]pkgapp.SupportRecord {
 	a.supportRecordsMu.RLock()
 	defer a.supportRecordsMu.RUnlock()
-	return a.supportRecords
+	copied := make(map[string][]pkgapp.SupportRecord, len(a.supportRecords))
+	for lang, records := range a.supportRecords {
+		if records != nil {
+			recCopy := make([]pkgapp.SupportRecord, len(records))
+			copy(recCopy, records)
+			copied[lang] = recCopy
+		}
+	}
+	return copied
 }
 
 // getCNYValue gets support record amount converted to CNY for sorting
@@ -494,12 +520,16 @@ func (a *App) GetSupportRecordsPage(lang, sortBy, sortOrder string, page, pageSi
 
 	if sortBy == "amount_3m" || sortBy == "amount_6m" {
 		actualSortBy = "amount"
-		threeMonthsAgo := time.Now().AddDate(0, -3, 0)
+		months := -3
+		if sortBy == "amount_6m" {
+			months = -6
+		}
+		cutoff := time.Now().AddDate(0, months, 0)
 		filteredRecords = make([]pkgapp.SupportRecord, 0, len(records))
 		for _, r := range records {
 			// Date format: 2026/03/27 00:36:52
 			t, err := time.Parse("2006/01/02 15:04:05", r.Time)
-			if err == nil && t.After(threeMonthsAgo) {
+			if err == nil && t.After(cutoff) {
 				filteredRecords = append(filteredRecords, r)
 			}
 		}
@@ -632,10 +662,10 @@ func (a *App) Shutdown(ctx context.Context) error {
 	// 关闭所有 WebSocket 连接并等待处理器完成。
 	// 必须在 Worker Pool 和 Write Queue Manager 关闭之前执行，
 	// 以防止僵尸 WebSocket 处理器使用已关闭的资源导致错误。
-	if a.wss != nil {
+	if wss := a.wss.Load(); wss != nil {
 		a.logger.Info("Closing all WebSocket connections...")
-		a.wss.CloseAllConnections()
-		a.wss.WaitAllClosed(10 * time.Second)
+		wss.CloseAllConnections()
+		wss.WaitAllClosed(10 * time.Second)
 		a.logger.Info("All WebSocket connections closed")
 	}
 

@@ -3,6 +3,7 @@ package mcp_router
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/haierkeys/fast-note-sync-service/internal/app"
 	pkgapp "github.com/haierkeys/fast-note-sync-service/pkg/app"
@@ -13,11 +14,19 @@ import (
 
 func getUIDFromContext(ctx context.Context) int64 {
 	if val := ctx.Value("uid"); val != nil {
-		if uid, ok := val.(int64); ok {
+		if uid, ok := val.(int64); ok && uid > 0 {
 			return uid
 		}
 	}
-	return 1
+	return 0
+}
+
+func requireAuthenticatedUID(ctx context.Context) (int64, error) {
+	uid := getUIDFromContext(ctx)
+	if uid <= 0 {
+		return 0, fmt.Errorf("unauthorized: missing authenticated user context")
+	}
+	return uid, nil
 }
 
 func getClientInfoFromContext(ctx context.Context) (string, string, string) {
@@ -43,12 +52,32 @@ func getDefaultVaultName(ctx context.Context, appContainer *app.App) string {
 	}
 
 	uid := getUIDFromContext(ctx)
+	if uid <= 0 {
+		return ""
+	}
 
-	// 2. From user settings (placeholder, assuming there might be a default vault setting)
-	// We can try to list vaults and pick the first one as a fallback for now
+	allowedVaults, _ := ctx.Value("vaults").(string)
+
+	// 2. From user's vault list, filtered by token's vaults allowlist when restricted
 	vaults, err := appContainer.VaultService.List(ctx, uid)
 	if err == nil && len(vaults) > 0 {
-		return vaults[0].Name
+		if allowedVaults != "" {
+			for _, v := range vaults {
+				if util.VerifyVaultAccess(allowedVaults, v.Name) {
+					return v.Name
+				}
+			}
+		} else {
+			return vaults[0].Name
+		}
+	}
+
+	if allowedVaults != "" {
+		for _, part := range strings.Split(allowedVaults, ",") {
+			if name := strings.TrimSpace(part); name != "" {
+				return name
+			}
+		}
 	}
 
 	return "Default"
@@ -64,12 +93,43 @@ func getArgs(req mcp.CallToolRequest) map[string]interface{} {
 }
 
 func checkPermission(ctx context.Context, function string) error {
+	return checkPermissionAny(ctx, function)
+}
+
+func checkPermissionAny(ctx context.Context, functions ...string) error {
 	scope, _ := ctx.Value("scope").(string)
 	cType, _, _ := getClientInfoFromContext(ctx)
-	if !pkgapp.VerifyPermissions(scope, "mcp", cType, function) {
-		return fmt.Errorf("permission denied: %s", function)
+	for _, fn := range functions {
+		if pkgapp.VerifyPermissions(scope, "mcp", cType, fn) {
+			return nil
+		}
 	}
-	return nil
+	return fmt.Errorf("permission denied: %s", strings.Join(functions, " or "))
+}
+
+// resolveMCPPageParams extracts optional 1-based page (default 1) and pageSize (default 100, capped by MaxPageSize).
+func resolveMCPPageParams(args map[string]interface{}, cfg *app.AppConfig) (int, int) {
+	page := int(getInt64Arg(args, "page"))
+	if page <= 0 {
+		page = 1
+	}
+
+	maxPageSize := pkgapp.DefaultPaginationConfig.MaxPageSize
+	if cfg != nil && cfg.App.MaxPageSize > 0 {
+		maxPageSize = cfg.App.MaxPageSize
+	}
+	if maxPageSize <= 0 {
+		maxPageSize = 100
+	}
+
+	pageSize := int(getInt64Arg(args, "pageSize"))
+	if pageSize <= 0 {
+		pageSize = 100
+	}
+	if pageSize > maxPageSize {
+		pageSize = maxPageSize
+	}
+	return page, pageSize
 }
 
 // checkVaultAccess verifies whether the target vault is permitted by the token's vault allowlist.

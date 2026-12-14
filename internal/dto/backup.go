@@ -10,7 +10,7 @@ type BackupConfigRequest struct {
 	Type             string `json:"type" form:"type" binding:"required,oneof=full incremental sync" example:"sync"`                        // Backup type // 备份类型
 	StorageIds       string `json:"storageIds" form:"storageIds" binding:"required" example:"[1, 2]"`                                      // Storage IDs // 存储 ID 列表
 	IsEnabled        bool   `json:"isEnabled" form:"isEnabled" example:"true"`                                                             // Is enabled // 是否启用
-	CronStrategy     string `json:"cronStrategy" form:"cronStrategy" binding:"required,oneof=daily weekly monthly custom" example:"daily"` // Cron strategy // 定时策略
+	CronStrategy     string `json:"cronStrategy" form:"cronStrategy" binding:"required,oneof=daily weekly monthly custom cron" example:"daily"` // Cron strategy // 定时策略
 	CronExpression   string `json:"cronExpression" form:"cronExpression" example:"0 0 * * *"`                                              // Cron expression // Cron 表达式
 	RetentionDays    int    `json:"retentionDays" form:"retentionDays" binding:"min=-1" example:"7"`                                       // Retention days // 保留天数
 	IncludeVaultName bool   `json:"includeVaultName" form:"includeVaultName" example:"false"`                                              // Include vault name // 同步路径是否包含仓库名

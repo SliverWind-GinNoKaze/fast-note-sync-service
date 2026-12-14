@@ -159,14 +159,30 @@ func TestVaultService_Delete_Success(t *testing.T) {
 	gitRepo := new(domainmocks.MockGitSyncRepository)
 	backupRepo := new(domainmocks.MockBackupRepository)
 
-	noteRepo.On("DeleteByVaultID", mock.Anything, int64(3), int64(1)).Return(nil)
-	fileRepo.On("DeleteByVaultID", mock.Anything, int64(3), int64(1)).Return(nil)
+	var callOrder []string
+	noteRepo.On("ListByUpdatedTimestampMeta", mock.Anything, int64(-1), int64(3), int64(1)).
+		Run(func(args mock.Arguments) { callOrder = append(callOrder, "list_notes") }).
+		Return([]*domain.Note{{ID: 101}, {ID: 102}}, nil)
+	fileRepo.On("ListByUpdatedTimestamp", mock.Anything, int64(-1), int64(3), int64(1)).
+		Run(func(args mock.Arguments) { callOrder = append(callOrder, "list_files") }).
+		Return([]*domain.File{{ID: 201}}, nil)
+	shareRepo.On("DeleteByResIDs", mock.Anything, int64(1), "note", []int64{101, 102}).
+		Run(func(args mock.Arguments) { callOrder = append(callOrder, "delete_note_shares") }).
+		Return(nil)
+	shareRepo.On("DeleteByResIDs", mock.Anything, int64(1), "file", []int64{201}).
+		Run(func(args mock.Arguments) { callOrder = append(callOrder, "delete_file_shares") }).
+		Return(nil)
+	noteRepo.On("DeleteByVaultID", mock.Anything, int64(3), int64(1)).
+		Run(func(args mock.Arguments) { callOrder = append(callOrder, "delete_notes") }).
+		Return(nil)
+	fileRepo.On("DeleteByVaultID", mock.Anything, int64(3), int64(1)).
+		Run(func(args mock.Arguments) { callOrder = append(callOrder, "delete_files") }).
+		Return(nil)
 	folderRepo.On("DeleteByVaultID", mock.Anything, int64(3), int64(1)).Return(nil)
 	logRepo.On("DeleteByVaultID", mock.Anything, int64(3), int64(1)).Return(nil)
 	historyRepo.On("DeleteByVaultID", mock.Anything, int64(3), int64(1)).Return(nil)
 	linkRepo.On("DeleteByVaultID", mock.Anything, int64(3), int64(1)).Return(nil)
 	ftsRepo.On("DeleteByVaultID", mock.Anything, int64(3), int64(1)).Return(nil)
-	shareRepo.On("DeleteByVaultID", mock.Anything, int64(3), int64(1)).Return(nil)
 	gitRepo.On("DisableByVaultID", mock.Anything, int64(3), int64(1)).Return(nil)
 	backupRepo.On("DisableByVaultID", mock.Anything, int64(3), int64(1)).Return(nil)
 	settingRepo.On("DeleteByVaultID", mock.Anything, int64(3), int64(1)).Return(nil)
@@ -191,6 +207,14 @@ func TestVaultService_Delete_Success(t *testing.T) {
 	err := svc.Delete(context.Background(), 1, 3)
 
 	assert.NoError(t, err)
+	assert.Equal(t, []string{
+		"list_notes",
+		"delete_note_shares",
+		"list_files",
+		"delete_file_shares",
+		"delete_notes",
+		"delete_files",
+	}, callOrder, "shares must be cleaned up via DeleteByResIDs BEFORE deleting notes and files")
 	mockRepo.AssertExpectations(t)
 	noteRepo.AssertExpectations(t)
 	fileRepo.AssertExpectations(t)
@@ -342,4 +366,105 @@ func fixturesToDomain(fixtures []*domainFixture) []*domain.Vault {
 		result[i] = f.toDomain()
 	}
 	return result
+}
+
+// --- Regression Tests (#522, #458) ---
+
+// TestVaultService_ForceDeleteDataItem_GhostNoteUsesMetaAndCleansLinks verifies Issue #522:
+// ForceDeleteDataItem uses GetMetaByID (avoiding content.txt read failure) and cleans note links.
+func TestVaultService_ForceDeleteDataItem_GhostNoteUsesMetaAndCleansLinks(t *testing.T) {
+	mockRepo := newVaultMockRepo()
+	noteRepo := new(domainmocks.MockNoteRepository)
+	linkRepo := new(domainmocks.MockNoteLinkRepository)
+	logRepo := new(domainmocks.MockSyncLogRepository)
+
+	mockRepo.On("GetByID", mock.Anything, int64(5), int64(1)).Return(newVault(5, "Notes"), nil)
+	noteRepo.On("GetMetaByID", mock.Anything, int64(42), int64(1)).Return(&domain.Note{
+		ID:       42,
+		VaultID:  5,
+		Path:     "ghost.md",
+		PathHash: "hash-ghost",
+		Size:     128,
+	}, nil)
+	noteRepo.On("Delete", mock.Anything, int64(42), int64(5), int64(1)).Return(nil)
+	linkRepo.On("DeleteBySourceNoteID", mock.Anything, int64(42), int64(1)).Return(nil)
+	logRepo.On("Create", mock.Anything, mock.AnythingOfType("*domain.SyncLog"), int64(1)).Return(nil)
+	// Async stats update may run concurrently
+	noteRepo.On("CountSizeSum", mock.Anything, int64(5), int64(1)).Return(&domain.CountSizeResult{Count: 0, Size: 0}, nil).Maybe()
+	mockRepo.On("UpdateNoteCountSize", mock.Anything, int64(0), int64(0), int64(5), int64(1)).Return(nil).Maybe()
+
+	svc := NewVaultService(mockRepo, noteRepo, nil, nil, logRepo, nil, linkRepo, nil, nil, nil, nil, nil, zap.NewNop())
+	err := svc.ForceDeleteDataItem(context.Background(), 1, 5, "note", 42, "webgui", "web", "1.0")
+
+	assert.NoError(t, err)
+	noteRepo.AssertCalled(t, "GetMetaByID", mock.Anything, int64(42), int64(1))
+	noteRepo.AssertNotCalled(t, "GetByID", mock.Anything, mock.Anything, mock.Anything)
+	linkRepo.AssertCalled(t, "DeleteBySourceNoteID", mock.Anything, int64(42), int64(1))
+	logRepo.AssertCalled(t, "Create", mock.Anything, mock.AnythingOfType("*domain.SyncLog"), int64(1))
+}
+
+// TestVaultService_AllowedVaultsGuard verifies service-level vault scope enforcement (Issue #458).
+func TestVaultService_AllowedVaultsGuard(t *testing.T) {
+	ctx := WithAllowedVaults(context.Background(), "Vault-A, Vault-C")
+
+	t.Run("MustGetID_BlocksDisallowedVault", func(t *testing.T) {
+		mockRepo := newVaultMockRepo()
+		svc := newVaultSvc(mockRepo)
+
+		id, err := svc.MustGetID(ctx, 1, "Vault-B")
+		assert.Equal(t, int64(0), id)
+		assert.ErrorIs(t, err, code.ErrorAuthTokenScopeRestricted)
+		mockRepo.AssertNotCalled(t, "GetByName", mock.Anything, mock.Anything, mock.Anything)
+	})
+
+	t.Run("MustGetID_AllowsPermittedVault", func(t *testing.T) {
+		mockRepo := newVaultMockRepo()
+		mockRepo.On("GetByName", mock.Anything, "Vault-A", int64(1)).Return(newVault(11, "Vault-A"), nil)
+		svc := newVaultSvc(mockRepo)
+
+		id, err := svc.MustGetID(ctx, 1, "Vault-A")
+		assert.NoError(t, err)
+		assert.Equal(t, int64(11), id)
+		mockRepo.AssertExpectations(t)
+	})
+
+	t.Run("Get_BlocksDisallowedVault", func(t *testing.T) {
+		mockRepo := newVaultMockRepo()
+		mockRepo.On("GetByID", mock.Anything, int64(2), int64(1)).Return(newVault(2, "Vault-B"), nil)
+		svc := newVaultSvc(mockRepo)
+
+		v, err := svc.Get(ctx, 1, 2)
+		assert.Nil(t, v)
+		assert.ErrorIs(t, err, code.ErrorAuthTokenScopeRestricted)
+		mockRepo.AssertExpectations(t)
+	})
+
+	t.Run("Get_AllowsPermittedVault", func(t *testing.T) {
+		mockRepo := newVaultMockRepo()
+		mockRepo.On("GetByID", mock.Anything, int64(3), int64(1)).Return(newVault(3, "Vault-C"), nil)
+		svc := newVaultSvc(mockRepo)
+
+		v, err := svc.Get(ctx, 1, 3)
+		assert.NoError(t, err)
+		assertVaultDTO(t, v, 3, "Vault-C")
+		mockRepo.AssertExpectations(t)
+	})
+
+	t.Run("List_FiltersToAllowedVaults", func(t *testing.T) {
+		mockRepo := newVaultMockRepo()
+		vaults := []*domainFixture{
+			{id: 1, name: "Vault-A"},
+			{id: 2, name: "Vault-B"},
+			{id: 3, name: "Vault-C"},
+		}
+		mockRepo.On("List", mock.Anything, int64(1)).Return(fixturesToDomain(vaults), nil)
+		svc := newVaultSvc(mockRepo)
+
+		results, err := svc.List(ctx, 1)
+		assert.NoError(t, err)
+		assert.Len(t, results, 2)
+		assert.Equal(t, "Vault-A", results[0].Name)
+		assert.Equal(t, "Vault-C", results[1].Name)
+		mockRepo.AssertExpectations(t)
+	})
 }

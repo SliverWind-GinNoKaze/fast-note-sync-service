@@ -120,7 +120,7 @@ func (r *vaultRepository) Create(ctx context.Context, vault *domain.Vault, uid i
 	var createErr error
 
 	err := r.dao.ExecuteWrite(ctx, uid, r, func(db *gorm.DB) error {
-		u := query.Use(db).Vault
+		u := r.vault(uid).Vault
 		m := &model.Vault{
 			Vault:     vault.Name,
 			NoteCount: vault.NoteCount,
@@ -150,7 +150,7 @@ func (r *vaultRepository) Create(ctx context.Context, vault *domain.Vault, uid i
 // Update 更新仓库
 func (r *vaultRepository) Update(ctx context.Context, vault *domain.Vault, uid int64) error {
 	return r.dao.ExecuteWrite(ctx, uid, r, func(db *gorm.DB) error {
-		u := query.Use(db).Vault
+		u := r.vault(uid).Vault
 		m := r.toModel(vault)
 		m.UpdatedAt = timex.Now()
 
@@ -162,7 +162,7 @@ func (r *vaultRepository) Update(ctx context.Context, vault *domain.Vault, uid i
 // UpdateNoteCountSize 更新仓库的笔记数量和大小
 func (r *vaultRepository) UpdateNoteCountSize(ctx context.Context, noteSize, noteCount, vaultID, uid int64) error {
 	return r.dao.ExecuteWrite(ctx, uid, r, func(db *gorm.DB) error {
-		u := query.Use(db).Vault
+		u := r.vault(uid).Vault
 
 		_, err := u.WithContext(ctx).Where(
 			u.ID.Eq(vaultID),
@@ -179,7 +179,7 @@ func (r *vaultRepository) UpdateNoteCountSize(ctx context.Context, noteSize, not
 // UpdateFileCountSize 更新仓库的文件数量和大小
 func (r *vaultRepository) UpdateFileCountSize(ctx context.Context, fileSize, fileCount, vaultID, uid int64) error {
 	return r.dao.ExecuteWrite(ctx, uid, r, func(db *gorm.DB) error {
-		u := query.Use(db).Vault
+		u := r.vault(uid).Vault
 
 		_, err := u.WithContext(ctx).Where(
 			u.ID.Eq(vaultID),
@@ -219,7 +219,7 @@ func (r *vaultRepository) List(ctx context.Context, uid int64) ([]*domain.Vault,
 // Delete 删除仓库（软删除）
 func (r *vaultRepository) Delete(ctx context.Context, id, uid int64) error {
 	return r.dao.ExecuteWrite(ctx, uid, r, func(db *gorm.DB) error {
-		u := query.Use(db).Vault
+		u := r.vault(uid).Vault
 
 		_, err := u.WithContext(ctx).Where(
 			u.ID.Eq(id),

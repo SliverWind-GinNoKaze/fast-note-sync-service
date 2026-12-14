@@ -189,3 +189,28 @@ func TestToolMetadataDefaultFNSScopeOmitsOAuthScopes(t *testing.T) {
 		t.Fatalf("scopes = %#v, want empty", got)
 	}
 }
+
+func TestToolMetadataOAuthDisabledOmitsSecuritySchemes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  *appconfig.AppConfig
+	}{
+		{name: "nil config", cfg: nil},
+		{name: "oauth disabled", cfg: &appconfig.AppConfig{OAuth: config.OAuthConfig{Enabled: false, ScopesSupported: []string{"notes:read"}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tool := withMCPToolMetadata(mcp.NewTool("note_get"), tc.cfg, mcpToolMetadata{
+				ReadOnly: true,
+				Scopes:   []string{"notes:read"},
+			})
+
+			payload, err := json.Marshal(mcp.NewListToolsResult([]mcp.Tool{tool}, ""))
+			if err != nil {
+				t.Fatalf("Marshal() error = %v", err)
+			}
+			if strings.Contains(string(payload), "securitySchemes") {
+				t.Fatalf("unexpected securitySchemes in payload when OAuth disabled: %s", payload)
+			}
+		})
+	}
+}

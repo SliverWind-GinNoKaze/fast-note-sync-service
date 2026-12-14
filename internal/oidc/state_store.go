@@ -14,10 +14,13 @@ type State struct {
 	CreatedAt    time.Time
 }
 
+const DefaultMaxStates = 10000
+
 type StateStore struct {
-	mu     sync.Mutex
-	ttl    time.Duration
-	states map[string]State
+	mu        sync.Mutex
+	ttl       time.Duration
+	maxStates int
+	states    map[string]State
 }
 
 func NewStateStore(ttl time.Duration) *StateStore {
@@ -25,8 +28,9 @@ func NewStateStore(ttl time.Duration) *StateStore {
 		ttl = 5 * time.Minute
 	}
 	return &StateStore{
-		ttl:    ttl,
-		states: make(map[string]State),
+		ttl:       ttl,
+		maxStates: DefaultMaxStates,
+		states:    make(map[string]State),
 	}
 }
 
@@ -34,9 +38,43 @@ func (s *StateStore) Save(state State) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	now := time.Now()
 	if state.CreatedAt.IsZero() {
-		state.CreatedAt = time.Now()
+		state.CreatedAt = now
 	}
+
+	// Lazily evict all expired entries on Save to prevent unbounded memory growth.
+	for k, v := range s.states {
+		if now.Sub(v.CreatedAt) > s.ttl {
+			delete(s.states, k)
+		}
+	}
+
+	maxCap := s.maxStates
+	if maxCap <= 0 {
+		maxCap = DefaultMaxStates
+	}
+
+	// Enforce maximum capacity by evicting the earliest-expiring (oldest CreatedAt) entries.
+	if _, exists := s.states[state.State]; !exists && len(s.states) >= maxCap {
+		for len(s.states) >= maxCap {
+			var oldestKey string
+			var oldestTime time.Time
+			first := true
+			for k, v := range s.states {
+				if first || v.CreatedAt.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = v.CreatedAt
+					first = false
+				}
+			}
+			if first {
+				break
+			}
+			delete(s.states, oldestKey)
+		}
+	}
+
 	s.states[state.State] = state
 }
 

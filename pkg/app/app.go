@@ -128,13 +128,22 @@ func GetRequestIP(c *gin.Context) string {
 }
 
 func GetAccessHost(c *gin.Context) string {
-	AccessProto := ""
-	if proto := c.Request.Header.Get("X-Forwarded-Proto"); proto == "" {
-		AccessProto = "http" + "://"
-	} else {
-		AccessProto = proto + "://"
+	scheme := ""
+	if c.Request != nil && c.Request.URL != nil && c.Request.URL.Scheme != "" {
+		scheme = strings.ToLower(strings.TrimSpace(c.Request.URL.Scheme))
 	}
-	return AccessProto + c.Request.Host
+	if scheme != "http" && scheme != "https" {
+		if c.Request != nil && c.Request.TLS != nil {
+			scheme = "https"
+		} else {
+			scheme = "http"
+		}
+	}
+	host := ""
+	if c.Request != nil {
+		host = c.Request.Host
+	}
+	return scheme + "://" + host
 }
 
 // ToResponse output to browser: unified use of Res, set Details and Vault as needed

@@ -7,6 +7,7 @@ import (
 	"github.com/haierkeys/fast-note-sync-service/internal/app"
 	"github.com/haierkeys/fast-note-sync-service/internal/dto"
 	"github.com/haierkeys/fast-note-sync-service/internal/middleware"
+	"github.com/haierkeys/fast-note-sync-service/internal/service"
 	pkgapp "github.com/haierkeys/fast-note-sync-service/pkg/app"
 	"github.com/haierkeys/fast-note-sync-service/pkg/code"
 	apperrors "github.com/haierkeys/fast-note-sync-service/pkg/errors"
@@ -76,6 +77,20 @@ func (h *NoteHistoryHandler) Get(c *gin.Context) {
 		h.logError(ctx, "NoteHistoryHandler.Get", err)
 		apperrors.ErrorResponse(c, err)
 		return
+	}
+
+	// Enforce token vault allowlist for ID-based history lookups (#458)
+	// 对按 ID 查询的笔记历史强制执行令牌 Vault 白名单校验
+	if allowedVaults := c.GetString("vaults"); allowedVaults != "" {
+		if history == nil || h.App.VaultService == nil {
+			response.ToResponse(code.ErrorAuthTokenScopeRestricted.WithDetails("Vault access restricted"))
+			return
+		}
+		vault, vErr := h.App.VaultService.Get(ctx, uid, history.VaultID)
+		if vErr != nil || vault == nil || !util.VerifyVaultAccess(allowedVaults, vault.Name) {
+			response.ToResponse(code.ErrorAuthTokenScopeRestricted.WithDetails("Vault access restricted"))
+			return
+		}
 	}
 
 	response.ToResponse(code.Success.WithData(history))
@@ -179,9 +194,46 @@ func (h *NoteHistoryHandler) Restore(c *gin.Context) {
 	// 获取请求上下文
 	ctx := c.Request.Context()
 
-	// Execute restore
-	// 执行恢复
-	note, err := h.App.NoteHistoryService.RestoreFromHistory(ctx, uid, params.HistoryID)
+	// Enforce vault allowlist if restricted
+	// 若令牌存在 Vault 白名单限制，校验目标 Vault
+	if allowedVaults := c.GetString("vaults"); allowedVaults != "" {
+		if !util.VerifyVaultAccess(allowedVaults, params.Vault) {
+			response.ToResponse(code.ErrorAuthTokenScopeRestricted.WithDetails("Vault access restricted: " + params.Vault))
+			return
+		}
+	}
+
+	// Verify that params.HistoryID belongs to params.Vault (#458)
+	// 防止传入合法 VaultB + 属于 VaultA 的 historyId 越权恢复覆盖
+	var (
+		note *dto.NoteDTO
+		err  error
+	)
+	if restorer, ok := h.App.NoteHistoryService.(service.NoteHistoryVaultRestorer); ok {
+		note, err = restorer.RestoreFromHistoryInVault(ctx, uid, params.Vault, params.HistoryID)
+	} else {
+		if h.App.VaultService == nil {
+			response.ToResponse(code.ErrorAuthTokenScopeRestricted.WithDetails("Vault verification unavailable"))
+			return
+		}
+		targetVaultID, vErr := h.App.VaultService.MustGetID(ctx, uid, params.Vault)
+		if vErr != nil {
+			h.logError(ctx, "NoteHistoryHandler.Restore.MustGetID", vErr)
+			apperrors.ErrorResponse(c, vErr)
+			return
+		}
+		history, gErr := h.App.NoteHistoryService.Get(ctx, uid, params.HistoryID)
+		if gErr != nil {
+			h.logError(ctx, "NoteHistoryHandler.Restore.Get", gErr)
+			apperrors.ErrorResponse(c, gErr)
+			return
+		}
+		if history == nil || history.VaultID != targetVaultID {
+			response.ToResponse(code.ErrorAuthTokenScopeRestricted.WithDetails("History record does not belong to specified vault"))
+			return
+		}
+		note, err = h.App.NoteHistoryService.RestoreFromHistory(ctx, uid, params.HistoryID)
+	}
 	if err != nil {
 		h.logError(ctx, "NoteHistoryHandler.Restore", err)
 		apperrors.ErrorResponse(c, err)

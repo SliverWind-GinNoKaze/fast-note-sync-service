@@ -6,16 +6,54 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/haierkeys/fast-note-sync-service/internal/domain"
 	"github.com/haierkeys/fast-note-sync-service/internal/dto"
 	"github.com/haierkeys/fast-note-sync-service/pkg/code"
 	"github.com/haierkeys/fast-note-sync-service/pkg/safego"
 	"github.com/haierkeys/fast-note-sync-service/pkg/timex"
+	"github.com/haierkeys/fast-note-sync-service/pkg/util"
 	"go.uber.org/zap"
 	"golang.org/x/sync/singleflight"
 	"gorm.io/gorm"
 )
+
+// ContextKeyVaults is the context key for the token's comma-separated allowed vaults list.
+// Matches gin.Context "vaults" (middleware/user_auth_token.go) and mcp_router context key "vaults".
+// ContextKeyVaults 是上下文中存储令牌受限仓库列表（逗号分隔）的 key，与 gin.Context 及 mcp_router 保持一致。
+const ContextKeyVaults = "vaults"
+
+// WithAllowedVaults attaches a token's comma-separated vault allowlist to ctx.
+// WithAllowedVaults 将令牌的受限仓库列表注入到 ctx 中。
+func WithAllowedVaults(ctx context.Context, allowedVaults string) context.Context {
+	//nolint:staticcheck // string key intentionally shared with gin.Context and mcp_router
+	return context.WithValue(ctx, ContextKeyVaults, allowedVaults)
+}
+
+// AllowedVaultsFromContext extracts the token's comma-separated vault allowlist from ctx.
+// Empty string means unrestricted access.
+// AllowedVaultsFromContext 从 ctx 提取受限仓库列表，空字符串表示不限制。
+func AllowedVaultsFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	allowedVaults, _ := ctx.Value(ContextKeyVaults).(string)
+	return strings.TrimSpace(allowedVaults)
+}
+
+// checkVaultAccess enforces token vault scope restrictions stored in ctx (Issue #458).
+// checkVaultAccess 在服务层强制校验 ctx 中的受限仓库权限。
+func checkVaultAccess(ctx context.Context, vaultName string) error {
+	allowedVaults := AllowedVaultsFromContext(ctx)
+	if allowedVaults == "" {
+		return nil
+	}
+	if !util.VerifyVaultAccess(allowedVaults, vaultName) {
+		return code.ErrorAuthTokenScopeRestricted.WithDetails("Vault access restricted: " + vaultName)
+	}
+	return nil
+}
 
 // VaultService defines the business service interface for Vault
 // Provides core business logic for Vault retrieval and creation
@@ -130,6 +168,9 @@ func NewVaultService(
 // GetByName retrieves Vault by name
 // GetByName 根据名称获取 Vault
 func (s *vaultService) GetByName(ctx context.Context, uid int64, name string) (*domain.Vault, error) {
+	if err := checkVaultAccess(ctx, name); err != nil {
+		return nil, err
+	}
 	vault, err := s.repo.GetByName(ctx, name, uid)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -145,6 +186,9 @@ func (s *vaultService) GetByName(ctx context.Context, uid int64, name string) (*
 // GetOrCreate 获取或创建 Vault
 // 使用 Singleflight 合并并发请求，避免重复创建问题
 func (s *vaultService) GetOrCreate(ctx context.Context, uid int64, name string) (*domain.Vault, error) {
+	if err := checkVaultAccess(ctx, name); err != nil {
+		return nil, err
+	}
 	key := fmt.Sprintf("vault_get_or_create_%d_%s", uid, name)
 
 	result, err, _ := s.sf.Do(key, func() (interface{}, error) {
@@ -182,6 +226,9 @@ func (s *vaultService) GetOrCreate(ctx context.Context, uid int64, name string) 
 // MustGetID 获取 Vault ID，如果不存在则返回错误
 // 使用 Singleflight 合并并发请求
 func (s *vaultService) MustGetID(ctx context.Context, uid int64, name string) (int64, error) {
+	if err := checkVaultAccess(ctx, name); err != nil {
+		return 0, err
+	}
 	key := fmt.Sprintf("vault_must_get_id_%d_%s", uid, name)
 
 	result, err, _ := s.sf.Do(key, func() (interface{}, error) {
@@ -247,6 +294,9 @@ func (s *vaultService) domainToDTO(vault *domain.Vault) *dto.VaultDTO {
 // Create creates Vault
 // Create 创建 Vault
 func (s *vaultService) Create(ctx context.Context, uid int64, name string) (*dto.VaultDTO, error) {
+	if err := checkVaultAccess(ctx, name); err != nil {
+		return nil, err
+	}
 	// Check if already exists
 	// 检查是否已存在
 	existing, err := s.repo.GetByName(ctx, name, uid)
@@ -276,6 +326,9 @@ func (s *vaultService) Get(ctx context.Context, uid int64, id int64) (*dto.Vault
 		}
 		return nil, code.ErrorDBQuery.WithDetails(err.Error())
 	}
+	if err := checkVaultAccess(ctx, vault.Name); err != nil {
+		return nil, err
+	}
 	return s.domainToDTO(vault), nil
 }
 
@@ -287,8 +340,12 @@ func (s *vaultService) List(ctx context.Context, uid int64) ([]*dto.VaultDTO, er
 		return nil, code.ErrorDBQuery.WithDetails(err.Error())
 	}
 
+	allowedVaults := AllowedVaultsFromContext(ctx)
 	var results []*dto.VaultDTO
 	for _, vault := range vaults {
+		if allowedVaults != "" && !util.VerifyVaultAccess(allowedVaults, vault.Name) {
+			continue
+		}
 		results = append(results, s.domainToDTO(vault))
 	}
 	return results, nil
@@ -297,59 +354,129 @@ func (s *vaultService) List(ctx context.Context, uid int64) ([]*dto.VaultDTO, er
 // Delete deletes Vault and all its associated resources
 // Delete 删除 Vault 及其所有关联资源
 func (s *vaultService) Delete(ctx context.Context, uid int64, id int64) error {
+	// If token is restricted to specific vaults, enforce vault access before deletion
+	// 若令牌限定了仓库范围，删除前先校验目标仓库权限
+	if AllowedVaultsFromContext(ctx) != "" {
+		vault, err := s.repo.GetByID(ctx, id, uid)
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return code.ErrorVaultNotFound
+			}
+			return code.ErrorDBQuery.WithDetails(err.Error())
+		}
+		if err := checkVaultAccess(ctx, vault.Name); err != nil {
+			return err
+		}
+	}
+
+	// 0. Collect note & file IDs BEFORE deleting notes/files and explicitly delete their shares.
+	// Uses metadata query for notes so ghost notes (missing content.txt) do not block cleanup,
+	// and DeleteByResIDs avoids cross-DB subqueries in SQLite split-DB mode and post-delete empty subqueries in PG/MySQL.
+	// 0. 在删除笔记和文件之前，先查询该 Vault 下所有 noteIDs 和 fileIDs 并显式删除关联分享记录，
+	//    使用元数据查询避免幽灵笔记阻断，并彻底规避 SQLite 跨库子查询及 PG/MySQL 先删后查不到的问题。
+	if s.shareRepo != nil {
+		if s.noteRepo != nil {
+			notes, err := s.noteRepo.ListByUpdatedTimestampMeta(ctx, -1, id, uid)
+			if err != nil {
+				if s.logger != nil {
+					s.logger.Warn("failed to list note IDs for share cleanup when deleting vault", zap.Int64("vaultID", id), zap.Error(err))
+				}
+			} else if len(notes) > 0 {
+				noteIDs := make([]int64, 0, len(notes))
+				for _, n := range notes {
+					noteIDs = append(noteIDs, n.ID)
+				}
+				if err := s.shareRepo.DeleteByResIDs(ctx, uid, "note", noteIDs); err != nil && s.logger != nil {
+					s.logger.Warn("failed to cleanup note shares when deleting vault", zap.Int64("vaultID", id), zap.Error(err))
+				}
+			}
+		}
+		if s.fileRepo != nil {
+			files, err := s.fileRepo.ListByUpdatedTimestamp(ctx, -1, id, uid)
+			if err != nil {
+				if s.logger != nil {
+					s.logger.Warn("failed to list file IDs for share cleanup when deleting vault", zap.Int64("vaultID", id), zap.Error(err))
+				}
+			} else if len(files) > 0 {
+				fileIDs := make([]int64, 0, len(files))
+				for _, f := range files {
+					fileIDs = append(fileIDs, f.ID)
+				}
+				if err := s.shareRepo.DeleteByResIDs(ctx, uid, "file", fileIDs); err != nil && s.logger != nil {
+					s.logger.Warn("failed to cleanup file shares when deleting vault", zap.Int64("vaultID", id), zap.Error(err))
+				}
+			}
+		}
+	}
+
 	// 1. 清理笔记及物理内容
-	if err := s.noteRepo.DeleteByVaultID(ctx, id, uid); err != nil {
-		s.logger.Warn("failed to cleanup notes when deleting vault", zap.Int64("vaultID", id), zap.Error(err))
+	if s.noteRepo != nil {
+		if err := s.noteRepo.DeleteByVaultID(ctx, id, uid); err != nil && s.logger != nil {
+			s.logger.Warn("failed to cleanup notes when deleting vault", zap.Int64("vaultID", id), zap.Error(err))
+		}
 	}
 
 	// 2. 清理文件及物理内容
-	if err := s.fileRepo.DeleteByVaultID(ctx, id, uid); err != nil {
-		s.logger.Warn("failed to cleanup files when deleting vault", zap.Int64("vaultID", id), zap.Error(err))
+	if s.fileRepo != nil {
+		if err := s.fileRepo.DeleteByVaultID(ctx, id, uid); err != nil && s.logger != nil {
+			s.logger.Warn("failed to cleanup files when deleting vault", zap.Int64("vaultID", id), zap.Error(err))
+		}
 	}
 
 	// 3. 清理文件夹记录
-	if err := s.folderRepo.DeleteByVaultID(ctx, id, uid); err != nil {
-		s.logger.Warn("failed to cleanup folders when deleting vault", zap.Int64("vaultID", id), zap.Error(err))
+	if s.folderRepo != nil {
+		if err := s.folderRepo.DeleteByVaultID(ctx, id, uid); err != nil && s.logger != nil {
+			s.logger.Warn("failed to cleanup folders when deleting vault", zap.Int64("vaultID", id), zap.Error(err))
+		}
 	}
 
 	// 4. 清理同步日志
-	if err := s.logRepo.DeleteByVaultID(ctx, id, uid); err != nil {
-		s.logger.Warn("failed to cleanup sync logs when deleting vault", zap.Int64("vaultID", id), zap.Error(err))
+	if s.logRepo != nil {
+		if err := s.logRepo.DeleteByVaultID(ctx, id, uid); err != nil && s.logger != nil {
+			s.logger.Warn("failed to cleanup sync logs when deleting vault", zap.Int64("vaultID", id), zap.Error(err))
+		}
 	}
 
 	// 5. 清理历史记录及物理内容
-	if err := s.historyRepo.DeleteByVaultID(ctx, id, uid); err != nil {
-		s.logger.Warn("failed to cleanup history when deleting vault", zap.Int64("vaultID", id), zap.Error(err))
+	if s.historyRepo != nil {
+		if err := s.historyRepo.DeleteByVaultID(ctx, id, uid); err != nil && s.logger != nil {
+			s.logger.Warn("failed to cleanup history when deleting vault", zap.Int64("vaultID", id), zap.Error(err))
+		}
 	}
 
 	// 6. 清理笔记链接
-	if err := s.linkRepo.DeleteByVaultID(ctx, id, uid); err != nil {
-		s.logger.Warn("failed to cleanup links when deleting vault", zap.Int64("vaultID", id), zap.Error(err))
+	if s.linkRepo != nil {
+		if err := s.linkRepo.DeleteByVaultID(ctx, id, uid); err != nil && s.logger != nil {
+			s.logger.Warn("failed to cleanup links when deleting vault", zap.Int64("vaultID", id), zap.Error(err))
+		}
 	}
 
 	// 7. 清理全文搜索索引
-	if err := s.ftsRepo.DeleteByVaultID(ctx, id, uid); err != nil {
-		s.logger.Warn("failed to cleanup FTS index when deleting vault", zap.Int64("vaultID", id), zap.Error(err))
+	if s.ftsRepo != nil {
+		if err := s.ftsRepo.DeleteByVaultID(ctx, id, uid); err != nil && s.logger != nil {
+			s.logger.Warn("failed to cleanup FTS index when deleting vault", zap.Int64("vaultID", id), zap.Error(err))
+		}
 	}
 
-	// 8. 清理分享记录
-	if err := s.shareRepo.DeleteByVaultID(ctx, id, uid); err != nil {
-		s.logger.Warn("failed to cleanup shares when deleting vault", zap.Int64("vaultID", id), zap.Error(err))
+	// 8. 禁用 Git 同步
+	if s.gitRepo != nil {
+		if err := s.gitRepo.DisableByVaultID(ctx, id, uid); err != nil && s.logger != nil {
+			s.logger.Warn("failed to disable git sync when deleting vault", zap.Int64("vaultID", id), zap.Error(err))
+		}
 	}
 
-	// 9. 禁用 Git 同步
-	if err := s.gitRepo.DisableByVaultID(ctx, id, uid); err != nil {
-		s.logger.Warn("failed to disable git sync when deleting vault", zap.Int64("vaultID", id), zap.Error(err))
+	// 9. 禁用备份任务
+	if s.backupRepo != nil {
+		if err := s.backupRepo.DisableByVaultID(ctx, id, uid); err != nil && s.logger != nil {
+			s.logger.Warn("failed to disable backup when deleting vault", zap.Int64("vaultID", id), zap.Error(err))
+		}
 	}
 
-	// 10. 禁用备份任务
-	if err := s.backupRepo.DisableByVaultID(ctx, id, uid); err != nil {
-		s.logger.Warn("failed to disable backup when deleting vault", zap.Int64("vaultID", id), zap.Error(err))
-	}
-
-	// 11. 清理配置
-	if err := s.settingRepo.DeleteByVaultID(ctx, id, uid); err != nil {
-		s.logger.Warn("failed to cleanup settings when deleting vault", zap.Int64("vaultID", id), zap.Error(err))
+	// 10. 清理配置
+	if s.settingRepo != nil {
+		if err := s.settingRepo.DeleteByVaultID(ctx, id, uid); err != nil && s.logger != nil {
+			s.logger.Warn("failed to cleanup settings when deleting vault", zap.Int64("vaultID", id), zap.Error(err))
+		}
 	}
 
 	// 最后删除仓库本身
@@ -371,6 +498,13 @@ func (s *vaultService) Update(ctx context.Context, uid int64, id int64, name str
 			return nil, code.ErrorVaultNotFound
 		}
 		return nil, code.ErrorDBQuery.WithDetails(err.Error())
+	}
+
+	if err := checkVaultAccess(ctx, vault.Name); err != nil {
+		return nil, err
+	}
+	if err := checkVaultAccess(ctx, name); err != nil {
+		return nil, err
 	}
 
 	// Update name
@@ -411,8 +545,9 @@ func (s *vaultService) ForceDeleteDataItem(ctx context.Context, uid int64, vault
 	}
 
 	if itemType == "note" {
-		// A. Get note details by ID
-		note, err := s.noteRepo.GetByID(ctx, itemID, uid)
+		// A. Get note metadata by ID (does not read content.txt so ghost notes can be force-deleted, Issue #522)
+		// A. 按 ID 获取笔记元数据（不读取磁盘 content.txt，确保幽灵笔记也可被强制删除，Issue #522）
+		note, err := s.noteRepo.GetMetaByID(ctx, itemID, uid)
 		if err != nil {
 			return err
 		}
@@ -424,6 +559,18 @@ func (s *vaultService) ForceDeleteDataItem(ctx context.Context, uid int64, vault
 		// B. 执行物理删除
 		if err := s.noteRepo.Delete(ctx, note.ID, note.VaultID, uid); err != nil {
 			return err
+		}
+
+		// B2. Clean up associated note links if noteLinkRepo is wired
+		// B2. 同步清理关联笔记链接（若已注入 linkRepo）
+		if s.linkRepo != nil {
+			if err := s.linkRepo.DeleteBySourceNoteID(ctx, note.ID, uid); err != nil && s.logger != nil {
+				s.logger.Warn("failed to cleanup note links when force-deleting note",
+					zap.Int64("noteID", note.ID),
+					zap.Int64("vaultID", vaultID),
+					zap.Error(err),
+				)
+			}
 		}
 
 		// C. Write SyncLogActionDelete to ensure multi-client sync consistency

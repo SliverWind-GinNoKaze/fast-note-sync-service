@@ -14,6 +14,7 @@ import (
 	internaloauth "github.com/haierkeys/fast-note-sync-service/internal/oauth"
 	"github.com/haierkeys/fast-note-sync-service/internal/service"
 	pkgapp "github.com/haierkeys/fast-note-sync-service/pkg/app"
+	"github.com/haierkeys/fast-note-sync-service/pkg/code"
 )
 
 type MCPOAuthVerifier interface {
@@ -39,6 +40,7 @@ type MCPMixedAuthConfig struct {
 	AllowStaticFNSToken  bool
 	Verifier             MCPOAuthVerifier
 	ScopeMapper          MCPOAuthScopeMapper
+	UserRepo             domain.UserRepository
 	DefaultClient        string
 	DefaultClientName    string
 	DefaultClientVersion string
@@ -51,6 +53,7 @@ func MCPOAuthWithConfig(oauthCfg config.OAuthConfig, secretKey string, tokenServ
 		Resource:             oauthCfg.Resource,
 		AllowStaticFNSToken:  oauthCfg.AllowStaticFNSToken,
 		Verifier:             newOAuthVerifierAdapter(oauthCfg, userRepo),
+		UserRepo:             userRepo,
 		DefaultClient:        oauthCfg.DefaultClient,
 		DefaultClientName:    oauthCfg.DefaultClientName,
 		DefaultClientVersion: oauthCfg.DefaultClientVersion,
@@ -60,16 +63,29 @@ func MCPOAuthWithConfig(oauthCfg config.OAuthConfig, secretKey string, tokenServ
 func MCPMixedAuthWithConfig(secretKey string, tokenService service.TokenService, cfg MCPMixedAuthConfig) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if !cfg.OAuthEnabled {
-			UserAuthTokenWithConfig(secretKey, tokenService)(c)
+			user, scope, vaults, dbToken, logEntry, appErr := authenticateUserTokenWithLog(c, secretKey, tokenService, cfg.UserRepo)
+			if appErr != nil {
+				status, authErr := mcpHTTPAuthFailure(appErr)
+				writeOAuthChallenge(c, status, cfg.Resource, authErr)
+				return
+			}
+			applyAuthenticatedUserContext(c, user, scope, vaults, dbToken)
+			c.Next()
+			if logEntry != nil && tokenService != nil {
+				logEntry.StatusCode = int64(c.Writer.Status())
+				recordAuthTokenLogAsync(tokenService, logEntry)
+			}
 			return
 		}
 
 		if cfg.AllowStaticFNSToken && ExtractUserAuthToken(c) != "" {
-			if user, scope, vaults, _, err := AuthenticateUserToken(c, secretKey, tokenService); err == nil {
-				c.Set("user_token", user)
-				c.Set("scope", scope)
-				c.Set("vaults", vaults)
+			if user, scope, vaults, dbToken, logEntry, err := authenticateUserTokenWithLog(c, secretKey, tokenService, cfg.UserRepo); err == nil {
+				applyAuthenticatedUserContext(c, user, scope, vaults, dbToken)
 				c.Next()
+				if logEntry != nil && tokenService != nil {
+					logEntry.StatusCode = int64(c.Writer.Status())
+					recordAuthTokenLogAsync(tokenService, logEntry)
+				}
 				return
 			}
 		}
@@ -97,6 +113,18 @@ func MCPMixedAuthWithConfig(secretKey string, tokenService service.TokenService,
 		if uid == 0 {
 			uid = claims.UserID
 		}
+		if uid <= 0 {
+			writeOAuthChallenge(c, http.StatusUnauthorized, cfg.Resource, "invalid_token")
+			return
+		}
+		if cfg.UserRepo != nil {
+			activeUser, userErr := cfg.UserRepo.GetByUID(c.Request.Context(), uid, true)
+			if userErr != nil || activeUser == nil || activeUser.IsDeleted {
+				writeOAuthChallenge(c, http.StatusUnauthorized, cfg.Resource, "invalid_token")
+				return
+			}
+		}
+
 		scope := claims.FNSScope
 		if cfg.ScopeMapper != nil {
 			scope = cfg.ScopeMapper(claims)
@@ -116,6 +144,19 @@ func MCPMixedAuthWithConfig(secretKey string, tokenService service.TokenService,
 		c.Set("scope", scope)
 		c.Next()
 	}
+}
+
+func mcpHTTPAuthFailure(appErr *code.Code) (int, string) {
+	if appErr != nil {
+		switch appErr.Code() {
+		case code.ErrorAuthTokenScopeRestricted.Code(),
+			code.ErrorAuthTokenClientRestricted.Code(),
+			code.ErrorAuthTokenIPRestricted.Code(),
+			code.ErrorAuthTokenUARestricted.Code():
+			return http.StatusForbidden, "insufficient_scope"
+		}
+	}
+	return http.StatusUnauthorized, "invalid_token"
 }
 
 func extractOAuthBearerToken(c *gin.Context) string {
@@ -145,13 +186,17 @@ func ensureMCPClientHeaders(c *gin.Context, cfg MCPMixedAuthConfig, claims *MCPO
 }
 
 func writeOAuthChallenge(c *gin.Context, status int, resource string, authErr string) {
-	challenge := `Bearer`
+	params := make([]string, 0, 3)
 	if resource != "" {
-		challenge += ` resource_metadata="` + escapeAuthParam(oauthProtectedResourceMetadataURL(resource)) + `"`
-		challenge += ` resource="` + escapeAuthParam(resource) + `"`
+		params = append(params, `resource_metadata="`+escapeAuthParam(oauthProtectedResourceMetadataURL(resource))+`"`)
+		params = append(params, `resource="`+escapeAuthParam(resource)+`"`)
 	}
 	if authErr != "" {
-		challenge += `, error="` + escapeAuthParam(authErr) + `"`
+		params = append(params, `error="`+escapeAuthParam(authErr)+`"`)
+	}
+	challenge := "Bearer"
+	if len(params) > 0 {
+		challenge += " " + strings.Join(params, ", ")
 	}
 	c.Header("WWW-Authenticate", challenge)
 	c.AbortWithStatusJSON(status, gin.H{

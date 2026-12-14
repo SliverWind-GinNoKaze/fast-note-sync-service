@@ -118,6 +118,11 @@ func (m *MockUserShareRepository) MigrateResID(ctx context.Context, uid int64, o
 	return args.Error(0)
 }
 
+func (m *MockUserShareRepository) DeleteByResIDs(ctx context.Context, uid int64, resType string, resIDs []int64) error {
+	args := m.Called(ctx, uid, resType, resIDs)
+	return args.Error(0)
+}
+
 func (m *MockUserShareRepository) DeleteByVaultID(ctx context.Context, vaultID, uid int64) error {
 	args := m.Called(ctx, vaultID, uid)
 	return args.Error(0)

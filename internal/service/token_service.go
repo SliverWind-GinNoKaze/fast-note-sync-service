@@ -53,14 +53,40 @@ type TokenService interface {
 	CleanExpired(ctx context.Context, uid int64, issueType int) error
 }
 
+// maxTokenExpiredDays is the upper bound for manual token validity in days (100 years),
+// preventing int64 overflow when multiplying by 24*time.Hour.
+const maxTokenExpiredDays = 36500
+
+// TokenRevokerAll is an optional extension implemented by the concrete TokenService
+// to revoke all active tokens of a user and kick their active WS connections.
+type TokenRevokerAll interface {
+	RevokeAllByUID(ctx context.Context, uid int64) error
+}
+
+// TokenServiceUserValidator is an optional extension allowing TokenService
+// to verify that the token's owning user has not been soft-deleted/disabled.
+type TokenServiceUserValidator interface {
+	SetUserRepo(userRepo domain.UserRepository)
+}
+
+// TokenServiceWSSyncExt is an optional extension for wiring fine-grained WebSocket
+// permission sync (scope + vaults) and user-level connection kick callbacks.
+type TokenServiceWSSyncExt interface {
+	SetPermissionsSyncHandler(handler func(uid int64, tokenID int64, scope string, vaults string))
+	SetUserKickHandler(handler func(uid int64))
+}
+
 type tokenService struct {
-	tokenRepo    domain.AuthTokenRepository
-	logRepo      domain.AuthTokenLogRepository
-	tokenManager app.TokenManager
-	logger       *zap.Logger
-	config       TokenServiceConfig                                      // Token config // Token 配置
-	lastLogMap   sync.Map                                                // TokenID -> time.Time (for 30s rate limiting)
-	SyncHandler  func(uid int64, tokenID int64, scope string, kick bool) // Hook for syncing to other modules (like WS)
+	tokenRepo              domain.AuthTokenRepository
+	logRepo                domain.AuthTokenLogRepository
+	userRepo               domain.UserRepository
+	tokenManager           app.TokenManager
+	logger                 *zap.Logger
+	config                 TokenServiceConfig                                           // Token config // Token 配置
+	lastLogMap             sync.Map                                                     // TokenID -> time.Time (for 30s rate limiting)
+	SyncHandler            func(uid int64, tokenID int64, scope string, kick bool)      // Hook for syncing to other modules (like WS)
+	PermissionsSyncHandler func(uid int64, tokenID int64, scope string, vaults string)  // Optional hook for syncing scope+vaults to WS
+	UserKickHandler        func(uid int64)                                              // Optional hook for kicking all WS connections of a user
 }
 
 func NewTokenService(tokenRepo domain.AuthTokenRepository, logRepo domain.AuthTokenLogRepository, tokenManager app.TokenManager, logger *zap.Logger, config TokenServiceConfig) TokenService {
@@ -71,6 +97,14 @@ func NewTokenService(tokenRepo domain.AuthTokenRepository, logRepo domain.AuthTo
 		logger:       logger,
 		config:       config,
 	}
+}
+
+// generateJWT issues a JWT whose exp matches the explicit expiry duration when supported (Issue #426).
+func (s *tokenService) generateJWT(uid int64, nickname, ip string, tokenID int64, nonce string, expiry time.Duration) (string, error) {
+	if tm, ok := s.tokenManager.(app.TokenManagerWithExpiry); ok {
+		return tm.GenerateWithExpiry(uid, nickname, ip, tokenID, nonce, expiry)
+	}
+	return s.tokenManager.Generate(uid, nickname, ip, tokenID, nonce)
 }
 
 func (s *tokenService) domainToDTO(token *domain.AuthToken) *dto.TokenResponse {
@@ -89,6 +123,10 @@ func (s *tokenService) domainToDTO(token *domain.AuthToken) *dto.TokenResponse {
 }
 
 func (s *tokenService) Create(ctx context.Context, uid int64, params *dto.TokenIssueRequest) (*dto.TokenCreateResponse, error) {
+	if params.ExpiredDays < 1 || params.ExpiredDays > maxTokenExpiredDays {
+		return nil, code.ErrorInvalidParams.WithDetails("expiredDays must be between 1 and 36500")
+	}
+
 	// Format scope for 3D-RBAC compatibility
 	var formattedScope string
 	if params.Protocol != "" || params.Client != "" || params.Function != "" {
@@ -114,6 +152,10 @@ func (s *tokenService) Create(ctx context.Context, uid int64, params *dto.TokenI
 		formattedScope += " f:*"
 	}
 
+	now := time.Now()
+	expiry := time.Duration(params.ExpiredDays) * 24 * time.Hour
+	expiredAt := now.Add(expiry)
+
 	t := &domain.AuthToken{
 		UID:        uid,
 		Scope:      formattedScope,
@@ -123,9 +165,9 @@ func (s *tokenService) Create(ctx context.Context, uid int64, params *dto.TokenI
 		Vaults:     params.Vaults,
 		Status:     1,
 		IssueType:  2, // Manual
-		ExpiredAt:  time.Now().Add(time.Duration(params.ExpiredDays) * 24 * time.Hour),
-		CreatedAt:  time.Now(),
-		UpdatedAt:  time.Now(),
+		ExpiredAt:  expiredAt,
+		CreatedAt:  now,
+		UpdatedAt:  now,
 	}
 
 	t, err := s.tokenRepo.Create(ctx, t)
@@ -133,9 +175,9 @@ func (s *tokenService) Create(ctx context.Context, uid int64, params *dto.TokenI
 		return nil, code.ErrorDBQuery.WithDetails(err.Error())
 	}
 
-	// Generate JWT using token_id and a random nonce
+	// Generate JWT using token_id and a random nonce with expiry strictly aligned to DB ExpiredAt (Issue #426)
 	nonce := util.GetRandomString(16)
-	tokenStr, err := s.tokenManager.Generate(uid, "", "", t.ID, nonce)
+	tokenStr, err := s.generateJWT(uid, "", "", t.ID, nonce, time.Until(t.ExpiredAt))
 	if err != nil {
 		return nil, code.ErrorTokenGenerate.WithDetails(err.Error())
 	}
@@ -172,6 +214,7 @@ func (s *tokenService) CreateForLogin(ctx context.Context, uid int64, clientType
 		boundIP = ip
 	}
 
+	now := time.Now()
 	t := &domain.AuthToken{
 		UID:        uid,
 		Scope:      scope,
@@ -180,9 +223,9 @@ func (s *tokenService) CreateForLogin(ctx context.Context, uid int64, clientType
 		UserAgent:  userAgent,
 		Status:     1,
 		IssueType:  1, // Login
-		CreatedAt:  time.Now(),
-		UpdatedAt:  time.Now(),
-		ExpiredAt:  time.Now().Add(expiry),
+		CreatedAt:  now,
+		UpdatedAt:  now,
+		ExpiredAt:  now.Add(expiry),
 	}
 
 	t, err := s.tokenRepo.Create(ctx, t)
@@ -191,7 +234,7 @@ func (s *tokenService) CreateForLogin(ctx context.Context, uid int64, clientType
 	}
 
 	nonce := util.GetRandomString(16)
-	tokenStr, err := s.tokenManager.Generate(uid, "", ip, t.ID, nonce)
+	tokenStr, err := s.generateJWT(uid, "", ip, t.ID, nonce, time.Until(t.ExpiredAt))
 	if err != nil {
 		return nil, "", code.ErrorTokenGenerate.WithDetails(err.Error())
 	}
@@ -233,10 +276,23 @@ func (s *tokenService) Update(ctx context.Context, uid int64, tokenID int64, par
 	if token.IssueType != 2 {
 		// For login tokens, maybe only allow scope update or just deny
 		if params.Scope != "" {
-			return s.tokenRepo.UpdateScope(ctx, tokenID, params.Scope)
+			if err := s.tokenRepo.UpdateScope(ctx, tokenID, params.Scope); err != nil {
+				return code.ErrorDBQuery.WithDetails(err.Error())
+			}
+			if s.SyncHandler != nil {
+				s.SyncHandler(uid, tokenID, params.Scope, false)
+			}
+			return nil
 		}
 		return code.ErrorInvalidAuthToken.WithDetails("Only manual tokens can be fully edited")
 	}
+
+	if params.ExpiredDays < 0 || params.ExpiredDays > maxTokenExpiredDays {
+		return code.ErrorInvalidParams.WithDetails("expiredDays must be between 0 and 36500")
+	}
+
+	oldVaults := token.Vaults
+	oldBoundIP := token.BoundIP
 
 	// Update fields if provided
 	if params.ClientType != "" {
@@ -249,7 +305,11 @@ func (s *tokenService) Update(ctx context.Context, uid int64, tokenID int64, par
 		token.UserAgent = params.UserAgent
 	}
 	token.Vaults = params.Vaults
-	token.ExpiredAt = time.Now().Add(time.Duration(params.ExpiredDays) * 24 * time.Hour)
+	// Only update ExpiredAt when ExpiredDays > 0; passing 0 preserves the existing expiration time.
+	// 仅在 ExpiredDays > 0 时更新 ExpiredAt；传入 0 表示不修改有效期，保持原 ExpiredAt 不变。
+	if params.ExpiredDays > 0 {
+		token.ExpiredAt = time.Now().Add(time.Duration(params.ExpiredDays) * 24 * time.Hour)
+	}
 
 	// Format scope
 	if params.Protocol != "" || params.Client != "" || params.Function != "" {
@@ -280,9 +340,30 @@ func (s *tokenService) Update(ctx context.Context, uid int64, tokenID int64, par
 		return code.ErrorDBQuery.WithDetails(err.Error())
 	}
 
-	// Trigger sync hook if set
-	if s.SyncHandler != nil {
-		s.SyncHandler(uid, tokenID, token.Scope, false)
+	vaultsChanged := token.Vaults != oldVaults
+	boundIPChanged := token.BoundIP != oldBoundIP
+
+	// Trigger sync hook:
+	// - BoundIP changed: force kick so WS reconnects and re-validates client IP.
+	// - Vaults changed: push updated permissions via PermissionsSyncHandler if wired,
+	//   otherwise force kick via SyncHandler so tightened vault restrictions take effect immediately.
+	// - Otherwise: live-update scope/permissions without disconnecting.
+	if boundIPChanged {
+		if s.SyncHandler != nil {
+			s.SyncHandler(uid, tokenID, token.Scope, true)
+		}
+	} else if vaultsChanged {
+		if s.PermissionsSyncHandler != nil {
+			s.PermissionsSyncHandler(uid, tokenID, token.Scope, token.Vaults)
+		} else if s.SyncHandler != nil {
+			s.SyncHandler(uid, tokenID, token.Scope, true)
+		}
+	} else {
+		if s.PermissionsSyncHandler != nil {
+			s.PermissionsSyncHandler(uid, tokenID, token.Scope, token.Vaults)
+		} else if s.SyncHandler != nil {
+			s.SyncHandler(uid, tokenID, token.Scope, false)
+		}
 	}
 	return nil
 }
@@ -328,13 +409,14 @@ func (s *tokenService) Rotate(ctx context.Context, uid int64, tokenID int64) (*d
 	}
 
 	// Check expiry
-	if time.Now().After(token.ExpiredAt) {
+	remaining := time.Until(token.ExpiredAt)
+	if remaining <= 0 {
 		return nil, code.ErrorTokenExpired
 	}
 
-	// Generate new JWT with new nonce
+	// Generate new JWT with new nonce and expiry aligned to DB ExpiredAt (Issue #426)
 	nonce := util.GetRandomString(16)
-	tokenStr, err := s.tokenManager.Generate(uid, "", "", token.ID, nonce)
+	tokenStr, err := s.generateJWT(uid, "", "", token.ID, nonce, remaining)
 	if err != nil {
 		return nil, code.ErrorTokenGenerate.WithDetails(err.Error())
 	}
@@ -396,15 +478,16 @@ func (s *tokenService) RotateForLogin(ctx context.Context, uid int64, tokenID in
 		boundIP = ip
 	}
 
+	now := time.Now()
 	token.BoundIP = boundIP
 	token.UserAgent = userAgent
-	token.ExpiredAt = time.Now().Add(expiry)
-	token.UpdatedAt = time.Now()
+	token.ExpiredAt = now.Add(expiry)
+	token.UpdatedAt = now
 
-	// Generate new JWT using token ID and a random nonce
-	// 使用令牌 ID 和随机 Nonce 生成新 JWT
+	// Generate new JWT using token ID and a random nonce aligned to DB ExpiredAt (Issue #426)
+	// 使用令牌 ID 和随机 Nonce 生成新 JWT，过期时间与 DB ExpiredAt 保持一致
 	nonce := util.GetRandomString(16)
-	tokenStr, err := s.tokenManager.Generate(uid, "", ip, token.ID, nonce)
+	tokenStr, err := s.generateJWT(uid, "", ip, token.ID, nonce, time.Until(token.ExpiredAt))
 	if err != nil {
 		return nil, "", code.ErrorTokenGenerate.WithDetails(err.Error())
 	}
@@ -496,8 +579,59 @@ func (s *tokenService) GetActiveToken(ctx context.Context, uid int64, tokenID in
 	if time.Now().After(token.ExpiredAt) {
 		return nil, code.ErrorTokenExpired
 	}
+	// Reject tokens belonging to soft-deleted / disabled users when userRepo is wired
+	// 若已注入 userRepo，校验令牌所属用户未被禁用或软删除
+	if s.userRepo != nil {
+		user, err := s.userRepo.GetByUID(ctx, uid, true)
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil, code.ErrorInvalidUserAuthToken.WithDetails("User has been disabled or does not exist")
+			}
+			return nil, code.ErrorDBQuery.WithDetails(err.Error())
+		}
+		if user == nil || user.IsDeleted {
+			return nil, code.ErrorInvalidUserAuthToken.WithDetails("User has been disabled")
+		}
+	}
 	return token, nil
 }
+
+// RevokeAllByUID revokes all active tokens for a user and kicks their online WS connections.
+// RevokeAllByUID 吊销用户所有活跃令牌并踢断其在线 WebSocket 连接。
+func (s *tokenService) RevokeAllByUID(ctx context.Context, uid int64) error {
+	var activeTokens []*domain.AuthToken
+	if s.UserKickHandler == nil && s.SyncHandler != nil {
+		if tokens, err := s.tokenRepo.ListByUID(ctx, uid); err == nil {
+			activeTokens = tokens
+		}
+	}
+
+	if err := s.tokenRepo.RevokeAllByUID(ctx, uid); err != nil {
+		return code.ErrorDBQuery.WithDetails(err.Error())
+	}
+
+	if s.UserKickHandler != nil {
+		s.UserKickHandler(uid)
+	} else if s.SyncHandler != nil {
+		for _, t := range activeTokens {
+			s.SyncHandler(uid, t.ID, "", true)
+		}
+	}
+	return nil
+}
+
+func (s *tokenService) SetUserRepo(userRepo domain.UserRepository) {
+	s.userRepo = userRepo
+}
+
+func (s *tokenService) SetPermissionsSyncHandler(handler func(uid int64, tokenID int64, scope string, vaults string)) {
+	s.PermissionsSyncHandler = handler
+}
+
+func (s *tokenService) SetUserKickHandler(handler func(uid int64)) {
+	s.UserKickHandler = handler
+}
+
 func (s *tokenService) UpdateLastUsedAt(ctx context.Context, tokenID int64) error {
 	return s.tokenRepo.UpdateLastUsedAt(ctx, tokenID)
 }
@@ -517,3 +651,10 @@ func (s *tokenService) CleanExpired(ctx context.Context, uid int64, issueType in
 	}
 	return nil
 }
+
+var (
+	_ TokenService              = (*tokenService)(nil)
+	_ TokenRevokerAll           = (*tokenService)(nil)
+	_ TokenServiceUserValidator = (*tokenService)(nil)
+	_ TokenServiceWSSyncExt     = (*tokenService)(nil)
+)

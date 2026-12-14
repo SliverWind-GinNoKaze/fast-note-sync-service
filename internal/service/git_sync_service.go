@@ -11,8 +11,10 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-git/go-git/v5"
@@ -37,6 +39,33 @@ import (
 var errNoChanges = errors.New("no changes found")
 
 const gitSyncBatchSize = 100
+
+type gitSyncUIDContextKey struct{}
+
+// WithGitSyncValidateUID attaches the authenticated user's UID to ctx so GitSyncService.Validate
+// can securely look up the stored password for an existing config during edit-mode validation.
+// WithGitSyncValidateUID 将已认证用户的 UID 附加到 ctx，供编辑态连接检测安全复用已存密码。
+func WithGitSyncValidateUID(ctx context.Context, uid int64) context.Context {
+	return context.WithValue(ctx, gitSyncUIDContextKey{}, uid)
+}
+
+func gitSyncUIDFromContext(ctx context.Context) int64 {
+	if ctx == nil {
+		return 0
+	}
+	if uid, ok := ctx.Value(gitSyncUIDContextKey{}).(int64); ok && uid > 0 {
+		return uid
+	}
+	if user, ok := ctx.Value("user_token").(*pkgapp.UserEntity); ok && user != nil && user.UID > 0 {
+		return user.UID
+	}
+	return 0
+}
+
+type runningGitSyncTask struct {
+	token  uint64
+	cancel context.CancelFunc
+}
 
 // GitSyncService defines the Git synchronization business service interface
 // GitSyncService 定义 Git 同步业务服务接口
@@ -75,20 +104,24 @@ type gitSyncEnabledCacheEntry struct {
 }
 
 type gitSyncService struct {
-	repo        domain.GitSyncRepository
-	noteRepo    domain.NoteRepository
-	folderRepo  domain.FolderRepository
-	fileRepo    domain.FileRepository
-	vaultRepo   domain.VaultRepository
-	settingRepo domain.SettingRepository
-	gitConf     *appconfig.GitConfig
-	logger      *zap.Logger
-	mu          sync.Mutex
-	running     map[int64]context.CancelFunc // configID -> cancelFunc
-	timers      map[int64]*time.Timer        // configID -> timer
-	ctx         context.Context
-	cancel      context.CancelFunc
-	wg          sync.WaitGroup
+	repo          domain.GitSyncRepository
+	noteRepo      domain.NoteRepository
+	folderRepo    domain.FolderRepository
+	fileRepo      domain.FileRepository
+	vaultRepo     domain.VaultRepository
+	settingRepo   domain.SettingRepository
+	gitConf       *appconfig.GitConfig
+	logger        *zap.Logger
+	mu            sync.Mutex
+	running       map[int64]runningGitSyncTask // configID -> active run handle
+	taskLocks     map[int64]*sync.Mutex        // configID -> per-config workspace serialization lock
+	timers        map[int64]*time.Timer        // configID -> timer
+	stopped       bool
+	nextRunToken  atomic.Uint64
+	workspaceRoot string // optional override for tests; defaults to storage/git_workspace
+	ctx           context.Context
+	cancel        context.CancelFunc
+	wg            sync.WaitGroup
 	// enabledCache caches, per (uid, vaultID), whether NotifyUpdated found any enabled git
 	// sync config on its last DB lookup, so writes to vaults without git sync configured
 	// (the common case) skip the ListByVaultID query entirely.
@@ -102,6 +135,9 @@ type gitSyncService struct {
 // NewGitSyncService creates a GitSyncService instance
 // NewGitSyncService 创建 GitSyncService 实例
 func NewGitSyncService(repo domain.GitSyncRepository, noteRepo domain.NoteRepository, folderRepo domain.FolderRepository, fileRepo domain.FileRepository, vaultRepo domain.VaultRepository, settingRepo domain.SettingRepository, gitConf *appconfig.GitConfig, logger *zap.Logger) GitSyncService {
+	if logger == nil {
+		logger = zap.NewNop()
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &gitSyncService{
 		repo:        repo,
@@ -112,11 +148,39 @@ func NewGitSyncService(repo domain.GitSyncRepository, noteRepo domain.NoteReposi
 		settingRepo: settingRepo,
 		gitConf:     gitConf,
 		logger:      logger,
-		running:     make(map[int64]context.CancelFunc),
+		running:     make(map[int64]runningGitSyncTask),
+		taskLocks:   make(map[int64]*sync.Mutex),
 		timers:      make(map[int64]*time.Timer),
 		ctx:         ctx,
 		cancel:      cancel,
 	}
+}
+
+func (s *gitSyncService) getTaskLock(configID int64) *sync.Mutex {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.taskLocks == nil {
+		s.taskLocks = make(map[int64]*sync.Mutex)
+	}
+	lock, ok := s.taskLocks[configID]
+	if !ok {
+		lock = &sync.Mutex{}
+		s.taskLocks[configID] = lock
+	}
+	return lock
+}
+
+func (s *gitSyncService) cancelConfigTaskAndTimer(configID int64) {
+	s.mu.Lock()
+	if old, ok := s.running[configID]; ok {
+		old.cancel()
+		delete(s.running, configID)
+	}
+	if timer, ok := s.timers[configID]; ok {
+		timer.Stop()
+		delete(s.timers, configID)
+	}
+	s.mu.Unlock()
 }
 
 func (s *gitSyncService) domainToDTO(conf *domain.GitSyncConfig) *dto.GitSyncConfigDTO {
@@ -181,7 +245,7 @@ func (s *gitSyncService) GetConfig(ctx context.Context, uid int64, vaultID int64
 func (s *gitSyncService) UpdateConfig(ctx context.Context, uid int64, params *dto.GitSyncConfigRequest) (*dto.GitSyncConfigDTO, error) {
 	// Validate Repository URL security and format
 	// 验证仓库 URL 的安全性和格式
-	if err := validateRepoURL(params.RepoURL); err != nil {
+	if err := s.validateRepoURL(params.RepoURL); err != nil {
 		return nil, err
 	}
 
@@ -217,7 +281,12 @@ func (s *gitSyncService) UpdateConfig(ctx context.Context, uid int64, params *dt
 
 	conf.RepoURL = params.RepoURL
 	conf.Username = params.Username
-	conf.Password = params.Password
+	// When editing an existing config, preserve the stored password/token if the client
+	// omits Password (domainToDTO masks password on read).
+	// 编辑已有配置时，如果前端未回填密码/Token（读取接口已脱敏），保留数据库中已存的密码。
+	if params.ID == 0 || params.Password != "" {
+		conf.Password = params.Password
+	}
 	conf.Branch = params.Branch
 	if conf.Branch == "" {
 		conf.Branch = "main"
@@ -251,6 +320,8 @@ func (s *gitSyncService) DeleteConfig(ctx context.Context, uid int64, id int64) 
 		return code.ErrorGitSyncNotFound
 	}
 
+	s.cancelConfigTaskAndTimer(id)
+
 	err = s.repo.Delete(ctx, id, uid)
 	if err != nil {
 		return code.ErrorDBQuery.WithDetails(err.Error())
@@ -260,16 +331,13 @@ func (s *gitSyncService) DeleteConfig(ctx context.Context, uid int64, id int64) 
 	// Invalidate NotifyUpdated's enabled-config cache so the next call immediately sees the config is gone
 	s.invalidateEnabledCache(uid, conf.VaultID)
 
-	// Clean workspace as well? User request said "Cleanup API". Delete config doesn't necessarily mean delete workspace.
-	// But usually it's better to cleanup. However, I'll follow the plan and keep them separate as per the "Cleanup API" request.
-
 	return nil
 }
 
 func (s *gitSyncService) Validate(ctx context.Context, params *dto.GitSyncValidateRequest) error {
 	// Validate Repository URL security and format
 	// 验证仓库 URL 的安全性和格式
-	if err := validateRepoURL(params.RepoURL); err != nil {
+	if err := s.validateRepoURL(params.RepoURL); err != nil {
 		return err
 	}
 
@@ -278,10 +346,26 @@ func (s *gitSyncService) Validate(ctx context.Context, params *dto.GitSyncValida
 		branch = "main"
 	}
 
-	auth := &githttp.BasicAuth{
-		Username: params.Username,
-		Password: params.Password,
+	username := params.Username
+	password := params.Password
+	if params.ID > 0 && password == "" {
+		uid := params.UID
+		if uid <= 0 {
+			uid = gitSyncUIDFromContext(ctx)
+		}
+		if uid > 0 && s.repo != nil {
+			existing, err := s.repo.GetByID(ctx, params.ID, uid)
+			if err != nil {
+				return code.ErrorDBQuery.WithDetails(err.Error())
+			}
+			if existing == nil {
+				return code.ErrorGitSyncNotFound
+			}
+			password = existing.Password
+		}
 	}
+
+	auth := buildGitAuth(username, password)
 
 	// Try LsRemote to validate credentials and repo visibility
 	rem := git.NewRemote(nil, &config.RemoteConfig{
@@ -289,7 +373,7 @@ func (s *gitSyncService) Validate(ctx context.Context, params *dto.GitSyncValida
 		URLs: []string{params.RepoURL},
 	})
 
-	refs, err := rem.List(&git.ListOptions{
+	refs, err := rem.ListContext(ctx, &git.ListOptions{
 		Auth: auth,
 	})
 	if err != nil {
@@ -311,17 +395,35 @@ func (s *gitSyncService) Validate(ctx context.Context, params *dto.GitSyncValida
 	}
 
 	if !found {
-		// Even if branch not found, if it's an empty repo (though List usually returns ErrEmptyRemoteRepository),
-		// we should have caught it above. If we are here, it means refs is not empty but branch not found.
 		return code.ErrorGitSyncValidateFailed.WithDetails("Branch not found in remote")
 	}
 
 	return nil
 }
 
+func buildGitAuth(username, password string) transport.AuthMethod {
+	if username == "" && password == "" {
+		return nil
+	}
+	return &githttp.BasicAuth{
+		Username: username,
+		Password: password,
+	}
+}
+
+func (s *gitSyncService) validateRepoURL(rawURL string) error {
+	return validateRepoURLWithConfig(rawURL, s.gitConf)
+}
+
 // validateRepoURL validates git repository URL format and protocols to prevent file:// and SSRF
 // validateRepoURL 校验 git 仓库 URL 格式和协议，防止 file:// 及 SSRF 漏洞
 func validateRepoURL(rawURL string) error {
+	return validateRepoURLWithConfig(rawURL, nil)
+}
+
+// validateRepoURLWithConfig validates git repository URL format, protocol, and SSRF policy
+// taking into account optional AllowPrivateNetwork and AllowedHosts settings.
+func validateRepoURLWithConfig(rawURL string, cfg *appconfig.GitConfig) error {
 	if rawURL == "" {
 		return code.ErrorGitSyncValidateFailed.WithDetails("repository URL is empty")
 	}
@@ -355,12 +457,18 @@ func validateRepoURL(rawURL string) error {
 		return code.ErrorGitSyncValidateFailed.WithDetails("unsupported git protocol: " + scheme)
 	}
 
-	// 3. For http/https, perform SSRF protection by checking private IP address range
-	// 3. 对于 http/https 协议，检测是否请求了私有 IP 段以进行 SSRF 防护
+	// 3. For http/https, perform SSRF protection unless explicitly permitted by config
+	// 3. 对于 http/https 协议，检测是否请求了私有 IP 段以进行 SSRF 防护（按配置放行受信任内网）
 	if scheme == "http" || scheme == "https" {
 		host := u.Hostname()
 		if host == "" {
 			return code.ErrorGitSyncValidateFailed.WithDetails("invalid hostname in repository URL")
+		}
+		if cfg != nil && cfg.AllowPrivateNetwork {
+			return nil
+		}
+		if cfg != nil && isHostAllowed(host, cfg.AllowedHosts) {
+			return nil
 		}
 		if isPrivateOrLocalHost(host) {
 			return code.ErrorGitSyncValidateFailed.WithDetails("private network access not allowed for repository URL")
@@ -368,6 +476,109 @@ func validateRepoURL(rawURL string) error {
 	}
 
 	return nil
+}
+
+// isHostAllowed checks whether host matches any entry in allowedHosts.
+// Supported entries: exact hostname (case-insensitive), wildcard domain (*.corp.local),
+// IP address (192.168.1.10 / ::1), or CIDR range (192.168.1.0/24 / fd00::/8).
+func isHostAllowed(host string, allowedHosts []string) bool {
+	if len(allowedHosts) == 0 {
+		return false
+	}
+	hostLower := strings.ToLower(strings.TrimSpace(host))
+	hostIP := net.ParseIP(hostLower)
+
+	var cidrs []*net.IPNet
+	var allowedIPs []net.IP
+
+	for _, rawEntry := range allowedHosts {
+		entry := strings.ToLower(strings.TrimSpace(rawEntry))
+		if entry == "" {
+			continue
+		}
+
+		// CIDR match
+		if strings.Contains(entry, "/") {
+			if _, ipNet, err := net.ParseCIDR(entry); err == nil {
+				cidrs = append(cidrs, ipNet)
+				if hostIP != nil && ipNet.Contains(hostIP) {
+					return true
+				}
+			}
+			continue
+		}
+
+		// Strip optional host:port for non-IPv6 entries (or bracketed [ipv6]:port)
+		if strings.HasPrefix(entry, "[") {
+			if h, _, err := net.SplitHostPort(entry); err == nil {
+				entry = h
+			} else {
+				entry = strings.Trim(entry, "[]")
+			}
+		} else if strings.Count(entry, ":") == 1 {
+			if h, _, err := net.SplitHostPort(entry); err == nil {
+				entry = h
+			}
+		}
+
+		// Exact IP match
+		if entryIP := net.ParseIP(entry); entryIP != nil {
+			allowedIPs = append(allowedIPs, entryIP)
+			if hostIP != nil && hostIP.Equal(entryIP) {
+				return true
+			}
+			continue
+		}
+
+		// Wildcard domain suffix match (e.g. *.internal.corp)
+		if strings.HasPrefix(entry, "*.") {
+			suffix := entry[1:] // ".internal.corp"
+			if len(hostLower) > len(suffix) && strings.HasSuffix(hostLower, suffix) {
+				return true
+			}
+			continue
+		}
+
+		// Exact hostname match
+		if hostLower == entry {
+			return true
+		}
+	}
+
+	// If host is a domain name and IP/CIDR allowlist entries were configured,
+	// allow it if every resolved private IP is covered by the IP/CIDR allowlist.
+	if hostIP == nil && (len(cidrs) > 0 || len(allowedIPs) > 0) {
+		ips, err := net.LookupIP(hostLower)
+		if err != nil || len(ips) == 0 {
+			return false
+		}
+		for _, ip := range ips {
+			if !isPrivateOrLocalIP(ip) {
+				continue
+			}
+			matched := false
+			for _, ipNet := range cidrs {
+				if ipNet.Contains(ip) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				for _, aip := range allowedIPs {
+					if aip.Equal(ip) {
+						matched = true
+						break
+					}
+				}
+			}
+			if !matched {
+				return false
+			}
+		}
+		return true
+	}
+
+	return false
 }
 
 // isPrivateOrLocalHost checks if hostname resolves to loopback or private ranges
@@ -422,30 +633,40 @@ func (s *gitSyncService) ExecuteSync(ctx context.Context, uid int64, id int64) e
 		return code.ErrorGitSyncNotFound
 	}
 
-	// Strategy: For sync/mirror sync, directly cancel the old task and start a new one
-	// 策略：同步/镜像同步直接取消旧任务，启动新任务
+	// Strategy: For sync/mirror sync, directly cancel the old task and start a new one.
+	// Per-configID serialization mutex ensures the old run exits before the new run touches the workspace.
+	// 策略：同步/镜像同步取消旧任务，并通过按 configID 的互斥锁保证旧任务彻底退出后才开始新一轮同步。
 	s.mu.Lock()
-	if oldCancel, running := s.running[id]; running {
+	if s.stopped || s.ctx.Err() != nil {
+		s.mu.Unlock()
+		return s.ctx.Err()
+	}
+	if s.running == nil {
+		s.running = make(map[int64]runningGitSyncTask)
+	}
+	if old, running := s.running[id]; running {
 		s.logger.Info("Cancelling existing Git sync task to start a newer one", zap.Int64("uid", uid), zap.Int64("configId", id))
-		oldCancel()
+		old.cancel()
 		delete(s.running, id)
 	}
 
 	// Create context for new task
 	// 为新任务创建 context
 	taskCtx, taskCancel := context.WithCancel(s.ctx)
-	s.running[id] = taskCancel
+	runToken := s.nextRunToken.Add(1)
+	s.running[id] = runningGitSyncTask{
+		token:  runToken,
+		cancel: taskCancel,
+	}
+	s.wg.Add(1)
 	s.mu.Unlock()
 
-	s.wg.Add(1)
+	taskMu := s.getTaskLock(id)
 	// Run in background
 	safego.Go(s.logger, func() {
 		defer func() {
 			s.mu.Lock()
-			// Ensure only the current cancel function is cleaned up
-			// 确保只清理当前的 cancel 函数
-			if _, ok := s.running[id]; ok {
-				// 虽然 sync 策略下会先 cancel 再 set，但为了闭包内引用的严谨
+			if cur, ok := s.running[id]; ok && cur.token == runToken {
 				delete(s.running, id)
 			}
 			s.mu.Unlock()
@@ -453,9 +674,22 @@ func (s *gitSyncService) ExecuteSync(ctx context.Context, uid int64, id int64) e
 			s.wg.Done()
 		}()
 
-		// Use the newly created task context
-		// 使用新创建的任务 context
-		s.syncTask(taskCtx, conf)
+		// Serialize execution per configID so old cancelled goroutine finishes cleanly before new run starts.
+		taskMu.Lock()
+		defer taskMu.Unlock()
+
+		// If this run was superseded or service shut down while waiting on the lock, abort cleanly.
+		if taskCtx.Err() != nil {
+			return
+		}
+
+		// Reload latest config snapshot after acquiring lock so we see updated LastSyncTime / settings.
+		runConf := conf
+		if latest, getErr := s.repo.GetByID(taskCtx, id, uid); getErr == nil && latest != nil {
+			runConf = latest
+		}
+
+		s.syncTask(taskCtx, runConf)
 	})
 
 	return nil
@@ -463,13 +697,25 @@ func (s *gitSyncService) ExecuteSync(ctx context.Context, uid int64, id int64) e
 
 func (s *gitSyncService) CleanWorkspace(ctx context.Context, uid int64, configID int64) error {
 	if configID > 0 {
-		// 1. Reset database fields // 1. 重置数据库字段
+		// 1. Verify config ownership // 1. 验证配置归属
 		conf, err := s.repo.GetByID(ctx, configID, uid)
 		if err != nil {
 			return code.ErrorDBQuery.WithDetails(err.Error())
 		}
 		if conf == nil {
 			return code.ErrorGitSyncNotFound
+		}
+
+		// Cancel any active sync task/timer and wait for its workspace lock to release before cleaning.
+		// 先取消运行中任务和定时器，等待工作区互斥锁释放后再重置 DB 和删除目录。
+		s.cancelConfigTaskAndTimer(configID)
+		taskMu := s.getTaskLock(configID)
+		taskMu.Lock()
+		defer taskMu.Unlock()
+
+		// Re-fetch after acquiring lock to avoid overwriting concurrently modified config fields
+		if latest, getErr := s.repo.GetByID(ctx, configID, uid); getErr == nil && latest != nil {
+			conf = latest
 		}
 
 		conf.LastSyncTime = nil
@@ -491,11 +737,31 @@ func (s *gitSyncService) CleanWorkspace(ctx context.Context, uid int64, configID
 			s.logger.Warn("Failed to cleanup physical workspace", zap.String("path", path), zap.Error(err))
 		}
 	} else {
-		// 1. Reset all database fields for user // 1. 重置用户的所有数据库字段
+		// 1. List user's configs, cancel all running tasks, and lock them in deterministic ID order
 		configs, err := s.repo.List(ctx, uid)
 		if err != nil {
 			return code.ErrorDBQuery.WithDetails(err.Error())
 		}
+
+		configIDs := make([]int64, 0, len(configs))
+		for _, conf := range configs {
+			configIDs = append(configIDs, conf.ID)
+			s.cancelConfigTaskAndTimer(conf.ID)
+		}
+		sort.Slice(configIDs, func(i, j int) bool { return configIDs[i] < configIDs[j] })
+
+		acquiredLocks := make([]*sync.Mutex, 0, len(configIDs))
+		for _, cid := range configIDs {
+			lk := s.getTaskLock(cid)
+			lk.Lock()
+			acquiredLocks = append(acquiredLocks, lk)
+		}
+		defer func() {
+			for i := len(acquiredLocks) - 1; i >= 0; i-- {
+				acquiredLocks[i].Unlock()
+			}
+		}()
+
 		for _, conf := range configs {
 			conf.LastSyncTime = nil
 			conf.LastStatus = domain.GitSyncStatusIdle
@@ -530,15 +796,18 @@ func (s *gitSyncService) ListHistory(ctx context.Context, uid int64, configID in
 }
 
 func (s *gitSyncService) Shutdown(ctx context.Context) error {
-	s.cancel()
-
 	s.mu.Lock()
-	for _, cancel := range s.running {
-		cancel()
+	s.stopped = true
+	if s.cancel != nil {
+		s.cancel()
+	}
+	for _, run := range s.running {
+		run.cancel()
 	}
 	for _, timer := range s.timers {
 		timer.Stop()
 	}
+	s.timers = make(map[int64]*time.Timer)
 	s.mu.Unlock()
 
 	s.gcMu.Lock()
@@ -583,7 +852,11 @@ func (s *gitSyncService) getWorkspacePath(uid, configID int64) string {
 }
 
 func (s *gitSyncService) getUserWorkspacePath(uid int64) string {
-	return filepath.Join("storage", "git_workspace", fmt.Sprintf("%d", uid))
+	root := s.workspaceRoot
+	if root == "" {
+		root = filepath.Join("storage", "git_workspace")
+	}
+	return filepath.Join(root, fmt.Sprintf("%d", uid))
 }
 
 func (s *gitSyncService) syncTask(ctx context.Context, conf *domain.GitSyncConfig) {
@@ -598,7 +871,7 @@ func (s *gitSyncService) syncTask(ctx context.Context, conf *domain.GitSyncConfi
 	conf.LastStatus = domain.GitSyncStatusRunning
 	_, _ = s.repo.Save(ctx, conf, conf.UID)
 
-	err := s.doSync(ctx, conf)
+	syncStart, err := s.doSync(ctx, conf)
 
 	// No changes: restore original status, trigger Save only to update updated_at
 	// Without writing history, without changing last_sync_time / last_status / last_message
@@ -629,7 +902,14 @@ func (s *gitSyncService) syncTask(ctx context.Context, conf *domain.GitSyncConfi
 		s.logger.Info("Git sync task success", zap.Int64("configId", conf.ID))
 		finalStatus = domain.GitSyncStatusSuccess
 		message = "Sync completed at " + endTime.Format("2006-01-02 15:04:05")
-		conf.LastSyncTime = &endTime
+		// Record the snapshot timestamp captured BEFORE DB export (not endTime), so any writes
+		// arriving during mirroring/commit/push are never skipped on the next incremental sync.
+		// 回写导出 DB 之前捕获的快照时间 syncStart（而非 endTime），避免同步窗口期内的变更被永久跳过。
+		watermark := syncStart
+		if watermark.IsZero() {
+			watermark = startTime
+		}
+		conf.LastSyncTime = &watermark
 	}
 
 	// Update Config Final Status
@@ -693,131 +973,420 @@ func (s *gitSyncService) scheduleGC() {
 	})
 }
 
-func (s *gitSyncService) doSync(ctx context.Context, conf *domain.GitSyncConfig) error {
-	wsPath := s.getWorkspacePath(conf.UID, conf.ID)
-	auth := &githttp.BasicAuth{
-		Username: conf.Username,
-		Password: conf.Password,
+func isNonFastForwardErr(err error) bool {
+	if err == nil {
+		return false
 	}
+	if errors.Is(err, git.ErrNonFastForwardUpdate) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "non-fast-forward") || strings.Contains(msg, "non fast-forward")
+}
 
-	var r *git.Repository
-	var err error
-
-	// 1. Check/Init Local Repo // 1. 检查/初始化本地仓库
-	if _, err := os.Stat(filepath.Join(wsPath, ".git")); os.IsNotExist(err) {
-		s.logger.Info("Initializing local git repo", zap.String("path", wsPath))
+// openOrInitWorkspaceRepo opens an existing local workspace repo (syncing its remote URL and branch)
+// or clones/initializes a fresh workspace repo if none exists or the existing one is corrupted.
+func (s *gitSyncService) openOrInitWorkspaceRepo(
+	ctx context.Context,
+	conf *domain.GitSyncConfig,
+	wsPath string,
+	branch string,
+	branchRef plumbing.ReferenceName,
+	auth transport.AuthMethod,
+) (*git.Repository, bool, error) {
+	cloneOrInit := func() (*git.Repository, error) {
+		s.logger.Info("Initializing local git repo", zap.String("path", wsPath), zap.String("branch", branch))
 		_ = os.RemoveAll(wsPath)
-		r, err = git.PlainClone(wsPath, false, &git.CloneOptions{
+		r, err := git.PlainCloneContext(ctx, wsPath, false, &git.CloneOptions{
 			URL:           conf.RepoURL,
 			Auth:          auth,
-			ReferenceName: plumbing.NewBranchReferenceName(conf.Branch),
+			ReferenceName: branchRef,
 			SingleBranch:  true,
 			Tags:          git.NoTags,
 		})
 		if err != nil {
-			if errors.Is(err, transport.ErrEmptyRemoteRepository) {
-				s.logger.Info("Remote repository is empty, initializing locally", zap.String("path", wsPath))
+			if errors.Is(err, transport.ErrEmptyRemoteRepository) || errors.Is(err, plumbing.ErrReferenceNotFound) {
+				s.logger.Info("Remote repository is empty or target branch missing, initializing locally",
+					zap.String("path", wsPath),
+					zap.String("branch", branch))
+				_ = os.RemoveAll(wsPath)
 				r, err = git.PlainInit(wsPath, false)
 				if err != nil {
-					return fmt.Errorf("git init failed: %w", err)
+					return nil, fmt.Errorf("git init failed: %w", err)
 				}
-				_, err = r.CreateRemote(&config.RemoteConfig{
+				if _, err = r.CreateRemote(&config.RemoteConfig{
 					Name: "origin",
 					URLs: []string{conf.RepoURL},
-				})
-				if err != nil {
-					return fmt.Errorf("create remote failed: %w", err)
+				}); err != nil {
+					return nil, fmt.Errorf("create remote failed: %w", err)
 				}
-			} else {
-				return fmt.Errorf("git clone failed: %w", err)
+				// Explicitly point HEAD to conf.Branch so the initial commit and push target the configured branch.
+				if err := r.Storer.SetReference(plumbing.NewSymbolicReference(plumbing.HEAD, branchRef)); err != nil {
+					return nil, fmt.Errorf("set HEAD branch failed: %w", err)
+				}
+				return r, nil
 			}
+			return nil, fmt.Errorf("git clone failed: %w", err)
 		}
-	} else {
-		r, err = git.PlainOpen(wsPath)
-		if err != nil {
-			// Try to re-init if open fails
-			_ = os.RemoveAll(wsPath)
-			return s.doSync(ctx, conf)
+		return r, nil
+	}
+
+	if _, err := os.Stat(filepath.Join(wsPath, ".git")); os.IsNotExist(err) {
+		r, err := cloneOrInit()
+		return r, true, err
+	}
+
+	r, err := git.PlainOpen(wsPath)
+	if err != nil {
+		s.logger.Warn("Failed to open existing git workspace, re-initializing", zap.String("path", wsPath), zap.Error(err))
+		r, err = cloneOrInit()
+		return r, true, err
+	}
+
+	// Ensure origin remote URL matches current config
+	if err := s.ensureOriginRemoteURL(r, conf.RepoURL); err != nil {
+		return nil, false, err
+	}
+
+	// Ensure workspace HEAD is on conf.Branch
+	branchSwitched, err := s.ensureTargetBranch(ctx, r, branch, branchRef, auth)
+	if err != nil {
+		return nil, false, err
+	}
+
+	return r, branchSwitched, nil
+}
+
+func (s *gitSyncService) ensureOriginRemoteURL(r *git.Repository, repoURL string) error {
+	rem, err := r.Remote("origin")
+	if err != nil {
+		if errors.Is(err, git.ErrRemoteNotFound) {
+			_, err = r.CreateRemote(&config.RemoteConfig{
+				Name: "origin",
+				URLs: []string{repoURL},
+			})
+			if err != nil {
+				return fmt.Errorf("create origin remote failed: %w", err)
+			}
+			return nil
 		}
+		return fmt.Errorf("inspect origin remote failed: %w", err)
+	}
+
+	urls := rem.Config().URLs
+	if len(urls) > 0 && urls[0] == repoURL {
+		return nil
+	}
+
+	s.logger.Info("Updating origin remote URL in existing workspace", zap.String("newUrl", repoURL))
+	if err := r.DeleteRemote("origin"); err != nil {
+		return fmt.Errorf("delete old origin remote failed: %w", err)
+	}
+	if _, err := r.CreateRemote(&config.RemoteConfig{
+		Name: "origin",
+		URLs: []string{repoURL},
+	}); err != nil {
+		return fmt.Errorf("recreate origin remote failed: %w", err)
+	}
+	return nil
+}
+
+func (s *gitSyncService) ensureTargetBranch(
+	ctx context.Context,
+	r *git.Repository,
+	branch string,
+	branchRef plumbing.ReferenceName,
+	auth transport.AuthMethod,
+) (bool, error) {
+	head, err := r.Head()
+	if err != nil {
+		if errors.Is(err, plumbing.ErrReferenceNotFound) {
+			// Unborn HEAD (empty local repo): make sure symbolic HEAD points to conf.Branch
+			if setErr := r.Storer.SetReference(plumbing.NewSymbolicReference(plumbing.HEAD, branchRef)); setErr != nil {
+				return false, fmt.Errorf("set unborn HEAD branch failed: %w", setErr)
+			}
+			return false, nil
+		}
+		return false, fmt.Errorf("read HEAD failed: %w", err)
+	}
+
+	if head.Name() == branchRef {
+		return false, nil
+	}
+
+	s.logger.Info("Switching workspace branch to match config",
+		zap.String("from", head.Name().Short()),
+		zap.String("to", branch))
+
+	wt, err := r.Worktree()
+	if err != nil {
+		return false, err
+	}
+
+	// If the local branch already exists, switch to it directly.
+	if _, refErr := r.Reference(branchRef, true); refErr == nil {
+		if err := wt.Checkout(&git.CheckoutOptions{
+			Branch: branchRef,
+			Force:  true,
+		}); err != nil {
+			return false, fmt.Errorf("checkout branch %s failed: %w", branch, err)
+		}
+		return true, nil
+	}
+
+	// Try fetching target branch from remote first.
+	remoteTrackingRef := plumbing.NewRemoteReferenceName("origin", branch)
+	fetchErr := r.FetchContext(ctx, &git.FetchOptions{
+		RemoteName: "origin",
+		Auth:       auth,
+		RefSpecs: []config.RefSpec{
+			config.RefSpec(fmt.Sprintf("+%s:%s", branchRef, remoteTrackingRef)),
+		},
+		Force: true,
+		Tags:  git.NoTags,
+	})
+	if fetchErr == nil || errors.Is(fetchErr, git.NoErrAlreadyUpToDate) {
+		if remoteRef, refErr := r.Reference(remoteTrackingRef, true); refErr == nil {
+			if err := wt.Checkout(&git.CheckoutOptions{
+				Hash:   remoteRef.Hash(),
+				Branch: branchRef,
+				Create: true,
+				Force:  true,
+			}); err != nil {
+				return false, fmt.Errorf("checkout fetched branch %s failed: %w", branch, err)
+			}
+			return true, nil
+		}
+	}
+
+	// Remote does not have the target branch yet; create local branch from current HEAD.
+	if err := wt.Checkout(&git.CheckoutOptions{
+		Branch: branchRef,
+		Create: true,
+		Force:  true,
+	}); err != nil {
+		return false, fmt.Errorf("create branch %s failed: %w", branch, err)
+	}
+	return true, nil
+}
+
+// resetWorkspaceToRemote self-heals a diverged/dirty workspace by fetching the remote target
+// branch baseline and hard-resetting the local branch + worktree to match it.
+func (s *gitSyncService) resetWorkspaceToRemote(
+	ctx context.Context,
+	r *git.Repository,
+	wt *git.Worktree,
+	branch string,
+	branchRef plumbing.ReferenceName,
+	auth transport.AuthMethod,
+) error {
+	remoteTrackingRef := plumbing.NewRemoteReferenceName("origin", branch)
+	fetchErr := r.FetchContext(ctx, &git.FetchOptions{
+		RemoteName: "origin",
+		Auth:       auth,
+		RefSpecs: []config.RefSpec{
+			config.RefSpec(fmt.Sprintf("+%s:%s", branchRef, remoteTrackingRef)),
+		},
+		Force: true,
+		Tags:  git.NoTags,
+	})
+	if fetchErr != nil && !errors.Is(fetchErr, git.NoErrAlreadyUpToDate) {
+		if errors.Is(fetchErr, transport.ErrEmptyRemoteRepository) || errors.Is(fetchErr, plumbing.ErrReferenceNotFound) {
+			// Remote branch doesn't exist yet; nothing to reset to.
+			return nil
+		}
+		return fmt.Errorf("git fetch for reset failed: %w", fetchErr)
+	}
+
+	remoteRef, err := r.Reference(remoteTrackingRef, true)
+	if err != nil {
+		if errors.Is(err, plumbing.ErrReferenceNotFound) {
+			return nil
+		}
+		return fmt.Errorf("resolve remote tracking ref failed: %w", err)
+	}
+
+	if err := r.Storer.SetReference(plumbing.NewHashReference(branchRef, remoteRef.Hash())); err != nil {
+		return fmt.Errorf("update local branch ref failed: %w", err)
+	}
+	if err := r.Storer.SetReference(plumbing.NewSymbolicReference(plumbing.HEAD, branchRef)); err != nil {
+		return fmt.Errorf("update HEAD ref failed: %w", err)
+	}
+	if err := wt.Reset(&git.ResetOptions{
+		Commit: remoteRef.Hash(),
+		Mode:   git.HardReset,
+	}); err != nil {
+		return fmt.Errorf("git hard reset failed: %w", err)
+	}
+	return nil
+}
+
+func (s *gitSyncService) doSync(ctx context.Context, conf *domain.GitSyncConfig) (time.Time, error) {
+	wsPath := s.getWorkspacePath(conf.UID, conf.ID)
+	auth := buildGitAuth(conf.Username, conf.Password)
+
+	branch := conf.Branch
+	if branch == "" {
+		branch = "main"
+	}
+	branchRef := plumbing.NewBranchReferenceName(branch)
+
+	// 1. Open or Init Local Repo // 1. 检查/初始化本地仓库
+	r, needFullMirror, err := s.openOrInitWorkspaceRepo(ctx, conf, wsPath, branch, branchRef, auth)
+	if err != nil {
+		return time.Time{}, err
 	}
 
 	wt, err := r.Worktree()
 	if err != nil {
-		return err
+		return time.Time{}, err
 	}
 
-	// 2. Pull latest // 2. 拉取最新变更
-	s.logger.Info("Pulling latest changes", zap.Int64("configId", conf.ID))
-	err = wt.Pull(&git.PullOptions{
+	// 2. Pull latest (with automatic self-healing on non-fast-forward / dirty workspace)
+	// 2. 拉取最新变更（遇到 non-fast-forward 或脏工作区时自动 Fetch + HardReset 自愈）
+	s.logger.Info("Pulling latest changes", zap.Int64("configId", conf.ID), zap.String("branch", branch))
+	err = wt.PullContext(ctx, &git.PullOptions{
+		RemoteName:    "origin",
 		Auth:          auth,
-		ReferenceName: plumbing.NewBranchReferenceName(conf.Branch),
+		ReferenceName: branchRef,
 		SingleBranch:  true,
 		Force:         true,
 	})
 	if err != nil && !errors.Is(err, git.NoErrAlreadyUpToDate) {
 		if errors.Is(err, transport.ErrEmptyRemoteRepository) || errors.Is(err, git.ErrRemoteNotFound) || errors.Is(err, plumbing.ErrReferenceNotFound) {
 			s.logger.Info("Remote is empty or branch not found, skipping pull", zap.Int64("configId", conf.ID))
+		} else if isNonFastForwardErr(err) || errors.Is(err, git.ErrUnstagedChanges) || errors.Is(err, git.ErrWorktreeNotClean) {
+			s.logger.Warn("Pull failed with diverged/dirty workspace, resetting to remote baseline and re-mirroring",
+				zap.Int64("configId", conf.ID),
+				zap.Error(err))
+			if resetErr := s.resetWorkspaceToRemote(ctx, r, wt, branch, branchRef, auth); resetErr != nil {
+				return time.Time{}, fmt.Errorf("git pull failed (%v) and reset failed: %w", err, resetErr)
+			}
+			needFullMirror = true
 		} else {
-			return fmt.Errorf("git pull failed: %w", err)
+			return time.Time{}, fmt.Errorf("git pull failed: %w", err)
 		}
 	}
 
-	// 3. Extract DB content to Workspace // 3. 提取 DB 内容到工作区
-	// We need to mirror files from DB to this workspace // 我们需要将 DB 中的文件镜像到此工作区
-	changed, err := s.mirrorNotesToWorkspace(ctx, conf, wsPath, conf.LastSyncTime)
+	pullUpToDate := errors.Is(err, git.NoErrAlreadyUpToDate)
+	push := func(syncStart time.Time, committed bool) (time.Time, error) {
+		if !committed {
+			// An interrupted push leaves a clean worktree with HEAD ahead of origin.
+			// 上次提交成功、推送失败时工作区仍是干净的，比较分支后再决定是否跳过。
+			if !pullUpToDate {
+				return syncStart, errNoChanges
+			}
+			head, err := r.Head()
+			if err != nil {
+				return time.Time{}, fmt.Errorf("resolve workspace HEAD: %w", err)
+			}
+			remote, err := r.Reference(plumbing.NewRemoteReferenceName("origin", branch), true)
+			if err != nil {
+				return time.Time{}, fmt.Errorf("resolve origin tracking branch: %w", err)
+			}
+			if head.Hash() == remote.Hash() {
+				return syncStart, errNoChanges
+			}
+		}
+
+		s.logger.Info("Pushing changes", zap.Int64("configId", conf.ID), zap.String("branch", branch))
+		refSpec := config.RefSpec(fmt.Sprintf("%s:%s", branchRef, branchRef))
+		err := r.PushContext(ctx, &git.PushOptions{
+			RemoteName: "origin",
+			Auth:       auth,
+			RefSpecs:   []config.RefSpec{refSpec},
+		})
+		if err != nil && !errors.Is(err, git.NoErrAlreadyUpToDate) {
+			return time.Time{}, err
+		}
+		return syncStart, nil
+	}
+
+	mirrorAndPush := func(since *time.Time) (time.Time, error) {
+		// Record snapshot timestamp BEFORE reading DB so concurrent writes during sync are never lost.
+		// 在导出 DB 前记录快照时间戳，确保同步窗口期内的更新不会被下一次增量同步跳过。
+		syncStart := time.Now()
+
+		// 3. Extract DB content to Workspace // 3. 提取 DB 内容到工作区
+		changed, err := s.mirrorNotesToWorkspace(ctx, conf, wsPath, since)
+		if err != nil {
+			return time.Time{}, fmt.Errorf("mirror to workspace failed: %w", err)
+		}
+
+		if !changed {
+			return push(syncStart, false)
+		}
+
+		// 4. Commit and Push // 4. 提交并推送
+		status, err := wt.Status()
+		if err != nil {
+			return time.Time{}, err
+		}
+		if status.IsClean() {
+			return push(syncStart, false)
+		}
+
+		if err := wt.AddWithOptions(&git.AddOptions{All: true}); err != nil {
+			return time.Time{}, err
+		}
+
+		name := "FNS Service"
+		email := "fns@email.com"
+		if s.gitConf != nil {
+			if s.gitConf.Name != "" {
+				name = s.gitConf.Name
+			}
+			if s.gitConf.Email != "" {
+				email = s.gitConf.Email
+			}
+		}
+
+		_, err = wt.Commit("Update from Sync Service", &git.CommitOptions{
+			Author: &object.Signature{
+				Name:  name,
+				Email: email,
+				When:  time.Now(),
+			},
+		})
+		if err != nil {
+			return time.Time{}, err
+		}
+
+		return push(syncStart, true)
+	}
+
+	since := conf.LastSyncTime
+	if needFullMirror {
+		since = nil
+	}
+
+	syncStart, err := mirrorAndPush(since)
 	if err != nil {
-		return fmt.Errorf("mirror to workspace failed: %w", err)
+		if errors.Is(err, errNoChanges) {
+			return syncStart, errNoChanges
+		}
+		if isNonFastForwardErr(err) {
+			// Remote advanced concurrently or local repo had residual unpushed commits:
+			// reset cleanly to remote baseline and re-export full DB state once.
+			s.logger.Warn("Push failed with non-fast-forward, resetting workspace to remote baseline and retrying once",
+				zap.Int64("configId", conf.ID),
+				zap.Error(err))
+			if resetErr := s.resetWorkspaceToRemote(ctx, r, wt, branch, branchRef, auth); resetErr != nil {
+				return time.Time{}, fmt.Errorf("git push failed (%v) and reset failed: %w", err, resetErr)
+			}
+			syncStart, err = mirrorAndPush(nil)
+			if err != nil {
+				if errors.Is(err, errNoChanges) {
+					return syncStart, errNoChanges
+				}
+				return time.Time{}, fmt.Errorf("git push failed after reset retry: %w", err)
+			}
+			return syncStart, nil
+		}
+		return time.Time{}, fmt.Errorf("git push failed: %w", err)
 	}
 
-	if !changed {
-		s.logger.Info("No notes or attachments updated, skipping Git operations", zap.Int64("configId", conf.ID))
-		return errNoChanges
-	}
-
-	// 4. Commit and Push // 4. 提交并推送
-	status, err := wt.Status()
-	if err != nil {
-		return err
-	}
-	if status.IsClean() {
-		s.logger.Info("No changes to commit", zap.Int64("configId", conf.ID))
-		return errNoChanges
-	}
-
-	err = wt.AddWithOptions(&git.AddOptions{All: true})
-	if err != nil {
-		return err
-	}
-
-	name := s.gitConf.Name
-	if name == "" {
-		name = "FNS Service"
-	}
-	email := s.gitConf.Email
-	if email == "" {
-		email = "fns@email.com"
-	}
-
-	_, err = wt.Commit("Update from Sync Service", &git.CommitOptions{
-		Author: &object.Signature{
-			Name:  name,
-			Email: email,
-			When:  time.Now(),
-		},
-	})
-	if err != nil {
-		return err
-	}
-
-	s.logger.Info("Pushing changes", zap.Int64("configId", conf.ID))
-	err = r.Push(&git.PushOptions{
-		Auth: auth,
-	})
-	if err != nil {
-		return fmt.Errorf("git push failed: %w", err)
-	}
-
-	return nil
+	return syncStart, nil
 }
 
 func (s *gitSyncService) mirrorNotesToWorkspace(ctx context.Context, conf *domain.GitSyncConfig, wsPath string, lastSyncTime *time.Time) (bool, error) {
@@ -966,13 +1535,10 @@ func (s *gitSyncService) processSettingsBatch(settings []*domain.Setting, conf *
 
 		_ = os.MkdirAll(filepath.Dir(fullPath), 0755)
 
-		// Check if content is different before writing
-		if oldFile, err := os.Open(fullPath); err == nil {
-			defer oldFile.Close()
-			if oldContent, err := io.ReadAll(oldFile); err == nil {
-				if string(oldContent) == st.Content {
-					continue // Skip writing if content is identical
-				}
+		// Check if content is different before writing (use os.ReadFile to close FD immediately before WriteFile)
+		if oldContent, err := os.ReadFile(fullPath); err == nil {
+			if string(oldContent) == st.Content {
+				continue // Skip writing if content is identical
 			}
 		}
 
@@ -1010,15 +1576,10 @@ func (s *gitSyncService) processNotesBatch(notes []*domain.Note, wsPath string) 
 
 		_ = os.MkdirAll(filepath.Dir(fullPath), 0755)
 
-		// Check if content is different before writing
-		if oldFile, err := os.Open(fullPath); err == nil {
-			defer oldFile.Close()
-			// For notes, we still compare strings as they are typically small
-			// and this maintains simple logic for .md files.
-			if oldContent, err := io.ReadAll(oldFile); err == nil {
-				if string(oldContent) == n.Content {
-					continue // Skip writing if content is identical
-				}
+		// Check if content is different before writing (use os.ReadFile to close FD immediately before WriteFile)
+		if oldContent, err := os.ReadFile(fullPath); err == nil {
+			if string(oldContent) == n.Content {
+				continue // Skip writing if content is identical
 			}
 		}
 
@@ -1154,14 +1715,18 @@ func (s *gitSyncService) NotifyUpdated(uid int64, vaultID int64) {
 		id := conf.ID
 		configUid := uid
 		s.logger.Info("NotifyUpdated: scheduling delayed sync", zap.Int64("configId", id), zap.Int64("delay", conf.Delay))
-		s.timers[id] = time.AfterFunc(time.Duration(conf.Delay)*time.Second, func() {
+		var curTimer *time.Timer
+		curTimer = time.AfterFunc(time.Duration(conf.Delay)*time.Second, func() {
 			s.mu.Lock()
-			delete(s.timers, id)
+			if s.timers[id] == curTimer {
+				delete(s.timers, id)
+			}
 			s.mu.Unlock()
 
 			ctx := context.Background()
 			_ = s.ExecuteSync(ctx, configUid, id)
 		})
+		s.timers[id] = curTimer
 		s.mu.Unlock()
 	}
 

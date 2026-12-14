@@ -2,10 +2,12 @@ package api_router
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"html"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -112,11 +114,19 @@ func (h *OIDCHandler) Start(c *gin.Context) {
 		CreatedAt:    time.Now(),
 	}
 	h.stateStore.Save(state)
+	setOIDCStateCookie(c, state.State)
 	c.Redirect(http.StatusFound, provider.AuthCodeURL(state.State, state.Nonce, state.CodeVerifier))
 }
 
 func (h *OIDCHandler) Callback(c *gin.Context) {
 	stateValue := c.Query("state")
+	cookieState, cookieErr := c.Cookie(oidcStateCookieName)
+	clearOIDCStateCookie(c)
+	if cookieErr != nil || stateValue == "" || subtle.ConstantTimeCompare([]byte(cookieState), []byte(stateValue)) != 1 {
+		c.Data(http.StatusBadRequest, "text/html; charset=utf-8", []byte(renderOIDCCallbackErrorHTML("OIDC state cookie is missing or invalid")))
+		return
+	}
+
 	state, ok := h.stateStore.Consume(stateValue)
 	if !ok {
 		c.Data(http.StatusBadRequest, "text/html; charset=utf-8", []byte(renderOIDCCallbackErrorHTML("OIDC state is invalid or expired")))
@@ -204,12 +214,67 @@ func oidcStartURL(providerID string) string {
 	return "/api/user/auth/oidc/start/" + providerID
 }
 
+const (
+	oidcStateCookieName   = "fns_oidc_state"
+	oidcStateCookieMaxAge = 300
+)
+
+func isOIDCRequestSecure(c *gin.Context) bool {
+	if c.Request == nil {
+		return false
+	}
+	if c.Request.TLS != nil {
+		return true
+	}
+	if strings.EqualFold(c.Request.URL.Scheme, "https") {
+		return true
+	}
+	return strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https")
+}
+
+func setOIDCStateCookie(c *gin.Context, stateValue string) {
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     oidcStateCookieName,
+		Value:    stateValue,
+		Path:     "/",
+		MaxAge:   oidcStateCookieMaxAge,
+		HttpOnly: true,
+		Secure:   isOIDCRequestSecure(c),
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func clearOIDCStateCookie(c *gin.Context) {
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     oidcStateCookieName,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   isOIDCRequestSecure(c),
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
 func normalizeOIDCRedirect(value string) string {
 	value = strings.TrimSpace(value)
-	if value == "" || strings.HasPrefix(value, "//") || strings.Contains(value, "://") {
+	if value == "" || !strings.HasPrefix(value, "/") || strings.HasPrefix(value, "//") {
 		return "/"
 	}
-	if !strings.HasPrefix(value, "/") {
+	// Reject backslashes (browsers treat /\evil.com as //evil.com) and control characters.
+	for _, r := range value {
+		if r == '\\' || r < 0x20 || r == 0x7f {
+			return "/"
+		}
+	}
+	u, err := url.Parse(value)
+	if err != nil {
+		return "/"
+	}
+	if u.Scheme != "" || u.Host != "" || u.User != nil || u.Opaque != "" {
+		return "/"
+	}
+	if !strings.HasPrefix(u.Path, "/") || strings.HasPrefix(u.Path, "//") {
 		return "/"
 	}
 	return value
@@ -225,7 +290,9 @@ func renderOIDCCallbackSuccessHTML(user *dto.UserDTO, redirectTo string) string 
 		"tokenId":  fmt.Sprintf("%d", user.TokenID),
 		"user":     "true",
 	}
+	// encoding/json.Marshal automatically escapes <, >, &, U+2028, U+2029 so inline script tags cannot be broken out of.
 	raw, _ := json.Marshal(payload)
+	redirectRaw, _ := json.Marshal(normalizeOIDCRedirect(redirectTo))
 	return fmt.Sprintf(`<!doctype html>
 <html>
 <head><meta charset="utf-8"><title>OIDC Login</title></head>
@@ -235,10 +302,10 @@ const auth = %s;
 for (const [key, value] of Object.entries(auth)) {
   if (value !== undefined && value !== null) localStorage.setItem(key, String(value));
 }
-window.location.replace(%q);
+window.location.replace(%s);
 </script>
 </body>
-</html>`, raw, normalizeOIDCRedirect(redirectTo))
+</html>`, raw, redirectRaw)
 }
 
 func renderOIDCCallbackErrorHTML(message string) string {

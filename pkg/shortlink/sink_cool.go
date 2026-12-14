@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -30,7 +31,7 @@ type CreateResponse struct {
 
 func NewSinkCoolClient(baseURL, apiKey string) *SinkCoolClient {
 	return &SinkCoolClient{
-		BaseURL: baseURL,
+		BaseURL: strings.TrimRight(baseURL, "/"),
 		APIKey:  apiKey,
 	}
 }
@@ -51,7 +52,8 @@ func (c *SinkCoolClient) Create(url string, expiresAt time.Time, password string
 		return "", err
 	}
 
-	apiURL := fmt.Sprintf("%s/api/link/create", c.BaseURL)
+	baseURL := strings.TrimRight(c.BaseURL, "/")
+	apiURL := fmt.Sprintf("%s/api/link/create", baseURL)
 	req, err := http.NewRequest("POST", apiURL, bytes.NewBuffer(jsonData))
 	if err != nil {
 		return "", err
@@ -77,6 +79,9 @@ func (c *SinkCoolClient) Create(url string, expiresAt time.Time, password string
 	var res CreateResponse
 	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
 		return "", err
+	}
+	if res.ShortLink == "" {
+		return "", fmt.Errorf("sink.cool api error: empty shortLink in response")
 	}
 
 	return res.ShortLink, nil

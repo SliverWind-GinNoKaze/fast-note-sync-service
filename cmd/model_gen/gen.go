@@ -4,11 +4,18 @@ package main
 import (
 	"os"
 	"reflect"
+	"sort"
 	"strings"
 
 	"github.com/haierkeys/fast-note-sync-service/internal/query"
 	"gorm.io/gen"
 )
+
+// manualModels lists handwritten models not present in gorm/gen's query.Query
+// so regenerating model.go never drops their AutoMigrate cases.
+var manualModels = []string{
+	"UserOIDCIdentity",
+}
 
 func main() {
 	g := gen.NewGenerator(gen.Config{
@@ -47,17 +54,28 @@ func AutoMigrate(db *gorm.DB, key string) error {
 
 	if v.Kind() == reflect.Struct {
 		t := v.Type()
-		fields := []string{}
+		seen := make(map[string]struct{})
+		names := make([]string, 0, v.NumField()+len(manualModels))
 		for i := 0; i < v.NumField(); i++ {
 			field := t.Field(i)
 			if field.Name == "db" {
 				continue
 			}
-			fields = append(fields, field.Name+"{}")
-			goContent += strings.ReplaceAll(goContentFunc, "{NAME}", field.Name)
-			//goContentHeader += fmt.Sprintf("type %s = %s\n", field.Name, field.Type.Name())
+			if _, ok := seen[field.Name]; !ok {
+				seen[field.Name] = struct{}{}
+				names = append(names, field.Name)
+			}
 		}
-		//goContent += "\tcase \"\":\n\t\treturn db.AutoMigrate(" + strings.Join(fields, ", ") + ")"
+		for _, name := range manualModels {
+			if _, ok := seen[name]; !ok {
+				seen[name] = struct{}{}
+				names = append(names, name)
+			}
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			goContent += strings.ReplaceAll(goContentFunc, "{NAME}", name)
+		}
 		goContent += "\t}\n\treturn nil\n}"
 
 		_ = os.WriteFile(g.OutPath[0:len(g.OutPath)-6]+"/model/model.go", []byte(goContent), os.ModePerm)

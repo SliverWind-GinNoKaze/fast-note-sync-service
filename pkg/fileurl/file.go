@@ -92,13 +92,17 @@ func IsContainExt(t FileType, name string, uploadAllowExts []string) bool {
 // IsFileSizeAllowed determines if file size is allowed
 // IsFileSizeAllowed 文件大小是否被允许
 func IsFileSizeAllowed(t FileType, f multipart.File, uploadMaxSize int) bool {
-	content, _ := io.ReadAll(f)
+	if uploadMaxSize < 0 {
+		return false
+	}
+	content, err := io.ReadAll(f)
+	if err != nil {
+		return false
+	}
 	size := len(content)
 	switch t {
 	case ImageType:
-		if size >= uploadMaxSize*1024*1024 {
-			return true
-		}
+		return size <= uploadMaxSize*1024*1024
 	}
 	return false
 }
@@ -176,7 +180,7 @@ func GetAbsPath(path string, root string) (string, error) {
 	// 如果本身就是绝对路径 就直接返回
 	if !IsAbsPath(realPath) {
 		pwdDir, _ := os.Getwd()
-		realPath = PathSuffixCheckAdd(pwdDir, "/") + path
+		realPath = PathSuffixCheckAdd(pwdDir, "/") + realPath
 	}
 	if IsExist(realPath) {
 		return realPath, nil

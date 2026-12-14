@@ -292,26 +292,29 @@ func (r *userShareRepository) ListChangedNoteResIDs(ctx context.Context, uid int
 	return active, revoked, nil
 }
 
-// MigrateResID updates res_id and resources JSON when a note/file is renamed (old ID → new ID).
-// MigrateResID updates res_id and resources JSON when a note/file is renamed (old ID -> new ID).
-// MigrateResID 在笔记/文件重命名时更新分享记录的资源 ID 和资源列表（旧 ID -> 新 ID）。
+// MigrateResID updates res_id and resources JSON when a note is renamed (old ID -> new ID).
+// Strictly scoped to note shares (res_type = "note" and res["note"]) to avoid corrupting file shares with colliding numeric IDs.
+// MigrateResID 在笔记重命名时更新分享记录的资源 ID 和资源列表（旧 ID -> 新 ID），严格限定仅处理 "note" 类型分享及 res["note"]。
 func (r *userShareRepository) MigrateResID(ctx context.Context, uid int64, oldResID int64, newResID int64) error {
 	return r.dao.ExecuteWrite(ctx, uid, r, func(db *gorm.DB) error {
 		us := r.userShare(uid).UserShare
 
-		// 1. Update res_id for all active shares pointing to oldResID
-		// 1. Update res_id for all active shares pointing to oldResID
-		// 1. 更新所有指向旧 ID 的有效分享的 res_id
+		// 1. Update res_id only for active note shares pointing to oldResID
+		// 1. 仅更新指向旧 ID 的有效 note 类型分享的 res_id
 		_, err := us.WithContext(ctx).
-			Where(us.UID.Eq(uid), us.ResID.Eq(oldResID), us.Status.Eq(domain.UserShareStatusActive)).
+			Where(
+				us.UID.Eq(uid),
+				us.ResType.Eq("note"),
+				us.ResID.Eq(oldResID),
+				us.Status.Eq(domain.UserShareStatusActive),
+			).
 			Update(us.ResID, newResID)
 		if err != nil {
 			return err
 		}
 
-		// 2. Update resources JSON: replace oldResID with newResID in all note/file arrays
-		// 2. Update resources JSON: replace oldResID with newResID in all note/file arrays
-		// 2. 更新资源 JSON：在 note/file 数组中将旧 ID 替换为新 ID
+		// 2. Update resources JSON: replace oldResID with newResID strictly inside res["note"]
+		// 2. 更新资源 JSON：仅在 res["note"] 数组中将旧 ID 替换为新 ID，绝不修改 file 等其他类型数组
 		oldIDStr := strconv.FormatInt(oldResID, 10)
 		newIDStr := strconv.FormatInt(newResID, 10)
 
@@ -329,10 +332,10 @@ func (r *userShareRepository) MigrateResID(ctx context.Context, uid int64, oldRe
 			}
 
 			changed := false
-			for _, ids := range res {
-				for i, id := range ids {
+			if noteIDs, ok := res["note"]; ok {
+				for i, id := range noteIDs {
 					if id == oldIDStr {
-						ids[i] = newIDStr
+						noteIDs[i] = newIDStr
 						changed = true
 					}
 				}
@@ -353,25 +356,56 @@ func (r *userShareRepository) MigrateResID(ctx context.Context, uid int64, oldRe
 	})
 }
 
-// DeleteByVaultID deletes all shares belonging to a vault (notes/files in that vault)
-// DeleteByVaultID 删除属于该仓库的所有分享记录（仓库下的笔记或文件）
-func (r *userShareRepository) DeleteByVaultID(ctx context.Context, vaultID, uid int64) error {
+// DeleteByResIDs deletes all shares matching the given resource type and resource IDs.
+// DeleteByResIDs 按资源类型与资源 ID 列表批量删除分享记录（避免 SQLite 分库下跨表子查询失败）。
+func (r *userShareRepository) DeleteByResIDs(ctx context.Context, uid int64, resType string, resIDs []int64) error {
+	if len(resIDs) == 0 {
+		return nil
+	}
 	return r.dao.ExecuteWrite(ctx, uid, r, func(db *gorm.DB) error {
 		us := r.userShare(uid).UserShare
+		const batchSize = 500
+		for i := 0; i < len(resIDs); i += batchSize {
+			end := i + batchSize
+			if end > len(resIDs) {
+				end = len(resIDs)
+			}
+			if _, err := us.WithContext(ctx).Where(
+				us.UID.Eq(uid),
+				us.ResType.Eq(resType),
+				us.ResID.In(resIDs[i:end]...),
+			).Delete(); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
 
-		// 子查询：找到该仓库下的所有笔记 ID
-		subNote := db.Table("note").Select("id").Where("vault_id = ?", vaultID)
-		// 子查询：找到该仓库下的所有文件 ID
-		subFile := db.Table("file").Select("id").Where("vault_id = ?", vaultID)
-
-		// 删除笔记分享
-		if err := us.WithContext(ctx).UnderlyingDB().Where("res_type = ? AND res_id IN (?)", "note", subNote).Delete(&model.UserShare{}).Error; err != nil {
+// DeleteByVaultID deletes all shares belonging to a vault (notes/files in that vault).
+// Resolves note/file IDs from their respective per-model databases before calling DeleteByResIDs
+// so SQLite split-DB mode never fails with "no such table: note/file".
+// DeleteByVaultID 删除属于该仓库的所有分享记录（仓库下的笔记或文件），在 SQLite 分库下分别查询各库 ID 后按 ID 删除。
+func (r *userShareRepository) DeleteByVaultID(ctx context.Context, vaultID, uid int64) error {
+	noteKey := NewNoteRepository(r.dao).(daoDBCustomKey).GetKey(uid)
+	var noteIDs []int64
+	if noteDB := r.dao.ResolveDB(noteKey); noteDB != nil && noteDB.Migrator().HasTable(&model.Note{}) {
+		if err := noteDB.WithContext(ctx).Model(&model.Note{}).Where("vault_id = ?", vaultID).Pluck("id", &noteIDs).Error; err != nil {
 			return err
 		}
+	}
+	if err := r.DeleteByResIDs(ctx, uid, "note", noteIDs); err != nil {
+		return err
+	}
 
-		// 删除文件分享
-		return us.WithContext(ctx).UnderlyingDB().Where("res_type = ? AND res_id IN (?)", "file", subFile).Delete(&model.UserShare{}).Error
-	})
+	fileKey := NewFileRepository(r.dao).(daoDBCustomKey).GetKey(uid)
+	var fileIDs []int64
+	if fileDB := r.dao.ResolveDB(fileKey); fileDB != nil && fileDB.Migrator().HasTable(&model.File{}) {
+		if err := fileDB.WithContext(ctx).Model(&model.File{}).Where("vault_id = ?", vaultID).Pluck("id", &fileIDs).Error; err != nil {
+			return err
+		}
+	}
+	return r.DeleteByResIDs(ctx, uid, "file", fileIDs)
 }
 
 // Ensure userShareRepository implements domain.UserShareRepository interface

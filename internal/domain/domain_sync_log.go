@@ -16,6 +16,13 @@ type SyncLogType string
 // SyncLogAction 表示同步操作类型
 type SyncLogAction string
 
+// Directional requests are recorded separately from resource mutations.
+const (
+	SyncLogTypePull        SyncLogType   = "pull"
+	SyncLogTypePush        SyncLogType   = "push"
+	SyncLogActionSyncStart SyncLogAction = "sync_start"
+)
+
 const (
 	// SyncLogTypeNote represents a note resource
 	// SyncLogTypeNote 表示笔记资源
@@ -92,6 +99,10 @@ type SyncLogRepository interface {
 	// List retrieves sync logs for a user with filtering and pagination
 	// List 按条件分页查询用户的同步日志
 	List(ctx context.Context, uid int64, logType, action string, page, pageSize int) ([]*SyncLog, int64, error)
+
+	// ListByVault retrieves sync logs for a user filtered by vaultID (if > 0), logType, and action with pagination.
+	// ListByVault 按仓库 ID（大于 0 时生效）、日志类型、操作类型分页查询用户的同步日志。
+	ListByVault(ctx context.Context, uid int64, vaultID int64, logType, action string, page, pageSize int) ([]*SyncLog, int64, error)
 
 	// CleanupByTime removes sync logs older than the given timestamp for a specific user
 	// CleanupByTime 清理指定用户在指定时间戳之前的同步日志

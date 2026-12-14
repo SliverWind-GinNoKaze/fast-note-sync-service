@@ -317,6 +317,14 @@ func (r *backupRepository) DeleteOldHistory(ctx context.Context, uid int64, conf
 	})
 }
 
+func (r *backupRepository) DeleteHistoryByID(ctx context.Context, id, uid int64) error {
+	return r.dao.ExecuteWrite(ctx, uid, r, func(db *gorm.DB) error {
+		q := r.backup(uid).BackupHistory
+		_, err := q.WithContext(ctx).Where(q.ID.Eq(id), q.UID.Eq(uid)).Delete()
+		return err
+	})
+}
+
 // DisableByVaultID 禁用仓库下的备份任务
 func (r *backupRepository) DisableByVaultID(ctx context.Context, vaultID, uid int64) error {
 	return r.dao.ExecuteWrite(ctx, uid, r, func(db *gorm.DB) error {

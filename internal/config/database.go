@@ -3,7 +3,7 @@ package config
 // DatabaseConfig database configuration
 // DatabaseConfig 数据库配置
 type DatabaseConfig struct {
-	Type                string `yaml:"type" default:"sqlite"`                      // database type (mysql, postgres, sqlite) // 数据库类型 (mysql, postgres, sqlite)
+	Type                string `yaml:"type"`                                       // database type (mysql, postgres, sqlite); default "sqlite" applied to primary database in LoadConfig // 数据库类型 (mysql, postgres, sqlite)；主库默认 sqlite 在 LoadConfig 中赋默认值
 	Path                string `yaml:"path" default:"storage/database/db.sqlite3"` // SQLite database file path // SQLite 数据库文件路径
 	UserName            string `yaml:"username"`                                   // database login username // 数据库登录用户名
 	Password            string `yaml:"password"`                                   // database login password // 数据库登录密码

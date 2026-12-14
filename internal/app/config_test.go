@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -63,4 +64,100 @@ server:
 	cfg, _, err := LoadConfig(configPath)
 	require.NoError(t, err)
 	require.True(t, cfg.Server.MCPDisableLocalhostProtection)
+}
+
+func TestLoadConfigDatabaseTypeDefaultsAndUserDatabaseFallback(t *testing.T) {
+	t.Run("only primary postgres configured leaves user-database type empty", func(t *testing.T) {
+		configPath := filepath.Join(t.TempDir(), "config.yaml")
+		err := os.WriteFile(configPath, []byte(`
+database:
+  type: postgres
+  host: 127.0.0.1
+  port: 5432
+  name: fns
+`), 0644)
+		require.NoError(t, err)
+
+		cfg, _, err := LoadConfig(configPath)
+		require.NoError(t, err)
+		require.Equal(t, "postgres", cfg.Database.Type)
+		require.Equal(t, "", cfg.UserDatabase.Type)
+	})
+
+	t.Run("omitted primary database type defaults to sqlite while user-database remains empty", func(t *testing.T) {
+		configPath := filepath.Join(t.TempDir(), "config.yaml")
+		err := os.WriteFile(configPath, []byte(`{}`), 0644)
+		require.NoError(t, err)
+
+		cfg, _, err := LoadConfig(configPath)
+		require.NoError(t, err)
+		require.Equal(t, "sqlite", cfg.Database.Type)
+		require.Equal(t, "", cfg.UserDatabase.Type)
+	})
+
+	t.Run("explicit user-database type is preserved", func(t *testing.T) {
+		configPath := filepath.Join(t.TempDir(), "config.yaml")
+		err := os.WriteFile(configPath, []byte(`
+database:
+  type: postgres
+user-database:
+  type: sqlite
+`), 0644)
+		require.NoError(t, err)
+
+		cfg, _, err := LoadConfig(configPath)
+		require.NoError(t, err)
+		require.Equal(t, "postgres", cfg.Database.Type)
+		require.Equal(t, "sqlite", cfg.UserDatabase.Type)
+	})
+}
+
+func TestLoadConfigGitPrivateNetworkOptions(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	err := os.WriteFile(configPath, []byte(`
+git:
+  allow-private-network: true
+  allowed-hosts:
+    - git.internal.local
+    - 10.0.0.5
+`), 0644)
+	require.NoError(t, err)
+
+	cfg, _, err := LoadConfig(configPath)
+	require.NoError(t, err)
+	require.True(t, cfg.Git.AllowPrivateNetwork)
+	require.Equal(t, []string{"git.internal.local", "10.0.0.5"}, cfg.Git.AllowedHosts)
+}
+
+func TestConfigTokenExpiryFallbacks(t *testing.T) {
+	defaultTokenExpiry := 365 * 24 * time.Hour
+	defaultShareExpiry := 30 * 24 * time.Hour
+
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{name: "overflow huge days", raw: "106752d"},
+		{name: "zero days", raw: "0d"},
+		{name: "negative days", raw: "-10d"},
+		{name: "invalid format", raw: "not-a-duration"},
+		{name: "empty", raw: ""},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &AppConfig{}
+			cfg.Security.TokenExpiry = tc.raw
+			cfg.Security.ShareTokenExpiry = tc.raw
+
+			require.Equal(t, defaultTokenExpiry, cfg.GetTokenExpiry())
+			require.Equal(t, defaultShareExpiry, cfg.GetShareTokenExpiry())
+		})
+	}
+
+	validCfg := &AppConfig{}
+	validCfg.Security.TokenExpiry = "14d"
+	validCfg.Security.ShareTokenExpiry = "7d"
+	require.Equal(t, 14*24*time.Hour, validCfg.GetTokenExpiry())
+	require.Equal(t, 7*24*time.Hour, validCfg.GetShareTokenExpiry())
 }

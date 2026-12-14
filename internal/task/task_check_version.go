@@ -336,6 +336,10 @@ func (t *CheckVersionTask) fetchCNBVersionCtx(ctx context.Context, url string, t
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("CNB API returned status: %d", resp.StatusCode)
+	}
+
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, err

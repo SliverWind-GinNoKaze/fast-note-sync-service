@@ -20,6 +20,8 @@ import (
 	mcpsrv "github.com/mark3labs/mcp-go/server"
 )
 
+const maxMCPFileReadBytes int64 = 16 * 1024 * 1024 // 16 MiB cap to prevent OOM on large attachments
+
 func registerFileTools(srv *mcpsrv.MCPServer, appContainer *app.App, wss *pkgapp.WebsocketServer) {
 	fileSvc := appContainer.FileService
 	cfg := appContainer.Config()
@@ -29,13 +31,18 @@ func registerFileTools(srv *mcpsrv.MCPServer, appContainer *app.App, wss *pkgapp
 		mcp.WithDescription("List files in a vault"),
 		mcp.WithString("vault", mcp.Description("Vault name. Omitting this or providing 'default' will use the client-configured default vault.")),
 		mcp.WithString("keyword", mcp.Description("Search keyword")),
+		mcp.WithNumber("page", mcp.Description("Page number (1-based, default 1)")),
+		mcp.WithNumber("pageSize", mcp.Description("Number of files per page (default 100, capped by server MaxPageSize)")),
 		mcp.WithOutputSchema[mcpFileListOutput](),
 	)
 	srv.AddTool(readOnlyMCPTool(toolListFiles, cfg, "files:read"), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		if err := checkPermission(ctx, "file_r"); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-		uid := getUIDFromContext(ctx)
+		uid, err := requireAuthenticatedUID(ctx)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
 		args := getArgs(req)
 		vault, _ := args["vault"].(string)
 		if vault == "" || strings.EqualFold(vault, "default") {
@@ -46,11 +53,12 @@ func registerFileTools(srv *mcpsrv.MCPServer, appContainer *app.App, wss *pkgapp
 		}
 		keyword, _ := args["keyword"].(string)
 
+		page, pageSize := resolveMCPPageParams(args, cfg)
 		pager := &pkgapp.Pager{
-			Page:     pkgapp.GetPage(1),
-			PageSize: pkgapp.GetPageSize(100),
+			Page:     page,
+			PageSize: pageSize,
 		}
-		files, _, err := fileSvc.WithClient(getClientInfoFromContext(ctx)).List(ctx, uid, &dto.FileListRequest{
+		files, totalCount, err := fileSvc.WithClient(getClientInfoFromContext(ctx)).List(ctx, uid, &dto.FileListRequest{
 			Vault:   vault,
 			Keyword: keyword,
 		}, pager)
@@ -59,7 +67,10 @@ func registerFileTools(srv *mcpsrv.MCPServer, appContainer *app.App, wss *pkgapp
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 
-		resStr := fmt.Sprintf("Found %d files:\n", len(files))
+		total := int64(totalCount)
+		hasMore := int64(page)*int64(pageSize) < total
+
+		resStr := fmt.Sprintf("Found %d files (total: %d, page: %d, pageSize: %d, hasMore: %t):\n", len(files), total, page, pageSize, hasMore)
 		for _, f := range files {
 			resStr += fmt.Sprintf("- %s (Size: %d)\n", f.Path, f.Size)
 		}
@@ -68,9 +79,13 @@ func registerFileTools(srv *mcpsrv.MCPServer, appContainer *app.App, wss *pkgapp
 			mcpFiles[i] = f.ToMcpFileDTO()
 		}
 		return mcp.NewToolResultStructured(mcpFileListOutput{
-			Vault: vault,
-			Count: len(files),
-			Files: mcpFiles,
+			Vault:      vault,
+			Count:      len(files),
+			TotalCount: total,
+			Page:       page,
+			PageSize:   pageSize,
+			HasMore:    hasMore,
+			Files:      mcpFiles,
 		}, resStr), nil
 	})
 
@@ -85,7 +100,10 @@ func registerFileTools(srv *mcpsrv.MCPServer, appContainer *app.App, wss *pkgapp
 		if err := checkPermission(ctx, "file_r"); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-		uid := getUIDFromContext(ctx)
+		uid, err := requireAuthenticatedUID(ctx)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
 		args := getArgs(req)
 		vault, _ := args["vault"].(string)
 		if vault == "" || strings.EqualFold(vault, "default") {
@@ -124,7 +142,10 @@ func registerFileTools(srv *mcpsrv.MCPServer, appContainer *app.App, wss *pkgapp
 		if err := checkPermission(ctx, "file_r"); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-		uid := getUIDFromContext(ctx)
+		uid, err := requireAuthenticatedUID(ctx)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
 		args := getArgs(req)
 		vault, _ := args["vault"].(string)
 		if vault == "" || strings.EqualFold(vault, "default") {
@@ -145,9 +166,12 @@ func registerFileTools(srv *mcpsrv.MCPServer, appContainer *app.App, wss *pkgapp
 		}
 		defer reader.Close()
 
-		data, err := io.ReadAll(reader)
+		data, err := io.ReadAll(io.LimitReader(reader, maxMCPFileReadBytes+1))
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
+		}
+		if int64(len(data)) > maxMCPFileReadBytes {
+			return mcp.NewToolResultError(fmt.Sprintf("file exceeds maximum MCP read size limit (%d bytes)", maxMCPFileReadBytes)), nil
 		}
 
 		b64 := base64.StdEncoding.EncodeToString(data)
@@ -170,7 +194,10 @@ func registerFileTools(srv *mcpsrv.MCPServer, appContainer *app.App, wss *pkgapp
 		if err := checkPermission(ctx, "file_w"); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-		uid := getUIDFromContext(ctx)
+		uid, err := requireAuthenticatedUID(ctx)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
 		args := getArgs(req)
 		vault, _ := args["vault"].(string)
 		if vault == "" || strings.EqualFold(vault, "default") {
@@ -212,7 +239,10 @@ func registerFileTools(srv *mcpsrv.MCPServer, appContainer *app.App, wss *pkgapp
 		if err := checkPermission(ctx, "file_w"); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-		uid := getUIDFromContext(ctx)
+		uid, err := requireAuthenticatedUID(ctx)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
 		args := getArgs(req)
 		vault, _ := args["vault"].(string)
 		if vault == "" || strings.EqualFold(vault, "default") {
@@ -267,7 +297,10 @@ func registerFileTools(srv *mcpsrv.MCPServer, appContainer *app.App, wss *pkgapp
 		if err := checkPermission(ctx, "file_w"); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-		uid := getUIDFromContext(ctx)
+		uid, err := requireAuthenticatedUID(ctx)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
 		args := getArgs(req)
 		vault, _ := args["vault"].(string)
 		if vault == "" || strings.EqualFold(vault, "default") {
@@ -308,7 +341,10 @@ func registerFileTools(srv *mcpsrv.MCPServer, appContainer *app.App, wss *pkgapp
 		if err := checkPermission(ctx, "file_w"); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-		uid := getUIDFromContext(ctx)
+		uid, err := requireAuthenticatedUID(ctx)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
 		args := getArgs(req)
 		vault, _ := args["vault"].(string)
 		if vault == "" || strings.EqualFold(vault, "default") {
@@ -319,7 +355,7 @@ func registerFileTools(srv *mcpsrv.MCPServer, appContainer *app.App, wss *pkgapp
 		}
 		path, _ := args["path"].(string)
 
-		err := fileSvc.WithClient(getClientInfoFromContext(ctx)).RecycleClear(ctx, uid, &dto.FileRecycleClearRequest{
+		err = fileSvc.WithClient(getClientInfoFromContext(ctx)).RecycleClear(ctx, uid, &dto.FileRecycleClearRequest{
 			Vault:    vault,
 			Path:     path,
 			PathHash: util.EncodeHash32(path),
@@ -348,7 +384,10 @@ func registerFileTools(srv *mcpsrv.MCPServer, appContainer *app.App, wss *pkgapp
 		if err := checkPermission(ctx, "file_w"); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-		uid := getUIDFromContext(ctx)
+		uid, err := requireAuthenticatedUID(ctx)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
 		args := getArgs(req)
 		vault, _ := args["vault"].(string)
 		if vault == "" || strings.EqualFold(vault, "default") {

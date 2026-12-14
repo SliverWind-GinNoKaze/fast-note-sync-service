@@ -13,6 +13,7 @@ import (
 	_ "github.com/gookit/goutil/dump"
 	"github.com/haierkeys/fast-note-sync-service/internal/app"
 	"github.com/haierkeys/fast-note-sync-service/internal/config"
+	"github.com/haierkeys/fast-note-sync-service/internal/middleware"
 	pkgapp "github.com/haierkeys/fast-note-sync-service/pkg/app"
 	mcpserver "github.com/mark3labs/mcp-go/server"
 )
@@ -80,6 +81,12 @@ func NewMCPHandler(appContainer *app.App, wss *pkgapp.WebsocketServer) *MCPHandl
 			if val := r.Context().Value("uid"); val != nil {
 				ctx = context.WithValue(ctx, "uid", val)
 			}
+			if val := r.Context().Value("scope"); val != nil {
+				ctx = context.WithValue(ctx, "scope", val)
+			}
+			if val := r.Context().Value("vaults"); val != nil {
+				ctx = context.WithValue(ctx, "vaults", val)
+			}
 			return contextWithMCPRequestInfo(ctx, r, cfg)
 		}),
 	}
@@ -93,11 +100,17 @@ func NewMCPHandler(appContainer *app.App, wss *pkgapp.WebsocketServer) *MCPHandl
 	streamableOptions := []mcpserver.StreamableHTTPOption{
 		streamableLocalhostOption,
 		mcpserver.WithHTTPContextFunc(func(ctx context.Context, r *http.Request) context.Context {
-			// uid is pre-injected into the request context by HandleStreamableHTTP
-			// before calling ServeHTTP, so we forward it here.
-			// uid 已由 HandleStreamableHTTP 在调用 ServeHTTP 前注入请求上下文，此处直接透传。
+			// uid/scope/vaults are pre-injected into the request context by HandleStreamableHTTP
+			// before calling ServeHTTP, so we forward them here.
+			// uid/scope/vaults 已由 HandleStreamableHTTP 在调用 ServeHTTP 前注入请求上下文，此处直接透传。
 			if val := r.Context().Value("uid"); val != nil {
 				ctx = context.WithValue(ctx, "uid", val)
+			}
+			if val := r.Context().Value("scope"); val != nil {
+				ctx = context.WithValue(ctx, "scope", val)
+			}
+			if val := r.Context().Value("vaults"); val != nil {
+				ctx = context.WithValue(ctx, "vaults", val)
 			}
 			return contextWithMCPRequestInfo(ctx, r, cfg)
 		}),
@@ -173,7 +186,30 @@ func (h *MCPHandler) HandleSSE(c *gin.Context) {
 		ResponseWriter: c.Writer,
 		absoluteBase:   absoluteBase,
 	}
-	h.sseServer.SSEHandler().ServeHTTP(rewriter, c.Request.WithContext(ctx))
+	h.sseServer.SSEHandler().ServeHTTP(rewriter, prepareMCPRequest(c, ctx))
+}
+
+func isTrustedProxyForwarded(c *gin.Context) bool {
+	if c.GetBool(middleware.TrustedProxyForwardedKey) {
+		return true
+	}
+	if c.Request != nil {
+		if trusted, ok := c.Request.Context().Value(middleware.TrustedProxyForwardedKey).(bool); ok && trusted {
+			return true
+		}
+	}
+	return false
+}
+
+// prepareMCPRequest clones c.Request with ctx and, for requests arriving via a configured
+// trusted reverse proxy that have already passed MCP authentication (Issue #463),
+// clears http.LocalAddrContextKey so mcp-go's rejectDNSRebinding does not reject
+// valid public Host headers with 403 while keeping Host intact for URL rewriting.
+func prepareMCPRequest(c *gin.Context, ctx context.Context) *http.Request {
+	if isTrustedProxyForwarded(c) && pkgapp.GetUID(c) > 0 {
+		ctx = context.WithValue(ctx, http.LocalAddrContextKey, nil)
+	}
+	return c.Request.WithContext(ctx)
 }
 
 func (h *MCPHandler) config() *app.AppConfig {
@@ -246,7 +282,7 @@ func (h *MCPHandler) HandleMessage(c *gin.Context) {
 	if vaults, ok := c.Get("vaults"); ok {
 		ctx = context.WithValue(ctx, "vaults", vaults)
 	}
-	h.sseServer.MessageHandler().ServeHTTP(c.Writer, c.Request.WithContext(ctx))
+	h.sseServer.MessageHandler().ServeHTTP(c.Writer, prepareMCPRequest(c, ctx))
 }
 
 // HandleStreamableHTTP handles the MCP StreamableHTTP transport protocol.
@@ -282,62 +318,94 @@ func (h *MCPHandler) HandleStreamableHTTP(c *gin.Context) {
 		ctx = context.WithValue(ctx, "vaults", vaults)
 	}
 
+	req := prepareMCPRequest(c, ctx)
+
 	if c.Request.Method == http.MethodPost && c.GetHeader(HeaderKeySessionID) == "" {
 		// No session header at all: let mcp-go handle it (initialize will generate one).
 		// 完全没有 session 头：交给 mcp-go 处理（initialize 会生成新会话）。
-		h.streamableServer.ServeHTTP(c.Writer, c.Request.WithContext(ctx))
+		h.streamableServer.ServeHTTP(c.Writer, req)
 		return
 	}
 
-	// Wrap the response writer to detect session-invalid 404s on POST and convert
-	// them into a JSON-RPC error the client can recover from.
-	// 包装响应写入器，检测 POST 请求上的 session 无效 404，并转换为客户端可恢复的 JSON-RPC 错误。
-	rec := &sessionRecoveryWriter{ResponseWriter: c.Writer, status: http.StatusOK}
-	h.streamableServer.ServeHTTP(rec, c.Request.WithContext(ctx))
+	// Wrap the response writer to buffer 404s on POST before sending any headers/body,
+	// avoiding double-written / concatenated JSON bodies on session recovery.
+	// 包装响应写入器，对 POST 的 404 先缓冲而不透传响应头/响应体，避免会话恢复时双拼损坏 JSON。
+	rec := &sessionRecoveryWriter{
+		ResponseWriter: c.Writer,
+		status:         http.StatusOK,
+		bufferOn404:    c.Request.Method == http.MethodPost,
+	}
+	h.streamableServer.ServeHTTP(rec, req)
 
-	if rec.status == http.StatusNotFound && c.Request.Method == http.MethodPost && rec.isJSONRPC {
-		// mcp-go rejected the request because the session is unknown/invalid.
-		// Return a JSON-RPC error with a clear code so clients can re-initialize.
-		// mcp-go 因会话未知/无效拒绝了请求。返回带明确错误码的 JSON-RPC 错误，客户端可重新初始化。
-		body := `{"jsonrpc":"2.0","id":null,"error":{"code":-32001,"message":"MCP session not found or invalid. Re-initialize the session and retry.","data":{"retryable":true}}}`
-		c.Header("Content-Type", "application/json")
-		c.Writer.WriteHeader(http.StatusOK)
-		_, _ = c.Writer.Write([]byte(body))
+	if rec.buffering {
+		buffered := bytes.TrimSpace(rec.buf.Bytes())
+		lowerBody := strings.ToLower(string(buffered))
+		isSessionRecovery := strings.Contains(lowerBody, "session") || (len(buffered) > 0 && buffered[0] == '{')
+		if isSessionRecovery {
+			// mcp-go rejected the request because the session is unknown/invalid/terminated.
+			// Return a single clean JSON-RPC error so clients can re-initialize.
+			body := `{"jsonrpc":"2.0","id":null,"error":{"code":-32001,"message":"MCP session not found or invalid. Re-initialize the session and retry.","data":{"retryable":true}}}`
+			c.Writer.Header().Del("Content-Length")
+			c.Header("Content-Type", "application/json")
+			c.Writer.WriteHeader(http.StatusOK)
+			_, _ = c.Writer.Write([]byte(body))
+			return
+		}
+		// Non-session 404: flush the original status and buffered body untouched.
+		c.Writer.WriteHeader(rec.status)
+		if rec.buf.Len() > 0 {
+			_, _ = c.Writer.Write(rec.buf.Bytes())
+		}
 		return
 	}
 
-	// Non-404 responses were already written by mcp-go (including error bodies).
-	// 非 404 响应已由 mcp-go 写入（含错误体）。
+	// Non-404 responses were already streamed directly by mcp-go.
+	// 非 404 响应已由 mcp-go 直接流式写入。
 }
 
 // HeaderKeySessionID mirrors mcp-go's session header key without importing it here.
 // 与 mcp-go 的会话头键保持一致（避免额外导入）。
 const HeaderKeySessionID = "Mcp-Session-Id"
 
-// sessionRecoveryWriter buffers the status and inspects whether the body is JSON-RPC,
-// so HandleStreamableHTTP can detect transport-level session rejection (HTTP 404).
-// sessionRecoveryWriter 记录响应状态并检查 body 是否为 JSON-RPC，
-// 以便 HandleStreamableHTTP 识别传输层的会话拒绝（HTTP 404）。
+// sessionRecoveryWriter buffers HTTP 404 responses for POST requests without writing
+// to the underlying ResponseWriter, so HandleStreamableHTTP can cleanly rewrite session
+// invalidation errors into a single JSON-RPC error or pass through original 404s.
 type sessionRecoveryWriter struct {
 	http.ResponseWriter
-	status    int
-	isJSONRPC bool
+	status        int
+	bufferOn404   bool
+	buffering     bool
+	headerWritten bool
+	buf           bytes.Buffer
 }
 
 func (w *sessionRecoveryWriter) WriteHeader(status int) {
+	if w.headerWritten || w.buffering {
+		return
+	}
 	w.status = status
+	if w.bufferOn404 && status == http.StatusNotFound {
+		w.buffering = true
+		return
+	}
+	w.headerWritten = true
 	w.ResponseWriter.WriteHeader(status)
 }
 
 func (w *sessionRecoveryWriter) Write(data []byte) (int, error) {
-	trimmed := bytes.TrimSpace(data)
-	if len(trimmed) > 0 && trimmed[0] == '{' {
-		w.isJSONRPC = true
+	if w.buffering {
+		return w.buf.Write(data)
+	}
+	if !w.headerWritten {
+		w.headerWritten = true
 	}
 	return w.ResponseWriter.Write(data)
 }
 
 func (w *sessionRecoveryWriter) Flush() {
+	if w.buffering {
+		return
+	}
 	if f, ok := w.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}

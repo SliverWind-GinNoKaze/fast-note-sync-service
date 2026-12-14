@@ -104,17 +104,21 @@ func (t *NoteHistoryTask) handleNoteHistoryWithDelay(msg service.NoteHistoryMsg,
 	// 启动批处理任务 (1-10)秒随机延迟 + (0-5)秒随机延迟
 	totalDelay := randomMs + baseDelay
 
-	// 创建定时器
-	t.timers[key] = time.AfterFunc(totalDelay, func() {
-		t.handleNoteHistoryProcess(msg.NoteID, msg.UID, key)
+	// 创建定时器（记录当前定时器指针，回调中仅当仍是当前指针时才删除 map 项，防并发重置误删新定时器）
+	var curTimer *time.Timer
+	curTimer = time.AfterFunc(totalDelay, func() {
+		t.handleNoteHistoryProcess(msg.NoteID, msg.UID, key, curTimer)
 	})
+	t.timers[key] = curTimer
 }
 
 // handleNoteHistoryProcess 执行实际的历史记录保存逻辑
-func (t *NoteHistoryTask) handleNoteHistoryProcess(noteID, uid int64, key string) {
+func (t *NoteHistoryTask) handleNoteHistoryProcess(noteID, uid int64, key string, curTimer *time.Timer) {
 
 	t.mu.Lock()
-	delete(t.timers, key)
+	if t.timers[key] == curTimer {
+		delete(t.timers, key)
+	}
 	t.mu.Unlock()
 
 	// 检查应用是否正在关闭
@@ -175,27 +179,6 @@ func (t *NoteHistoryTask) handleNoteRenameMigrate(oldNoteID, newNoteID, uid int6
 			zap.String("msg", "success"))
 	}
 
-	err = t.app.NoteHistoryService.Migrate(ctx, oldNoteID, newNoteID, uid)
-	if err != nil {
-		t.logger.Error("task log",
-			zap.String("task", "NoteHistory"),
-			zap.String("type", "startupRun"),
-			zap.Int64("oldNoteID", oldNoteID),
-			zap.Int64("newNoteID", newNoteID),
-			zap.Int64("uid", uid),
-			zap.String("reason", "processMigrate failed"),
-			zap.String("msg", "failed"),
-			zap.Error(err))
-	} else {
-		t.logger.Info("task log",
-			zap.String("task", "NoteHistory"),
-			zap.String("type", "startupRun"),
-			zap.Int64("oldNoteID", oldNoteID),
-			zap.Int64("newNoteID", newNoteID),
-			zap.Int64("uid", uid),
-			zap.String("event", "processMigrate success"),
-			zap.String("msg", "success"))
-	}
 }
 
 // resumeTasks 扫描并恢复中断的任务
@@ -222,21 +205,46 @@ func (t *NoteHistoryTask) resumeTasks(ctx context.Context) {
 
 	y := 0
 	for _, uid := range uids {
-		notes, err := t.app.NoteService.ListNeedSnapshot(ctx, uid)
-		if err != nil {
-			t.logger.Error("task log",
-				zap.String("task", t.Name()),
-				zap.String("type", "startupRun"),
-				zap.String("msg", "failed"),
-				zap.Int64("uid", uid),
-				zap.Error(err))
-			continue
+		if ctx.Err() != nil {
+			return
 		}
-		for i, note := range notes {
+		var noteIDs []int64
+		// 优先使用仅查元数据的 ListContentUnchangedMeta，防止单条幽灵笔记磁盘正文缺失阻断整个用户的恢复扫描
+		if t.app.Repositories != nil && t.app.NoteRepo != nil {
+			notes, err := t.app.NoteRepo.ListContentUnchangedMeta(ctx, uid)
+			if err != nil {
+				t.logger.Error("task log",
+					zap.String("task", t.Name()),
+					zap.String("type", "startupRun"),
+					zap.String("msg", "failed"),
+					zap.Int64("uid", uid),
+					zap.Error(err))
+				continue
+			}
+			for _, note := range notes {
+				noteIDs = append(noteIDs, note.ID)
+			}
+		} else if t.app.Services != nil && t.app.NoteService != nil {
+			notes, err := t.app.NoteService.ListNeedSnapshot(ctx, uid)
+			if err != nil {
+				t.logger.Error("task log",
+					zap.String("task", t.Name()),
+					zap.String("type", "startupRun"),
+					zap.String("msg", "failed"),
+					zap.Int64("uid", uid),
+					zap.Error(err))
+				continue
+			}
+			for _, note := range notes {
+				noteIDs = append(noteIDs, note.ID)
+			}
+		}
+
+		for i, noteID := range noteIDs {
 			// 增加微小的错峰延迟，避免瞬间触发大量写事务
 			delay := time.Duration(i%100) * 50 * time.Millisecond
 			t.handleNoteHistoryWithDelay(service.NoteHistoryMsg{
-				NoteID: note.ID,
+				NoteID: noteID,
 				UID:    uid,
 			}, delay)
 			y++

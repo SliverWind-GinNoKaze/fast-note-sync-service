@@ -9,6 +9,7 @@ import (
 	ut "github.com/go-playground/universal-translator"
 	"github.com/haierkeys/fast-note-sync-service/internal/app"
 	appconfig "github.com/haierkeys/fast-note-sync-service/internal/config"
+	"github.com/haierkeys/fast-note-sync-service/internal/domain"
 	"github.com/haierkeys/fast-note-sync-service/internal/middleware"
 	"github.com/haierkeys/fast-note-sync-service/internal/routers/api_router"
 	pkgapp "github.com/haierkeys/fast-note-sync-service/pkg/app"
@@ -22,15 +23,15 @@ func registerAPIRoutes(r *gin.Engine, appContainer *app.App, wss *pkgapp.Websock
 		api.Use(gin.Logger())
 		api.Use(middleware.TraceMiddlewareWithConfig(*cfg.Tracer.Enabled, cfg.Tracer.Header)) // Trace ID middleware
 		// Trace ID 中间件
-		api.Use(middleware.RateLimiter(methodLimiters))
-
-		// MCP routes
-		registerMCPRoutes(api, appContainer, wss)
-
-		api.Use(middleware.ContextTimeout(time.Duration(cfg.App.DefaultContextTimeout) * time.Second))
 		api.Use(middleware.LangWithTranslator(uni))
 		api.Use(middleware.AccessLogWithLogger(appContainer.Logger()))
 		api.Use(middleware.RecoveryWithLogger(appContainer.Logger()))
+		api.Use(middleware.RateLimiter(methodLimiters))
+
+		// MCP routes (registered before ContextTimeout so long-lived SSE/StreamableHTTP streams are not aborted)
+		registerMCPRoutes(api, appContainer, wss)
+
+		api.Use(middleware.ContextTimeout(time.Duration(cfg.App.DefaultContextTimeout) * time.Second))
 
 		// Create Handlers (injected App Container)
 		// 创建 Handlers（注入 App Container）
@@ -92,8 +93,12 @@ func registerAPIRoutes(r *gin.Engine, appContainer *app.App, wss *pkgapp.Websock
 
 		// Auth routing group (authentication required)
 		// 需要认证的路由组
+		var userRepo domain.UserRepository
+		if appContainer.Repositories != nil {
+			userRepo = appContainer.UserRepo
+		}
 		auth := api.Group("/")
-		auth.Use(middleware.UserAuthTokenWithConfig(cfg.Security.AuthTokenKey, appContainer.TokenService))
+		auth.Use(middleware.UserAuthTokenWithConfig(cfg.Security.AuthTokenKey, appContainer.TokenService, userRepo))
 		{
 			// Create share
 			// 创建分享
@@ -105,20 +110,15 @@ func registerAPIRoutes(r *gin.Engine, appContainer *app.App, wss *pkgapp.Websock
 			auth.POST("/share/short_link", shareHandler.CreateShortLink)
 			auth.GET("/shares", shareHandler.List)
 
-			// Admin config interface
-			// 管理员配置接口
-			auth.GET("/admin/upgrade", adminControlHandler.Upgrade)
+			// Admin check interface
+			// 管理员身份检查接口
 			auth.GET("/admin/check", adminControlHandler.CheckAdmin)
-			auth.GET("/admin/ws_clients", adminControlHandler.GetWSClients)
-			auth.DELETE("/admin/ws_client/:traceId", adminControlHandler.KickWSClient)
 
 			// Version source latency probe (auth required: triggers real outbound requests)
 			// 版本源延迟探测（需认证：会触发真实的外部网络请求）
 			auth.GET("/version/probe", versionHandler.ProbeSources)
 
 			auth.GET("/user/info", userHandler.UserInfo)
-			auth.POST("/oauth/stytch/authorize/start", stytchOAuthHandler.AuthorizeStart)
-			auth.POST("/oauth/stytch/authorize/submit", stytchOAuthHandler.AuthorizeSubmit)
 
 			auth.GET("/note", noteHandler.Get)
 			auth.POST("/note", noteHandler.CreateOrUpdate)
@@ -199,9 +199,17 @@ func registerAPIRoutes(r *gin.Engine, appContainer *app.App, wss *pkgapp.Websock
 				webguiGroup.GET("/admin/config/cloudflare", adminControlHandler.GetCloudflareConfig)
 				webguiGroup.POST("/admin/config/cloudflare", adminControlHandler.UpdateCloudflareConfig)
 				webguiGroup.GET("/admin/systeminfo", adminControlHandler.GetSystemInfo)
+				webguiGroup.GET("/admin/upgrade", adminControlHandler.Upgrade)
 				webguiGroup.GET("/admin/restart", adminControlHandler.Restart)
 				webguiGroup.GET("/admin/gc", adminControlHandler.GC)
+				webguiGroup.GET("/admin/ws_clients", adminControlHandler.GetWSClients)
+				webguiGroup.DELETE("/admin/ws_client/:traceId", adminControlHandler.KickWSClient)
 				webguiGroup.GET("/admin/cloudflared_tunnel_download", adminControlHandler.CloudflaredTunnelDownload)
+
+				// OAuth consent/authorize routes (WebGUI login session only)
+				// OAuth 授权确认路由（仅限 WebGUI 登录令牌）
+				webguiGroup.POST("/oauth/stytch/authorize/start", stytchOAuthHandler.AuthorizeStart)
+				webguiGroup.POST("/oauth/stytch/authorize/submit", stytchOAuthHandler.AuthorizeSubmit)
 
 				// Admin user managment
 				webguiGroup.GET("/admin/users/list", adminControlHandler.GetUsers)

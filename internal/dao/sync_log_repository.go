@@ -5,7 +5,6 @@ package dao
 import (
 	"context"
 	"strconv"
-	"sync"
 	"time"
 
 	"github.com/haierkeys/fast-note-sync-service/internal/domain"
@@ -19,7 +18,6 @@ import (
 type syncLogRepository struct {
 	dao             *Dao
 	customPrefixKey string
-	migrateOnce     sync.Map // tracks per-key migration completion // 记录每个 key 是否已完成 AutoMigrate
 }
 
 // NewSyncLogRepository creates a SyncLogRepository instance
@@ -44,17 +42,13 @@ func init() {
 	})
 }
 
-// db returns the *gorm.DB for sync_log in the user's database, with one-time AutoMigrate
-// db 返回用户库中 sync_log 对应的 *gorm.DB，确保每个用户库只迁移一次
+// db returns the *gorm.DB for sync_log in the user's database, with thread-safe one-time AutoMigrate via QueryWithOnceInit.
+// db 返回用户库中 sync_log 对应的 *gorm.DB，通过 QueryWithOnceInit 确保并发安全地只迁移一次。
 func (r *syncLogRepository) db(uid int64) *gorm.DB {
 	key := r.GetKey(uid)
-	onceKey := key + "#syncLog"
-	if _, loaded := r.migrateOnce.LoadOrStore(onceKey, true); !loaded {
-		db := r.dao.ResolveDB(key)
-		if db != nil {
-			model.AutoMigrate(db, "SyncLog")
-		}
-	}
+	r.dao.QueryWithOnceInit(func(g *gorm.DB) {
+		model.AutoMigrate(g, "SyncLog")
+	}, key+"#syncLog", key)
 	return r.dao.ResolveDB(key)
 }
 
@@ -62,6 +56,7 @@ func (r *syncLogRepository) db(uid int64) *gorm.DB {
 // Create 存储一条新的同步日志
 func (r *syncLogRepository) Create(ctx context.Context, log *domain.SyncLog, uid int64) error {
 	return r.dao.ExecuteWrite(ctx, uid, r, func(db *gorm.DB) error {
+		r.db(uid)
 		m := &model.SyncLog{
 			UID:           log.UID,
 			VaultID:       log.VaultID,
@@ -81,7 +76,7 @@ func (r *syncLogRepository) Create(ctx context.Context, log *domain.SyncLog, uid
 		if m.CreatedAt.IsZero() {
 			m.CreatedAt = timex.Now()
 		}
-		return r.db(uid).WithContext(ctx).Create(m).Error
+		return db.Create(m).Error
 	})
 }
 
@@ -92,6 +87,7 @@ func (r *syncLogRepository) CreateBatch(ctx context.Context, logs []*domain.Sync
 		return nil
 	}
 	return r.dao.ExecuteWrite(ctx, uid, r, func(db *gorm.DB) error {
+		r.db(uid)
 		ms := make([]*model.SyncLog, 0, len(logs))
 		for _, log := range logs {
 			m := &model.SyncLog{
@@ -115,16 +111,25 @@ func (r *syncLogRepository) CreateBatch(ctx context.Context, logs []*domain.Sync
 			}
 			ms = append(ms, m)
 		}
-		return r.db(uid).WithContext(ctx).Create(&ms).Error
+		return db.Create(&ms).Error
 	})
 }
 
 // List retrieves sync logs for a user with optional filters and pagination
 // List 按条件分页查询用户的同步日志
 func (r *syncLogRepository) List(ctx context.Context, uid int64, logType, action string, page, pageSize int) ([]*domain.SyncLog, int64, error) {
+	return r.ListByVault(ctx, uid, 0, logType, action, page, pageSize)
+}
+
+// ListByVault retrieves sync logs for a user with optional vaultID, logType, and action filters and pagination.
+// ListByVault 按仓库 ID（vaultID > 0 时生效）、类型与操作分页查询用户的同步日志。
+func (r *syncLogRepository) ListByVault(ctx context.Context, uid int64, vaultID int64, logType, action string, page, pageSize int) ([]*domain.SyncLog, int64, error) {
 	db := r.db(uid)
 
 	query := db.WithContext(ctx).Model(&model.SyncLog{})
+	if vaultID > 0 {
+		query = query.Where("vault_id = ?", vaultID)
+	}
 	if logType != "" {
 		query = query.Where("type = ?", logType)
 	}
@@ -177,7 +182,8 @@ func (r *syncLogRepository) List(ctx context.Context, uid int64, logType, action
 // CleanupByTime 清理指定用户在指定时间戳之前的同步日志
 func (r *syncLogRepository) CleanupByTime(ctx context.Context, timestamp int64, uid int64) error {
 	return r.dao.ExecuteWrite(ctx, uid, r, func(db *gorm.DB) error {
-		return r.db(uid).WithContext(ctx).Where("created_at < ?", time.UnixMilli(timestamp)).Delete(&model.SyncLog{}).Error
+		r.db(uid)
+		return db.Where("created_at < ?", timex.Time(time.UnixMilli(timestamp))).Delete(&model.SyncLog{}).Error
 	})
 }
 
@@ -204,7 +210,8 @@ func (r *syncLogRepository) CleanupByTimeAll(ctx context.Context, timestamp int6
 // DeleteByVaultID 删除指定仓库的所有同步日志
 func (r *syncLogRepository) DeleteByVaultID(ctx context.Context, vaultID, uid int64) error {
 	return r.dao.ExecuteWrite(ctx, uid, r, func(db *gorm.DB) error {
-		return r.db(uid).WithContext(ctx).Where("vault_id = ?", vaultID).Delete(&model.SyncLog{}).Error
+		r.db(uid)
+		return db.Where("vault_id = ?", vaultID).Delete(&model.SyncLog{}).Error
 	})
 }
 

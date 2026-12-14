@@ -142,3 +142,74 @@ func TestFileRepository_Update_RenameFailure_AbortsBeforeDBWrite(t *testing.T) {
 	require.NotNil(t, got)
 	assert.Equal(t, "content-hash-b-v1", got.ContentHash, "DB row must not have been overwritten when rename failed")
 }
+
+// TestFileRepository_SoftDelete_WhenDiskFileMissing verifies Issues #449 / #520 / #356:
+// when file.dat is already missing on disk, Update (with SavePath == finalPath),
+// UpdateMeta, and UpdateDelete must all succeed without failing with ENOENT.
+func TestFileRepository_SoftDelete_WhenDiskFileMissing(t *testing.T) {
+	fileRepo, cleanup := setupFileRepoTestEnv(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	const uid = int64(1)
+
+	// Create a real temp file and ingest via Create so file.dat lands in storage
+	tmpFile := filepath.Join(os.TempDir(), "fast-note-sync-missing-test.dat")
+	require.NoError(t, os.WriteFile(tmpFile, []byte("attachment-data"), 0644))
+	defer func() { _ = os.Remove(tmpFile) }()
+
+	created, err := fileRepo.Create(ctx, &domain.File{
+		VaultID:     1,
+		Path:        "img/photo.png",
+		PathHash:    "hash-photo",
+		ContentHash: "ch-photo",
+		SavePath:    tmpFile,
+		Size:        15,
+		Ctime:       1000,
+		Mtime:       1000,
+		Action:      domain.FileActionCreate,
+	}, uid)
+	require.NoError(t, err)
+	require.NotNil(t, created)
+	origCreatedAt := created.CreatedAt
+
+	// Simulate disk file loss (file.dat deleted out from under DB)
+	require.NoError(t, os.Remove(created.SavePath))
+	_, statErr := os.Stat(created.SavePath)
+	require.True(t, os.IsNotExist(statErr))
+
+	// Load via GetByPathHash: SavePath is populated to finalPath (storage/vault/u_1/file/f_X/file.dat)
+	loaded, err := fileRepo.GetByPathHash(ctx, "hash-photo", 1, uid)
+	require.NoError(t, err)
+	require.Equal(t, created.SavePath, loaded.SavePath)
+
+	// 1. Update with SavePath == finalPath must NOT attempt os.Rename(finalPath, finalPath)
+	loaded.Action = domain.FileActionDelete
+	loaded.Mtime = 2000
+	updated, err := fileRepo.Update(ctx, loaded, uid)
+	require.NoError(t, err, "Update must succeed for soft-delete when SavePath == finalPath even if file.dat is missing")
+	assert.Equal(t, domain.FileActionDelete, updated.Action)
+
+	// 2. UpdateMeta restores metadata cleanly without touching disk and preserves CreatedAt
+	loaded.Action = domain.FileActionModify
+	loaded.CreatedAt = loaded.CreatedAt.Add(-999) // should be ignored by Select
+	metaUpdated, err := fileRepo.UpdateMeta(ctx, loaded, uid)
+	require.NoError(t, err)
+	assert.Equal(t, domain.FileActionModify, metaUpdated.Action)
+
+	reloaded, err := fileRepo.GetByID(ctx, created.ID, uid)
+	require.NoError(t, err)
+	assert.Equal(t, origCreatedAt.Unix(), reloaded.CreatedAt.Unix(), "UpdateMeta must preserve created_at")
+
+	// 3. UpdateDelete soft-deletes cleanly without touching disk and backfills UpdatedTimestamp
+	loaded.Action = domain.FileActionDelete
+	loaded.Mtime = 3000
+	loaded.UpdatedTimestamp = 0
+	require.NoError(t, fileRepo.UpdateDelete(ctx, loaded, uid))
+	assert.Greater(t, loaded.UpdatedTimestamp, int64(0))
+
+	finalRow, err := fileRepo.GetByID(ctx, created.ID, uid)
+	require.NoError(t, err)
+	assert.Equal(t, domain.FileActionDelete, finalRow.Action)
+	assert.Equal(t, int64(3000), finalRow.Mtime)
+}

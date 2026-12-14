@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"sync/atomic"
 )
 
 // lang type, used to store English and Chinese text
@@ -13,22 +14,34 @@ type lang struct {
 	zh_cn string // Chinese // 中文
 }
 
-// Default language is English // 默认语言为英文
-var lng = "en"
-
 const FALLBACK_LNG = "en"
+
+// Default language is English, protected by atomic.Value to avoid concurrent data races.
+// 默认语言为英文，使用 atomic.Value 保护并发读写避免 DATA RACE。
+var lng atomic.Value
+
+func init() {
+	lng.Store(FALLBACK_LNG)
+}
+
+func loadDefaultLang() string {
+	if v, ok := lng.Load().(string); ok && v != "" {
+		return v
+	}
+	return FALLBACK_LNG
+}
 
 // GetMessage method returns the corresponding message according to the passed language
 // GetMessage 方法根据传入的语言返回相应的消息
 func (l lang) GetMessage() string {
-	return l.GetMessageIn(lng)
+	return l.GetMessageIn(loadDefaultLang())
 }
 
 // GetMessageIn returns the corresponding message according to the specified language
 // GetMessageIn 根据指定的语言返回相应的消息
 func (l lang) GetMessageIn(language string) string {
 	if language == "" {
-		language = lng
+		language = loadDefaultLang()
 	}
 	if language == "" {
 		language = FALLBACK_LNG
@@ -80,8 +93,8 @@ func SetGlobalDefaultLang(language string) error {
 	// Check if the language is in the list of supported languages
 	// 检查语言是否在支持的语言列表中
 	isValidLang := false
-	for _, lang := range supportedLanguages {
-		if language == lang {
+	for _, supported := range supportedLanguages {
+		if language == supported {
 			isValidLang = true
 			break
 		}
@@ -89,17 +102,17 @@ func SetGlobalDefaultLang(language string) error {
 	// If the language is valid, set the global language
 	// 如果语言有效，设置全局语言
 	if isValidLang {
-		lng = language
+		lng.Store(language)
 		return nil
 	}
 	// If the language is invalid, return an error and set it to the default language
 	// 如果语言无效，返回错误并设置为默认语言
-	lng = FALLBACK_LNG
+	lng.Store(FALLBACK_LNG)
 	return errors.New("unsupported language type, set defaulting to " + FALLBACK_LNG)
 }
 
 // GetGlobalDefaultLang gets the global default language
-// 设置全局默认语言
+// 获取全局默认语言
 func GetGlobalDefaultLang() string {
-	return lng
+	return loadDefaultLang()
 }

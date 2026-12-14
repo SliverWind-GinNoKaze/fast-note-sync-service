@@ -2,6 +2,7 @@ package aws_s3
 
 import (
 	"context"
+	"sync"
 
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
@@ -10,8 +11,15 @@ import (
 	"github.com/pkg/errors"
 )
 
-func cacheKey(conf *Config) string {
-	return conf.AccessKeyID + ":" + conf.AccessKeySecret + ":" + conf.Region
+type clientCacheKey struct {
+	Region          string
+	AccessKeyID     string
+	AccessKeySecret string
+}
+
+type cachedClient struct {
+	s3Client        *s3.Client
+	transferManager *transfermanager.Client
 }
 
 type Config struct {
@@ -28,32 +36,55 @@ type S3 struct {
 	Config          *Config
 }
 
-var clients = make(map[string]*S3)
+var (
+	clientsMu sync.RWMutex
+	clients   = make(map[clientCacheKey]*cachedClient)
+)
 
 func NewClient(conf *Config) (*S3, error) {
-	var region = conf.Region
-	var accessKeyId = conf.AccessKeyID
-	var accessKeySecret = conf.AccessKeySecret
-
-	key := cacheKey(conf)
-	if clients[key] != nil {
-		return clients[key], nil
+	if conf == nil {
+		return nil, errors.New("aws_s3: config is nil")
 	}
 
-	cfg, err := config.LoadDefaultConfig(context.TODO(),
-		config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(accessKeyId, accessKeySecret, "")),
-		config.WithRegion(region),
-	)
-	if err != nil {
-		return nil, errors.Wrap(err, "aws_s3")
+	cfgCopy := *conf
+	key := clientCacheKey{
+		Region:          cfgCopy.Region,
+		AccessKeyID:     cfgCopy.AccessKeyID,
+		AccessKeySecret: cfgCopy.AccessKeySecret,
 	}
 
-	client := s3.NewFromConfig(cfg, func(o *s3.Options) {})
+	clientsMu.RLock()
+	cached := clients[key]
+	clientsMu.RUnlock()
 
-	clients[key] = &S3{
-		S3Client:        client,
-		TransferManager: transfermanager.New(client),
-		Config:          conf,
+	if cached == nil {
+		cfg, err := config.LoadDefaultConfig(context.TODO(),
+			config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(cfgCopy.AccessKeyID, cfgCopy.AccessKeySecret, "")),
+			config.WithRegion(cfgCopy.Region),
+		)
+		if err != nil {
+			return nil, errors.Wrap(err, "aws_s3")
+		}
+
+		client := s3.NewFromConfig(cfg, func(o *s3.Options) {})
+		candidate := &cachedClient{
+			s3Client:        client,
+			transferManager: transfermanager.New(client),
+		}
+
+		clientsMu.Lock()
+		if existing := clients[key]; existing != nil {
+			cached = existing
+		} else {
+			clients[key] = candidate
+			cached = candidate
+		}
+		clientsMu.Unlock()
 	}
-	return clients[key], nil
+
+	return &S3{
+		S3Client:        cached.s3Client,
+		TransferManager: cached.transferManager,
+		Config:          &cfgCopy,
+	}, nil
 }

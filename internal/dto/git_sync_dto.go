@@ -21,6 +21,8 @@ type GitSyncConfigRequest struct {
 // GitSyncValidateRequest git repository sync task parameter validation request
 // GitSyncValidateRequest git 仓库同步任务参数验证请求
 type GitSyncValidateRequest struct {
+	ID       int64  `json:"id" form:"id"`
+	UID      int64  `json:"-" form:"-"`
 	RepoURL  string `json:"repoUrl" form:"repoUrl" binding:"required"`
 	Username string `json:"username" form:"username"`
 	Password string `json:"password" form:"password"`

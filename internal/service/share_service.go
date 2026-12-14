@@ -5,6 +5,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"html"
 	"mime"
 	"net/http"
 	"net/url"
@@ -178,9 +179,100 @@ func NewShareService(repo domain.UserShareRepository, tokenManager pkgapp.TokenM
 	return s
 }
 
+// ContextKeyVerifiedShare is the context key for a pre-verified *domain.UserShare (or *pkgapp.ShareEntity).
+// ContextKeyShareEntity matches the gin.Context key "share_entity" set by ShareAuthToken middleware.
+// When present and authorized for the requested resource, GetSharedNote / GetSharedFile / GetSharedFileInfo
+// skip redundant VerifyShare calls (avoiding double 100ms sleep, bcrypt, DB read, and double RecordView).
+const (
+	ContextKeyVerifiedShare = "verified_share"
+	ContextKeyShareEntity   = "share_entity"
+)
+
+// WithVerifiedShare attaches a pre-verified *domain.UserShare to ctx.
+// WithVerifiedShare 将中间件已验证的 *domain.UserShare 注入到 ctx 中。
+func WithVerifiedShare(ctx context.Context, share *domain.UserShare) context.Context {
+	//nolint:staticcheck // string key intentionally shared across middleware and service layer
+	return context.WithValue(ctx, ContextKeyVerifiedShare, share)
+}
+
+// WithVerifiedShareEntity attaches a pre-verified *pkgapp.ShareEntity to ctx.
+// WithVerifiedShareEntity 将中间件已验证的 *pkgapp.ShareEntity 注入到 ctx 中。
+func WithVerifiedShareEntity(ctx context.Context, entity *pkgapp.ShareEntity) context.Context {
+	//nolint:staticcheck // string key intentionally shared with gin.Context "share_entity"
+	return context.WithValue(ctx, ContextKeyShareEntity, entity)
+}
+
+func isShareResourceAuthorized(resources map[string][]string, rtp string, rid string) bool {
+	if resources == nil {
+		return false
+	}
+	ids, ok := resources[rtp]
+	if !ok {
+		return false
+	}
+	for _, id := range ids {
+		if id == rid {
+			return true
+		}
+	}
+	return false
+}
+
+// verifiedShareEntityFromContext extracts a pre-verified share entity from ctx if present,
+// still active/unexpired, and authorized for (rtp, rid).
+func verifiedShareEntityFromContext(ctx context.Context, rid string, rtp string) (*pkgapp.ShareEntity, bool) {
+	if ctx == nil {
+		return nil, false
+	}
+
+	if raw := ctx.Value(ContextKeyVerifiedShare); raw != nil {
+		switch v := raw.(type) {
+		case *domain.UserShare:
+			if v != nil && v.Status == domain.UserShareStatusActive &&
+				(v.ExpiresAt.IsZero() || !time.Now().After(v.ExpiresAt)) &&
+				isShareResourceAuthorized(v.Resources, rtp, rid) {
+				return &pkgapp.ShareEntity{
+					SID:       v.ID,
+					UID:       v.UID,
+					Resources: v.Resources,
+					ExpiresAt: v.ExpiresAt,
+				}, true
+			}
+		case *pkgapp.ShareEntity:
+			if v != nil && (v.ExpiresAt.IsZero() || !time.Now().After(v.ExpiresAt)) &&
+				isShareResourceAuthorized(v.Resources, rtp, rid) {
+				return v, true
+			}
+		}
+	}
+
+	if raw := ctx.Value(ContextKeyShareEntity); raw != nil {
+		if entity, ok := raw.(*pkgapp.ShareEntity); ok && entity != nil {
+			if (entity.ExpiresAt.IsZero() || !time.Now().After(entity.ExpiresAt)) &&
+				isShareResourceAuthorized(entity.Resources, rtp, rid) {
+				return entity, true
+			}
+		}
+	}
+
+	return nil, false
+}
+
+// generateShareToken issues a share token whose encoded expiry matches expiresAt (0 for permanent shares, Issue #434).
+func (s *shareService) generateShareToken(shareID int64, uid int64, resources map[string][]string, expiresAt time.Time) (string, error) {
+	if tm, ok := s.tokenManager.(pkgapp.TokenManagerWithExpiry); ok {
+		return tm.ShareGenerateWithExpiry(shareID, uid, resources, expiresAt)
+	}
+	return s.tokenManager.ShareGenerate(shareID, uid, resources)
+}
+
 // ShareGenerate generates and stores share token
 // ShareGenerate 生成并存储分享 Token
 func (s *shareService) ShareGenerate(ctx context.Context, uid int64, vaultName string, path string, pathHash string, password string, expireAt int64) (*dto.ShareCreateResponse, error) {
+	if err := checkVaultAccess(ctx, vaultName); err != nil {
+		return nil, err
+	}
+
 	// 1. Get VaultID
 	// 1. 获取 VaultID
 	vault, err := s.vaultRepo.GetByName(ctx, vaultName, uid)
@@ -278,9 +370,9 @@ func (s *shareService) ShareGenerate(ctx context.Context, uid int64, vaultName s
 		return nil, err
 	}
 
-	// 4. Generate Token (using underlying SID encryption scheme)
-	// 4. 生成 Token (使用底层 SID 加密方案)
-	token, err := s.tokenManager.ShareGenerate(share.ID, uid, resolvedResources)
+	// 4. Generate Token (using underlying SID encryption scheme with explicit expiresAt, Issue #434)
+	// 4. 生成 Token (使用底层 SID 加密方案，透传 expiresAt 以支持永久分享与自定义有效期，Issue #434)
+	token, err := s.generateShareToken(share.ID, uid, resolvedResources, expiresAt)
 	if err != nil {
 		return nil, err
 	}
@@ -359,26 +451,16 @@ func (s *shareService) VerifyShare(ctx context.Context, token string, rid string
 
 	entity.Resources = share.Resources
 
-	ids, ok := share.Resources[rtp]
-	if !ok {
-		return nil, domain.ErrShareCancelled // Match type mismatch // 资源类型不匹配
+	if !isShareResourceAuthorized(share.Resources, rtp, rid) {
+		return nil, domain.ErrShareCancelled // Resource type mismatch or not authorized // 资源类型不匹配或未授权
 	}
 
-	authorized := false
-	for _, id := range ids {
-		if id == rid {
-			authorized = true
-			break
-		}
+	// Only count views when accessing the share's primary resource; embedded attachments
+	// loaded while rendering a shared note should not inflate the note's view count.
+	// 仅在访问分享主资源时累加浏览次数；渲染分享笔记时加载的嵌入附件不重复计数。
+	if share.ResType == rtp && strconv.FormatInt(share.ResID, 10) == rid {
+		s.RecordView(share.UID, share.ID)
 	}
-
-	if !authorized {
-		return nil, domain.ErrShareCancelled // Resource not authorized // 资源未授权
-	}
-
-	// In-memory record access statistics (delayed 5 minutes update)
-	// 内存记录访问统计 (延迟 5 分钟更新)
-	s.RecordView(share.UID, share.ID)
 
 	return entity, nil
 }
@@ -444,6 +526,10 @@ func (s *shareService) StopShare(ctx context.Context, uid int64, id int64) error
 // UpdateSharePassword updates password and expiration time for a share
 // UpdateSharePassword 更新分享的密码与过期时间
 func (s *shareService) UpdateSharePassword(ctx context.Context, uid int64, vaultName string, path string, pathHash string, password string, expireAt int64) error {
+	if err := checkVaultAccess(ctx, vaultName); err != nil {
+		return err
+	}
+
 	// 1. Get VaultID
 	vault, err := s.vaultRepo.GetByName(ctx, vaultName, uid)
 	if err != nil {
@@ -486,21 +572,45 @@ func (s *shareService) UpdateSharePassword(ctx context.Context, uid int64, vault
 // ListShares lists all shares of a user with sorting, pagination and fills in resource titles
 // ListShares 列出用户的所有分享，支持排序、分页，并填充资源标题
 func (s *shareService) ListShares(ctx context.Context, uid int64, sortBy string, sortOrder string, pager *pkgapp.Pager) ([]*dto.ShareListItem, int, error) {
-	// 1. 获取总数
-	count64, err := s.repo.CountByUID(ctx, uid)
-	if err != nil {
-		return nil, 0, err
-	}
-	count := int(count64)
+	allowedVaults := AllowedVaultsFromContext(ctx)
 
-	if count == 0 {
-		return []*dto.ShareListItem{}, 0, nil
-	}
+	var shares []*domain.UserShare
+	var count int
+	var err error
 
-	// 2. 获取分页数据
-	shares, err := s.repo.ListByUID(ctx, uid, sortBy, sortOrder, pkgapp.GetPageOffset(pager.Page, pager.PageSize), pager.PageSize)
-	if err != nil {
-		return nil, 0, err
+	if allowedVaults != "" {
+		// When token is restricted to specific vaults (Issue #458), fetch all active shares first,
+		// filter by allowed vaults, and then compute accurate total and page slice.
+		// 当令牌受限于指定仓库时（Issue #458），先查出全部有效分享并按允许仓库过滤，再精确计算总数与分页切片。
+		shares, err = s.repo.ListByUID(ctx, uid, sortBy, sortOrder, 0, 0)
+		if err != nil {
+			return nil, 0, err
+		}
+		if len(shares) == 0 {
+			return []*dto.ShareListItem{}, 0, nil
+		}
+	} else {
+		// 1. 获取总数
+		count64, err := s.repo.CountByUID(ctx, uid)
+		if err != nil {
+			return nil, 0, err
+		}
+		count = int(count64)
+
+		if count == 0 {
+			return []*dto.ShareListItem{}, 0, nil
+		}
+
+		// 2. 获取分页数据
+		offset, pageSize := 0, 0
+		if pager != nil {
+			offset = pkgapp.GetPageOffset(pager.Page, pager.PageSize)
+			pageSize = pager.PageSize
+		}
+		shares, err = s.repo.ListByUID(ctx, uid, sortBy, sortOrder, offset, pageSize)
+		if err != nil {
+			return nil, 0, err
+		}
 	}
 
 	items := make([]*dto.ShareListItem, 0, len(shares))
@@ -517,13 +627,15 @@ func (s *shareService) ListShares(ctx context.Context, uid int64, sortBy string,
 		}
 	}
 
-	// Batch query notes and build id→note map
-	// 批量查询 notes，建立 id→note 映射
+	// Batch query notes metadata (avoid reading disk content.txt) and build id→note map
+	// 批量查询 notes 元数据，建立 id→note 映射
 	noteMap := make(map[int64]*domain.Note)
 	if len(noteIDs) > 0 {
-		notes, err := s.noteRepo.ListByIDs(ctx, noteIDs, uid)
+		notes, err := s.noteRepo.ListByIDsMeta(ctx, noteIDs, uid)
 		if err != nil {
-			s.logger.Warn("ListShares: batch query notes failed", zap.Error(err))
+			if s.logger != nil {
+				s.logger.Warn("ListShares: batch query notes failed", zap.Error(err))
+			}
 		} else {
 			for _, n := range notes {
 				noteMap[n.ID] = n
@@ -535,7 +647,9 @@ func (s *shareService) ListShares(ctx context.Context, uid int64, sortBy string,
 	if len(fileIDs) > 0 {
 		files, err := s.fileRepo.ListByIDs(ctx, fileIDs, uid)
 		if err != nil {
-			s.logger.Warn("ListShares: batch query files failed", zap.Error(err))
+			if s.logger != nil {
+				s.logger.Warn("ListShares: batch query files failed", zap.Error(err))
+			}
 		} else {
 			for _, f := range files {
 				fileMap[f.ID] = f
@@ -546,6 +660,21 @@ func (s *shareService) ListShares(ctx context.Context, uid int64, sortBy string,
 	// Query vault names on demand with local cache (vault count is always small)
 	// 查询 vault 名称（vault 数量极少，按需缓存）
 	vaultNameCache := make(map[int64]string)
+	resolveVaultName := func(vaultID int64) string {
+		if vaultID <= 0 {
+			return ""
+		}
+		if name, ok := vaultNameCache[vaultID]; ok {
+			return name
+		}
+		if s.vaultRepo != nil {
+			if v, err := s.vaultRepo.GetByID(ctx, vaultID, uid); err == nil && v != nil {
+				vaultNameCache[vaultID] = v.Name
+				return v.Name
+			}
+		}
+		return ""
+	}
 
 	for _, share := range shares {
 		item := &dto.ShareListItem{
@@ -562,34 +691,51 @@ func (s *shareService) ListShares(ctx context.Context, uid int64, sortBy string,
 			IsPassword:   share.Password != "",
 		}
 
-		// Generate Token and concatenate URL /ResID/token
-		// 生成 Token 并拼接 URL /ResID/token
-		token, err := s.tokenManager.ShareGenerate(share.ID, uid, share.Resources)
-		if err == nil {
-			item.URL = "/share/" + strconv.FormatInt(share.ResID, 10) + "/" + token
-		}
-
-		// Fill title from preloaded maps, no extra DB queries
-		// 从预加载的 map 中回填标题，无额外查询
+		// Fill title and vault name from preloaded maps, no extra DB queries
+		// 从预加载的 map 中回填标题与仓库名，无额外查询
 		switch share.ResType {
 		case "note":
 			if note, ok := noteMap[share.ResID]; ok && note.Action != domain.NoteActionDelete {
 				item.Title = strings.TrimSuffix(filepath.Base(note.Path), ".md")
 				item.NotePath = note.Path
-				if name, ok := vaultNameCache[note.VaultID]; ok {
-					item.VaultName = name
-				} else if v, err := s.vaultRepo.GetByID(ctx, note.VaultID, uid); err == nil && v != nil {
-					vaultNameCache[note.VaultID] = v.Name
-					item.VaultName = v.Name
-				}
+				item.VaultName = resolveVaultName(note.VaultID)
 			}
 		case "file":
 			if file, ok := fileMap[share.ResID]; ok {
 				item.Title = filepath.Base(file.Path)
+				item.VaultName = resolveVaultName(file.VaultID)
 			}
 		}
 
+		// Enforce allowedVaults filter when token is restricted (Issue #458)
+		// 令牌受限时仅返回属于允许 Vault 的分享记录
+		if allowedVaults != "" && !util.VerifyVaultAccess(allowedVaults, item.VaultName) {
+			continue
+		}
+
+		// Generate Token with explicit expiresAt and concatenate URL /share/ResID/token (Issue #434)
+		// 使用显式 expiresAt 生成 Token 并拼接 URL /share/ResID/token
+		token, err := s.generateShareToken(share.ID, uid, share.Resources, share.ExpiresAt)
+		if err == nil {
+			item.URL = "/share/" + strconv.FormatInt(share.ResID, 10) + "/" + token
+		}
+
 		items = append(items, item)
+	}
+
+	if allowedVaults != "" {
+		count = len(items)
+		if pager != nil && pager.PageSize > 0 {
+			offset := pkgapp.GetPageOffset(pager.Page, pager.PageSize)
+			if offset >= count {
+				return []*dto.ShareListItem{}, count, nil
+			}
+			end := offset + pager.PageSize
+			if end > count {
+				end = count
+			}
+			items = items[offset:end]
+		}
 	}
 
 	return items, count, nil
@@ -598,6 +744,9 @@ func (s *shareService) ListShares(ctx context.Context, uid int64, sortBy string,
 // GetShareByPath retrieves share info by path
 // GetShareByPath 根据路径获取分享信息
 func (s *shareService) GetShareByPath(ctx context.Context, uid int64, vaultName string, pathHash string) (*domain.UserShare, error) {
+	if err := checkVaultAccess(ctx, vaultName); err != nil {
+		return nil, err
+	}
 	vault, err := s.vaultRepo.GetByName(ctx, vaultName, uid)
 	if err != nil {
 		return nil, err
@@ -636,6 +785,10 @@ func (s *shareService) GetShareByPath(ctx context.Context, uid int64, vaultName 
 // CreateShortLink generates a short link for a share record
 // CreateShortLink 为分享记录生成短链
 func (s *shareService) CreateShortLink(ctx context.Context, uid int64, vaultName string, path string, pathHash string, baseURL string, longURL string, isForce bool) (string, error) {
+	if err := checkVaultAccess(ctx, vaultName); err != nil {
+		return "", err
+	}
+
 	// Find vault first to get ID
 	vault, err := s.vaultRepo.GetByName(ctx, vaultName, uid)
 	if err != nil {
@@ -672,7 +825,7 @@ func (s *shareService) CreateShortLink(ctx context.Context, uid int64, vaultName
 	// Use client-provided URL if available; otherwise fall back to generating one
 	// 优先使用客户端传入的完整分享 URL，避免因重新生成 token 导致 URL 不一致
 	if longURL == "" {
-		token, err := s.tokenManager.ShareGenerate(share.ID, uid, share.Resources)
+		token, err := s.generateShareToken(share.ID, uid, share.Resources, share.ExpiresAt)
 		if err != nil {
 			return "", err
 		}
@@ -720,6 +873,9 @@ func (s *shareService) StopShareByPath(ctx context.Context, uid int64, vaultName
 // GetActiveNotePathsByVault returns active shared note paths for a vault
 // GetActiveNotePathsByVault 返回指定 vault 下所有有效分享的笔记路径（两步查询，避免跨库 JOIN）
 func (s *shareService) GetActiveNotePathsByVault(ctx context.Context, uid int64, vaultName string) ([]string, error) {
+	if err := checkVaultAccess(ctx, vaultName); err != nil {
+		return nil, err
+	}
 	vault, err := s.vaultRepo.GetByName(ctx, vaultName, uid)
 	if err != nil {
 		return nil, err
@@ -755,18 +911,25 @@ func (s *shareService) GetActiveNotePathsByVault(ctx context.Context, uid int64,
 // GetSharedNote 获取分享的单条笔记详情
 func (s *shareService) GetSharedNote(ctx context.Context, shareToken string, noteID int64, password string) (*dto.NoteDTO, error) {
 	ridStr := strconv.FormatInt(noteID, 10)
-	shareEntity, err := s.VerifyShare(ctx, shareToken, ridStr, "note", password)
-	if err != nil {
-		if cObj, ok := err.(*code.Code); ok {
-			return nil, cObj
+	shareEntity, ok := verifiedShareEntityFromContext(ctx, ridStr, "note")
+	if !ok {
+		var err error
+		shareEntity, err = s.VerifyShare(ctx, shareToken, ridStr, "note", password)
+		if err != nil {
+			if cObj, ok := err.(*code.Code); ok {
+				return nil, cObj
+			}
+			return nil, code.ErrorInvalidAuthToken.WithDetails(err.Error())
 		}
-		return nil, code.ErrorInvalidAuthToken.WithDetails(err.Error())
 	}
 
 	// Retrieve note directly via ID (using resource owner's UID)
 	// 直接通过 ID 获取笔记 (使用资源所有者的 UID)
 	note, err := s.noteRepo.GetByID(ctx, noteID, shareEntity.UID)
 	if err != nil {
+		return nil, code.ErrorNoteNotFound
+	}
+	if note == nil || note.Action == domain.NoteActionDelete {
 		return nil, code.ErrorNoteNotFound
 	}
 
@@ -831,14 +994,16 @@ func (s *shareService) GetSharedNote(ctx context.Context, shareToken string, not
 		}
 
 		apiUrl := buildSharedFileAPIURL(file.ID, shareToken, password)
-		lowerPath := strings.ToLower(file.Path)
-		ext := filepath.Ext(lowerPath)
+		escapedURL := html.EscapeString(apiUrl)
+		escapedRawPath := html.EscapeString(rawPath)
 
-		isImage := strings.Contains(".png.jpg.jpeg.gif.svg.webp.bmp", ext) && ext != ""
-		isVideo := strings.Contains(".mp4.webm.ogg.mov", ext) && ext != ""
-		isAudio := strings.Contains(".mp3.wav.ogg.m4a.flac", ext) && ext != ""
+		mediaPath := file.Path
+		if mediaPath == "" {
+			mediaPath = rawPath
+		}
 
-		if isImage {
+		switch detectMediaKindByExt(mediaPath) {
+		case "image":
 			width := ""
 			height := ""
 			if options != "" {
@@ -851,13 +1016,13 @@ func (s *shareService) GetSharedNote(ctx context.Context, shareToken string, not
 					height = ` height="` + sizeMatch[2] + `"`
 				}
 			}
-			return `<img src="` + apiUrl + `" alt="` + rawPath + `"` + width + height + ` />`
-		} else if isVideo {
-			return `<video src="` + apiUrl + `" controls style="max-width:100%"></video>`
-		} else if isAudio {
-			return `<audio src="` + apiUrl + `" controls></audio>`
-		} else {
-			return `<a href="` + apiUrl + `" target="_blank">📎 ` + rawPath + `</a>`
+			return `<img src="` + escapedURL + `" alt="` + escapedRawPath + `"` + width + height + ` />`
+		case "video":
+			return `<video src="` + escapedURL + `" controls style="max-width:100%"></video>`
+		case "audio":
+			return `<audio src="` + escapedURL + `" controls></audio>`
+		default:
+			return `<a href="` + escapedURL + `" target="_blank">📎 ` + escapedRawPath + `</a>`
 		}
 	})
 	newContent = rewriteMarkdownImageLinks(newContent, fileRefs, shareToken, password)
@@ -914,7 +1079,14 @@ func (s *shareService) resolveSharedFileReference(ctx context.Context, uid int64
 		}
 	}
 
-	normalizedRef := normalizeShareVaultPath(ref)
+	// Decode percent-encoded characters (e.g. %20) before falling back to GetByPathLike (Issue #501)
+	// 进入 GetByPathLike 回退查找前先解码百分号编码（如 %20），修复子目录附件查找失败（Issue #501）
+	unescapedRef := ref
+	if decoded, err := url.PathUnescape(ref); err == nil && decoded != "" {
+		unescapedRef = decoded
+	}
+
+	normalizedRef := normalizeShareVaultPath(unescapedRef)
 	if normalizedRef != "" && !strings.Contains(normalizedRef, "/") {
 		file, err := s.fileRepo.GetByPathLike(ctx, normalizedRef, vaultID, uid)
 		if err == nil && file != nil && file.Action != domain.FileActionDelete {
@@ -1092,36 +1264,41 @@ func rewriteMarkdownImageLinks(content string, fileRefs map[string]*domain.File,
 		}
 
 		apiURL := buildSharedFileAPIURL(file.ID, shareToken, password)
+		escapedURL := html.EscapeString(apiURL)
 		alt := submatches[1]
 
-		// Dispatch by file extension so that markdown image syntax pointing
-		// at a video or audio file (e.g. `![alt](clip.mp4)`) is rendered as
-		// a proper <video>/<audio> HTML element in the share view, instead
-		// of a broken <img>. This mirrors the wiki-style ![[]] dispatch
-		// already done in the attachment rewriter above, and is the server-
-		// side counterpart of the webgui's rewriteMarkdownImageLinks media
-		// dispatch.
-		// 按文件扩展名分发：让 Markdown 图片语法指向视频/音频的引用
-		// （如 `![alt](clip.mp4)`）在分享视图中渲染为 <video>/<audio> HTML，
-		// 而不是坏掉的 <img>。与上面 wiki 风格 ![[]] 附件重写器的分发逻辑
-		// 一致，也是 webgui 端 rewriteMarkdownImageLinks 媒体分发的服务端
-		// 对应物。
-		switch detectMediaKindByExt(file.Path) {
+		mediaPath := file.Path
+		if mediaPath == "" {
+			mediaPath = target
+		}
+
+		// Dispatch by file extension so that markdown embed syntax pointing at
+		// video, audio, or non-media attachments (e.g. PDF/ZIP, Issue #501) renders
+		// consistently with wiki-style ![[]] syntax instead of a broken <img>.
+		// 按文件扩展名分发：让 Markdown 嵌入语法指向视频、音频或非媒体附件（如 PDF/ZIP，Issue #501）时
+		// 与 Wiki 语法 ![[]] 保持一致，避免渲染为损坏的 <img>。
+		switch detectMediaKindByExt(mediaPath) {
+		case "image":
+			replacementTarget := apiURL
+			rawTarget := submatches[2][start:end]
+			if strings.HasPrefix(rawTarget, "<") && strings.HasSuffix(rawTarget, ">") {
+				replacementTarget = "<" + replacementTarget + ">"
+			}
+			return "![" + alt + "](" + submatches[2][:start] + replacementTarget + submatches[2][end:] + ")"
 		case "video":
-			return `<video src="` + apiURL + `" controls style="max-width:100%"></video>`
+			return `<video src="` + escapedURL + `" controls style="max-width:100%"></video>`
 		case "audio":
-			return `<audio src="` + apiURL + `" controls></audio>`
+			return `<audio src="` + escapedURL + `" controls></audio>`
+		default:
+			label := strings.TrimSpace(alt)
+			if label == "" {
+				label = strings.TrimSpace(target)
+				if decoded, err := url.PathUnescape(label); err == nil && decoded != "" {
+					label = decoded
+				}
+			}
+			return `<a href="` + escapedURL + `" target="_blank">📎 ` + html.EscapeString(label) + `</a>`
 		}
-
-		// Image (default) — preserve the original markdown image form, only
-		// substituting the URL.
-		replacementTarget := apiURL
-		rawTarget := submatches[2][start:end]
-		if strings.HasPrefix(rawTarget, "<") && strings.HasSuffix(rawTarget, ">") {
-			replacementTarget = "<" + replacementTarget + ">"
-		}
-
-		return "![" + alt + "](" + submatches[2][:start] + replacementTarget + submatches[2][end:] + ")"
 	})
 }
 
@@ -1137,7 +1314,7 @@ func rewriteHTMLImageSources(content string, fileRefs map[string]*domain.File, s
 			return match
 		}
 
-		return "<img" + submatches[1] + "src=" + submatches[2] + buildSharedFileAPIURL(file.ID, shareToken, password) + submatches[2] + submatches[4] + ">"
+		return "<img" + submatches[1] + "src=" + submatches[2] + html.EscapeString(buildSharedFileAPIURL(file.ID, shareToken, password)) + submatches[2] + submatches[4] + ">"
 	})
 }
 
@@ -1173,16 +1350,18 @@ func rewriteHTMLMediaSources(content string, re *regexp.Regexp, tagName string, 
 			return match
 		}
 
-		return "<" + tagName + submatches[1] + "src=" + submatches[2] + buildSharedFileAPIURL(file.ID, shareToken, password) + submatches[2] + submatches[4] + ">"
+		return "<" + tagName + submatches[1] + "src=" + submatches[2] + html.EscapeString(buildSharedFileAPIURL(file.ID, shareToken, password)) + submatches[2] + submatches[4] + ">"
 	})
 }
 
 func buildSharedFileAPIURL(fileID int64, shareToken string, password string) string {
-	apiURL := "/api/share/file?id=" + strconv.FormatInt(fileID, 10) + "&share_token=" + shareToken
+	q := url.Values{}
+	q.Set("id", strconv.FormatInt(fileID, 10))
+	q.Set("share_token", shareToken)
 	if password != "" {
-		apiURL += "&password=" + password
+		q.Set("password", password)
 	}
-	return apiURL
+	return "/api/share/file?" + q.Encode()
 }
 
 func mergeShareFileResources(resources map[string][]string, fileRefs map[string]*domain.File) (map[string][]string, bool) {
@@ -1317,12 +1496,15 @@ func isLocalSharePath(ref string) bool {
 // GetSharedFile 获取分享的文件内容
 func (s *shareService) GetSharedFile(ctx context.Context, shareToken string, fileID int64, password string) (content []byte, contentType string, mtime int64, etag string, fileName string, err error) {
 	ridStr := strconv.FormatInt(fileID, 10)
-	shareEntity, err := s.VerifyShare(ctx, shareToken, ridStr, "file", password)
-	if err != nil {
-		if cObj, ok := err.(*code.Code); ok {
-			return nil, "", 0, "", "", cObj
+	shareEntity, ok := verifiedShareEntityFromContext(ctx, ridStr, "file")
+	if !ok {
+		shareEntity, err = s.VerifyShare(ctx, shareToken, ridStr, "file", password)
+		if err != nil {
+			if cObj, ok := err.(*code.Code); ok {
+				return nil, "", 0, "", "", cObj
+			}
+			return nil, "", 0, "", "", code.ErrorInvalidAuthToken.WithDetails(err.Error())
 		}
-		return nil, "", 0, "", "", code.ErrorInvalidAuthToken.WithDetails(err.Error())
 	}
 
 	// 1. Get resource owner's UID
@@ -1369,12 +1551,15 @@ func (s *shareService) GetSharedFile(ctx context.Context, shareToken string, fil
 // GetSharedFileInfo 获取分享文件的元数据和路径，用于零拷贝下载
 func (s *shareService) GetSharedFileInfo(ctx context.Context, shareToken string, fileID int64, password string) (savePath string, contentType string, mtime int64, etag string, fileName string, err error) {
 	ridStr := strconv.FormatInt(fileID, 10)
-	shareEntity, err := s.VerifyShare(ctx, shareToken, ridStr, "file", password)
-	if err != nil {
-		if cObj, ok := err.(*code.Code); ok {
-			return "", "", 0, "", "", cObj
+	shareEntity, ok := verifiedShareEntityFromContext(ctx, ridStr, "file")
+	if !ok {
+		shareEntity, err = s.VerifyShare(ctx, shareToken, ridStr, "file", password)
+		if err != nil {
+			if cObj, ok := err.(*code.Code); ok {
+				return "", "", 0, "", "", cObj
+			}
+			return "", "", 0, "", "", code.ErrorInvalidAuthToken.WithDetails(err.Error())
 		}
-		return "", "", 0, "", "", code.ErrorInvalidAuthToken.WithDetails(err.Error())
 	}
 
 	// 1. Get resource owner's UID

@@ -15,6 +15,15 @@ import (
 	"github.com/haierkeys/fast-note-sync-service/pkg/errors"
 )
 
+var defaultHTTPClient = &http.Client{Timeout: 30 * time.Second}
+
+func (w *WebDAV) getHTTPClient() *http.Client {
+	if w.httpClient != nil {
+		return w.httpClient
+	}
+	return defaultHTTPClient
+}
+
 func (w *WebDAV) setModifiedTime(pathKey string, modTime time.Time) error {
 	u, err := url.Parse(w.Config.Endpoint)
 	if err != nil {
@@ -37,12 +46,14 @@ func (w *WebDAV) setModifiedTime(pathKey string, modTime time.Time) error {
 	req.SetBasicAuth(w.Config.User, w.Config.Password)
 	req.Header.Set("Content-Type", "application/xml")
 
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := w.getHTTPClient().Do(req)
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}()
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return nil
@@ -54,23 +65,34 @@ func (w *WebDAV) setModifiedTime(pathKey string, modTime time.Time) error {
 	return nil
 }
 
-// SendFile upload local file to WebDAV server
-// SendFile 将本地文件上传到 WebDAV 服务器。
+// SendFile streams a file to the WebDAV server without loading the full file into memory.
+// If the initial upload fails (e.g. missing parent directory) and file implements io.Seeker,
+// it rewinds to the original offset, ensures the parent directory exists, and retries.
+// SendFile 将本地文件流式上传到 WebDAV 服务器；仅在支持 io.Seeker 时于目录缺失错误后回退重试。
 func (w *WebDAV) SendFile(fileKey string, file io.Reader, itype string, modTime time.Time) (string, error) {
-
 	fileKey = path.Join("/", w.Config.CustomPath, fileKey)
 
-	content, err := io.ReadAll(file)
-	if err != nil {
-		return "", errors.Wrap(err, "webdav")
+	var (
+		seeker      io.Seeker
+		startOffset int64
+		canSeek     bool
+	)
+	if s, ok := file.(io.Seeker); ok {
+		if pos, seekErr := s.Seek(0, io.SeekCurrent); seekErr == nil {
+			seeker = s
+			startOffset = pos
+			canSeek = true
+		}
 	}
 
-	err = w.Client.Write(fileKey, content, os.ModePerm)
-	if err != nil {
+	err := w.Client.WriteStream(fileKey, file, os.ModePerm)
+	if err != nil && canSeek {
 		dir := path.Dir(fileKey)
 		if dir != "/" && dir != "." && dir != "" {
-			_ = w.Client.MkdirAll(dir, 0755)
-			err = w.Client.Write(fileKey, content, os.ModePerm)
+			if _, rewindErr := seeker.Seek(startOffset, io.SeekStart); rewindErr == nil {
+				_ = w.Client.MkdirAll(dir, 0755)
+				err = w.Client.WriteStream(fileKey, file, os.ModePerm)
+			}
 		}
 	}
 
@@ -88,7 +110,6 @@ func (w *WebDAV) SendFile(fileKey string, file io.Reader, itype string, modTime 
 // SendContent upload binary content to WebDAV server
 // SendContent 将二进制内容上传到 WebDAV 服务器。
 func (w *WebDAV) SendContent(fileKey string, content []byte, modTime time.Time) (string, error) {
-
 	fileKey = path.Join("/", w.Config.CustomPath, fileKey)
 
 	err := w.Client.Write(fileKey, content, os.ModePerm)

@@ -2,8 +2,10 @@ package diff
 
 import (
 	"fmt"
+	"runtime"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/leanovate/gopter"
 	"github.com/leanovate/gopter/gen"
@@ -279,4 +281,191 @@ func TestRangesOverlap(t *testing.T) {
 // 辅助函数
 func newDMP() *diffmatchpatch.DiffMatchPatch {
 	return diffmatchpatch.New()
+}
+
+// Regression test: multiple non-contiguous edits on the same line where the last edit matches
+// previously caused later lineChange entries to overwrite earlier ones, missing the conflict.
+func TestMergeTexts_SameLineMultipleEditsConflict(t *testing.T) {
+	tests := []struct {
+		name         string
+		base         string
+		pc1          string
+		pc2          string
+		wantConflict bool
+	}{
+		{
+			name:         "two edits on same line - first differs, second identical",
+			base:         "alpha middle unchanged text omega",
+			pc1:          "ALPHA middle unchanged text OMEGA",
+			pc2:          "beta middle unchanged text OMEGA",
+			wantConflict: true,
+		},
+		{
+			name:         "same replacement text at different positions on same line",
+			base:         "token middle unchanged text token",
+			pc1:          "REPLACED middle unchanged text token",
+			pc2:          "token middle unchanged text REPLACED",
+			wantConflict: true,
+		},
+		{
+			name:         "one side makes two edits on same line, other side makes only second edit",
+			base:         "alpha middle unchanged text omega",
+			pc1:          "ALPHA middle unchanged text OMEGA",
+			pc2:          "alpha middle unchanged text OMEGA",
+			wantConflict: true,
+		},
+		{
+			name:         "two edits on same line identical on both sides plus separate line edit",
+			base:         "alpha middle omega\nline2\nline3",
+			pc1:          "ALPHA middle OMEGA\nline2-pc1\nline3",
+			pc2:          "ALPHA middle OMEGA\nline2\nline3-pc2",
+			wantConflict: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			res, err := MergeTexts(tt.base, tt.pc1, tt.pc2, true)
+			if err != nil {
+				t.Fatalf("MergeTexts() unexpected error = %v", err)
+			}
+			if res.HasConflict != tt.wantConflict {
+				t.Errorf("HasConflict = %v, want %v (info=%q, content=%q)", res.HasConflict, tt.wantConflict, res.ConflictInfo, res.Content)
+			}
+		})
+	}
+}
+
+func TestMergeTexts_ShortSeparatingLine(t *testing.T) {
+	for _, tc := range []struct{ base, pc1, pc2, want string }{
+		{"0123456789\na\nxy", "0123456789\na\nXY", "XXXXXXXXXX\na\nxy", "XXXXXXXXXX\na\nXY"},
+		{"0123456789\na\nx", "0123456789\na\nX", "XXXXXXXXXX\na\nx", "XXXXXXXXXX\na\nX"},
+	} {
+		for _, pc1First := range []bool{true, false} {
+			got, err := MergeTexts(tc.base, tc.pc1, tc.pc2, pc1First)
+			if err != nil || got.HasConflict || got.Content != tc.want {
+				t.Errorf("pc1First=%v: got %+v, err=%v, want %q without conflict", pc1First, got, err, tc.want)
+			}
+		}
+	}
+}
+
+func TestPatchTextSafe_BoundaryRoundTrip(t *testing.T) {
+	for _, tc := range []struct{ name, from, to string }{
+		{"append ASCII", "hello", "hello world"},
+		{"append UTF-8", "中文", "中文笔记📝"},
+		{"truncate", "中文笔记📝", "中文"},
+		{"prepend", "world", "hello world"},
+		{"remove prefix", "你好🌙", "🌙"},
+		{"empty source", "", "你好"},
+		{"empty destination", "hello", ""},
+		{"shared rune prefix", "a😀b", "a😁b"},
+		{"shared rune suffix", "字一b", "字亀b"},
+		{"escaped characters", "100% + C++\r\n", "50% + C++\r\n%2B+\r\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dmp := newDMP()
+			patches, err := dmp.PatchFromText(PatchTextSafe(tc.from, tc.to))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, results := dmp.PatchApply(patches, tc.from)
+			for i, ok := range results {
+				if !ok {
+					t.Errorf("patch %d failed to apply", i)
+				}
+			}
+			if got != tc.to {
+				t.Errorf("got %q, want %q", got, tc.to)
+			}
+		})
+	}
+}
+
+func TestPatchTextSafeAndMakePatchesSafe_LargeNoteRoundTripAndMemory(t *testing.T) {
+	// Build a ~1.5MB note with ~20,000 lines including UTF-8, %, +, punctuation
+	const numLines = 20000
+	var b1, b2 strings.Builder
+	b1.Grow(1600 * 1024)
+	b2.Grow(1600 * 1024)
+
+	for i := 0; i < numLines; i++ {
+		line := fmt.Sprintf("Line %05d: 中文笔记内容 100%% + C++ padding text to reach ~75 bytes per line!\n", i)
+		b1.WriteString(line)
+		switch {
+		case i%100 == 10:
+			// Modify line (200 scattered modifications)
+			b2.WriteString(fmt.Sprintf("Line %05d: MODIFIED 中文内容 50%% + Go updated text for patch round-trip!\n", i))
+		case i%100 == 50:
+			// Delete line (200 scattered deletions)
+		case i%100 == 75:
+			// Keep line and insert an extra line (200 scattered insertions)
+			b2.WriteString(line)
+			b2.WriteString(fmt.Sprintf("Inserted after %05d: 新插入行 + 100%% ok\n", i))
+		default:
+			b2.WriteString(line)
+		}
+	}
+
+	text1 := b1.String()
+	text2 := b2.String()
+	if len(text1) < 1500*1024 {
+		t.Fatalf("expected text1 >= 1.5MB, got %d bytes", len(text1))
+	}
+
+	runtime.GC()
+	var before runtime.MemStats
+	runtime.ReadMemStats(&before)
+
+	patchText := PatchTextSafe(text1, text2)
+
+	var after runtime.MemStats
+	runtime.ReadMemStats(&after)
+
+	if patchText == "" {
+		t.Fatal("expected non-empty patchText")
+	}
+	if !utf8.ValidString(patchText) {
+		t.Fatal("patchText must be valid UTF-8")
+	}
+
+	// Verify PatchFromText + PatchApply reproduces text2 exactly
+	dmp := diffmatchpatch.New()
+	patches, err := dmp.PatchFromText(patchText)
+	if err != nil {
+		t.Fatalf("PatchFromText failed: %v", err)
+	}
+	if len(patches) == 0 {
+		t.Fatal("expected non-empty parsed patches")
+	}
+
+	applied, results := dmp.PatchApply(patches, text1)
+	for i, ok := range results {
+		if !ok {
+			t.Fatalf("patch %d failed to apply", i)
+		}
+	}
+	if applied != text2 {
+		t.Fatalf("applied text mismatch: got len %d, want len %d", len(applied), len(text2))
+	}
+
+	// Verify MakePatchesSafe also round-trips cleanly
+	safePatches := MakePatchesSafe(text1, text2)
+	applied2, results2 := dmp.PatchApply(safePatches, text1)
+	for i, ok := range results2 {
+		if !ok {
+			t.Fatalf("MakePatchesSafe patch %d failed to apply", i)
+		}
+	}
+	if applied2 != text2 {
+		t.Fatalf("MakePatchesSafe applied text mismatch: got len %d, want len %d", len(applied2), len(text2))
+	}
+
+	// Old go-diff PatchMake on 600 hunks of 1.5MB allocated ~900MB+ of postpatchText copies.
+	// Safe builder should allocate far less (generous ceiling of 150MB to accommodate -race overhead).
+	allocDelta := after.TotalAlloc - before.TotalAlloc
+	const maxAllowedAlloc = 150 * 1024 * 1024
+	if allocDelta > maxAllowedAlloc {
+		t.Errorf("PatchTextSafe allocated too much memory: %d MB (limit %d MB)", allocDelta/(1024*1024), maxAllowedAlloc/(1024*1024))
+	}
 }

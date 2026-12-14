@@ -3,6 +3,7 @@ package local_fs
 import (
 	"bytes"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -110,5 +111,44 @@ func TestLocalFS_SendContent(t *testing.T) {
 		if diff < -time.Second || diff > time.Second {
 			t.Errorf("ModTime mismatch: expected %v, got %v (diff %v)", modTime, fileInfo.ModTime(), diff)
 		}
+	}
+}
+
+func TestLocalFS_CheckSaveCreatesNonExistentNestedDirectory(t *testing.T) {
+	baseDir := t.TempDir()
+	nonExistentSave := filepath.Join(baseDir, "nested", "storage", "root")
+
+	client, err := NewClient(&Config{
+		SavePath:   nonExistentSave,
+		CustomPath: "vault-a/sub",
+	})
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+
+	if err := client.CheckSave(); err != nil {
+		t.Fatalf("CheckSave failed on non-existent directory: %v", err)
+	}
+
+	expectedDir := filepath.Join(nonExistentSave, "vault-a", "sub")
+	info, err := os.Stat(expectedDir)
+	if err != nil {
+		t.Fatalf("expected CheckSave to create directory %s, got err: %v", expectedDir, err)
+	}
+	if !info.IsDir() {
+		t.Fatalf("expected %s to be a directory", expectedDir)
+	}
+
+	// SendFile into a freshly created directory tree
+	savedPath, err := client.SendFile("a/b/note.md", strings.NewReader("auto-created"), "text/markdown", time.Time{})
+	if err != nil {
+		t.Fatalf("SendFile failed: %v", err)
+	}
+	got, err := os.ReadFile(savedPath)
+	if err != nil {
+		t.Fatalf("ReadFile failed: %v", err)
+	}
+	if string(got) != "auto-created" {
+		t.Fatalf("content mismatch: got %q, want %q", string(got), "auto-created")
 	}
 }

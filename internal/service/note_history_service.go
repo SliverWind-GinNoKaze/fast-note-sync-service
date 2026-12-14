@@ -5,6 +5,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -13,6 +14,8 @@ import (
 	"github.com/haierkeys/fast-note-sync-service/internal/dto"
 	"github.com/haierkeys/fast-note-sync-service/pkg/app"
 	"github.com/haierkeys/fast-note-sync-service/pkg/code"
+	"github.com/haierkeys/fast-note-sync-service/pkg/diff"
+	"github.com/haierkeys/fast-note-sync-service/pkg/keyedmutex"
 	"github.com/haierkeys/fast-note-sync-service/pkg/timex"
 	"github.com/haierkeys/fast-note-sync-service/pkg/util"
 	"github.com/sergi/go-diff/diffmatchpatch"
@@ -53,6 +56,14 @@ type NoteHistoryService interface {
 	CleanupByTime(ctx context.Context, cutoffTime int64, keepVersions int) error
 }
 
+// NoteHistoryVaultRestorer is an optional extension interface for vault-scoped history restoration (#458).
+// NoteHistoryVaultRestorer 为按仓库校验归属的历史恢复扩展接口（#458）。
+type NoteHistoryVaultRestorer interface {
+	// RestoreFromHistoryInVault verifies that the history record and target note belong to vaultName before restoring.
+	// RestoreFromHistoryInVault 恢复前校验历史记录与目标笔记归属指定 vault。
+	RestoreFromHistoryInVault(ctx context.Context, uid int64, vaultName string, historyID int64) (*dto.NoteDTO, error)
+}
+
 // noteHistoryService implementation of NoteHistoryService interface
 // noteHistoryService 实现 NoteHistoryService 接口
 type noteHistoryService struct {
@@ -65,6 +76,7 @@ type noteHistoryService struct {
 	backupService  BackupService                // Backup service // 备份服务
 	gitSyncService GitSyncService               // Git sync service // Git 同步服务
 	sf             *singleflight.Group          // Singleflight group // 并发请求合并组
+	kmu            *keyedmutex.KeyedMutex       // Per-note mutex to serialize delayed history processing // 按笔记 ID 串行化延时历史计算
 	logger         *zap.Logger                  // Logger // 日志对象
 	config         *AppServiceConfig            // Service configuration // 服务配置
 }
@@ -86,6 +98,7 @@ func NewNoteHistoryService(historyRepo domain.NoteHistoryRepository, noteRepo do
 		backupService:  backupSvc,
 		gitSyncService: gitSyncSvc,
 		sf:             &singleflight.Group{},
+		kmu:            keyedmutex.New(),
 		logger:         logger,
 		config:         config,
 	}
@@ -102,7 +115,7 @@ func (s *noteHistoryService) domainToDTO(history *domain.NoteHistory) *dto.NoteH
 
 	// Add recover protection as a second line of defense
 	defer func() {
-		if r := recover(); r != nil {
+		if r := recover(); r != nil && s.logger != nil {
 			s.logger.Error("Panic recovered in domainToDTO",
 				zap.Any("panic", r),
 				zap.Int64("historyID", history.ID))
@@ -187,10 +200,8 @@ func (s *noteHistoryService) List(ctx context.Context, uid int64, params *dto.No
 		return nil, 0, err
 	}
 
+	params.Path, params.PathHash = normalizePathAndHash(params.Path, params.PathHash)
 	pathHash := params.PathHash
-	if pathHash == "" {
-		pathHash = util.EncodeHash32(params.Path)
-	}
 
 	// Get note ID
 	// 获取笔记 ID
@@ -222,6 +233,11 @@ func (s *noteHistoryService) List(ctx context.Context, uid int64, params *dto.No
 // ProcessDelay processes note history with delay (calculates diff and saves patch version)
 // ProcessDelay 延时处理笔记历史（计算 diff 并保存补丁版本）
 func (s *noteHistoryService) ProcessDelay(ctx context.Context, noteID int64, uid int64) error {
+	if s.kmu != nil {
+		unlock := s.kmu.Lock(fmt.Sprintf("history_delay_%d_%d", uid, noteID))
+		defer unlock()
+	}
+
 	note, err := s.noteRepo.GetByID(ctx, noteID, uid)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -234,29 +250,28 @@ func (s *noteHistoryService) ProcessDelay(ctx context.Context, noteID int64, uid
 		return nil
 	}
 
-	// Calculate diff
-	// 计算 diff
-	dmp := diffmatchpatch.New()
-
-	// Add recover protection
+	// Calculate diff safely without O(N*M) PatchAddContext memory blowup (#499)
+	// 使用安全补丁生成算法计算 diff，避免大笔记内存暴涨 OOM（#499）
 	var patchText string
+	var panicked bool
+	content1 := s.ensureValidUTF8(note.ContentLastSnapshot)
+	content2 := s.ensureValidUTF8(note.Content)
 	func() {
 		defer func() {
 			if r := recover(); r != nil {
-				s.logger.Error("Panic recovered in ProcessDelay during diff calculation",
-					zap.Any("panic", r),
-					zap.Int64("noteID", noteID))
+				panicked = true
+				if s.logger != nil {
+					s.logger.Error("Panic recovered in ProcessDelay during diff calculation",
+						zap.Any("panic", r),
+						zap.Int64("noteID", noteID))
+				}
 			}
 		}()
 
-		content1 := s.ensureValidUTF8(note.ContentLastSnapshot)
-		content2 := s.ensureValidUTF8(note.Content)
-
-		diffs := dmp.DiffMain(content1, content2, false)
-		patchText = dmp.PatchToText(dmp.PatchMake(content1, diffs))
+		patchText = diff.PatchTextSafe(content1, content2)
 	}()
 
-	if patchText == "" && note.Content != note.ContentLastSnapshot {
+	if panicked || (patchText == "" && content1 != content2) {
 		// If patch calculation failed (due to panic and recover), we don't proceed with history creation
 		// to avoid saving corrupted data.
 		return nil
@@ -292,8 +307,8 @@ func (s *noteHistoryService) ProcessDelay(ctx context.Context, noteID int64, uid
 		return err
 	}
 
-	// Check version count limit, delete oldest version when exceeding limit
-	// 检查版本数量限制，超过限制时删除最旧的版本
+	// Check version count limit, delete excess oldest versions in batch
+	// 检查版本数量限制，超过限制时批量清理最旧版本
 	return s.cleanupExcessVersions(ctx, noteID, uid)
 }
 
@@ -308,6 +323,25 @@ func (s *noteHistoryService) Migrate(ctx context.Context, oldNoteID, newNoteID i
 // RestoreFromHistory 从历史版本恢复笔记内容
 // 恢复到该历史版本修改后的内容
 func (s *noteHistoryService) RestoreFromHistory(ctx context.Context, uid int64, historyID int64) (*dto.NoteDTO, error) {
+	return s.restoreFromHistory(ctx, uid, "", historyID)
+}
+
+// RestoreFromHistoryInVault verifies that the history record and note belong to vaultName before restoring (#458).
+// RestoreFromHistoryInVault 在恢复前校验历史记录与目标笔记归属指定仓库（#458）。
+func (s *noteHistoryService) RestoreFromHistoryInVault(ctx context.Context, uid int64, vaultName string, historyID int64) (*dto.NoteDTO, error) {
+	return s.restoreFromHistory(ctx, uid, vaultName, historyID)
+}
+
+func (s *noteHistoryService) restoreFromHistory(ctx context.Context, uid int64, vaultName string, historyID int64) (*dto.NoteDTO, error) {
+	var expectedVaultID int64
+	if vaultName != "" {
+		var err error
+		expectedVaultID, err = s.vaultService.MustGetID(ctx, uid, vaultName)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	// 1. Get history record
 	// 1. 获取历史记录
 	history, err := s.historyRepo.GetByID(ctx, historyID, uid)
@@ -316,6 +350,9 @@ func (s *noteHistoryService) RestoreFromHistory(ctx context.Context, uid int64, 
 			return nil, code.ErrorHistoryNotFound
 		}
 		return nil, code.ErrorDBQuery.WithDetails(err.Error())
+	}
+	if expectedVaultID > 0 && history.VaultID != expectedVaultID {
+		return nil, code.ErrorHistoryNotFound
 	}
 
 	// 2. Get current note
@@ -326,6 +363,9 @@ func (s *noteHistoryService) RestoreFromHistory(ctx context.Context, uid int64, 
 			return nil, code.ErrorNoteNotFound
 		}
 		return nil, code.ErrorDBQuery.WithDetails(err.Error())
+	}
+	if expectedVaultID > 0 && note.VaultID != expectedVaultID {
+		return nil, code.ErrorNoteNotFound
 	}
 
 	// 3. Calculate content after this history version modification
@@ -338,26 +378,45 @@ func (s *noteHistoryService) RestoreFromHistory(ctx context.Context, uid int64, 
 	// 应用补丁得到该版本修改后的完整内容
 	dmp := diffmatchpatch.New()
 
-	// Add recover protection
 	var restoredContent string
+	var patchErr error
+	var patchPanicked bool
 	func() {
 		defer func() {
 			if r := recover(); r != nil {
-				s.logger.Error("Panic recovered in RestoreFromHistory during patch application",
-					zap.Any("panic", r),
-					zap.Int64("historyID", historyID))
+				patchPanicked = true
+				if s.logger != nil {
+					s.logger.Error("Panic recovered in RestoreFromHistory during patch application",
+						zap.Any("panic", r),
+						zap.Int64("historyID", historyID))
+				}
 			}
 		}()
 
 		historyContent := s.ensureValidUTF8(history.Content)
 		diffPatch := s.ensureValidUTF8(history.DiffPatch)
 
-		parsedPatches, _ := dmp.PatchFromText(diffPatch)
-		restoredContent, _ = dmp.PatchApply(parsedPatches, historyContent)
+		parsedPatches, err := dmp.PatchFromText(diffPatch)
+		if err != nil {
+			patchErr = err
+			return
+		}
+		var results []bool
+		restoredContent, results = dmp.PatchApply(parsedPatches, historyContent)
+		for _, ok := range results {
+			if !ok {
+				patchErr = errors.New("patch apply failed for one or more hunks")
+				return
+			}
+		}
 	}()
 
-	if restoredContent == "" {
-		return nil, code.ErrorHistoryNotFound.WithDetails("failed to restore content from history due to internal error")
+	if patchPanicked || patchErr != nil {
+		detail := "failed to restore content from history due to internal error"
+		if patchErr != nil {
+			detail = patchErr.Error()
+		}
+		return nil, code.ErrorHistoryNotFound.WithDetails(detail)
 	}
 
 	// 4. Calculate hash of restored content
@@ -366,20 +425,24 @@ func (s *noteHistoryService) RestoreFromHistory(ctx context.Context, uid int64, 
 
 	// Debug log
 	// 调试日志
-	s.logger.Info("RestoreFromHistory",
-		zap.Int64("historyID", historyID),
-		zap.Int64("version", history.Version),
-		zap.Int("beforeContentLen", len(history.Content)),
-		zap.Int("afterContentLen", len(restoredContent)),
-	)
+	if s.logger != nil {
+		s.logger.Info("RestoreFromHistory",
+			zap.Int64("historyID", historyID),
+			zap.Int64("version", history.Version),
+			zap.Int("beforeContentLen", len(history.Content)),
+			zap.Int("afterContentLen", len(restoredContent)),
+		)
+	}
 
-	// 5. Update note with restored content and set modification time
-	// 5. 使用恢复的内容更新笔记, 并设置修改时间
+	// 5. Update note with restored content, size, version, and modification time
+	// 5. 使用恢复的内容更新笔记，同步更新 Size、Version 与修改时间
 	note.Content = restoredContent
 	note.ContentHash = restoredContentHash
+	note.Size = int64(len(restoredContent))
 	note.Mtime = timex.Now().UnixMilli()
 	note.Action = domain.NoteActionModify
 	note.Rename = 0
+	note.Version++
 
 	// 6. Update note
 	// 6. 更新笔记
@@ -389,9 +452,13 @@ func (s *noteHistoryService) RestoreFromHistory(ctx context.Context, uid int64, 
 	}
 
 	vaultID := history.VaultID
-	go s.folderService.SyncResourceFID(context.Background(), uid, vaultID, []int64{updated.ID}, nil)
-	go s.noteService.CountSizeSum(context.Background(), vaultID, uid)
-	go s.noteService.UpdateNoteLinks(context.Background(), updated.ID, updated.Content, vaultID, uid)
+	if s.folderService != nil {
+		go s.folderService.SyncResourceFID(context.Background(), uid, vaultID, []int64{updated.ID}, nil)
+	}
+	if s.noteService != nil {
+		go s.noteService.CountSizeSum(context.Background(), vaultID, uid)
+		go s.noteService.UpdateNoteLinks(context.Background(), updated.ID, updated.Content, vaultID, uid)
+	}
 
 	NoteHistoryDelayPush(updated.ID, uid)
 
@@ -403,7 +470,7 @@ func (s *noteHistoryService) RestoreFromHistory(ctx context.Context, uid int64, 
 	if s.gitSyncService != nil {
 		go s.gitSyncService.NotifyUpdated(uid, vaultID)
 	}
-	if err := s.ProcessDelay(ctx, updated.ID, uid); err != nil {
+	if err := s.ProcessDelay(ctx, updated.ID, uid); err != nil && s.logger != nil {
 		s.logger.Warn("RestoreFromHistory: failed to create history",
 			zap.Int64("noteID", updated.ID),
 			zap.Error(err))
@@ -419,8 +486,12 @@ func (s *noteHistoryService) RestoreFromHistory(ctx context.Context, uid int64, 
 		Content:          updated.Content,
 		ContentHash:      updated.ContentHash,
 		Version:          updated.Version,
+		Size:             updated.Size,
 		Ctime:            updated.Ctime,
 		Mtime:            updated.Mtime,
+		ClientName:       updated.ClientName,
+		ClientType:       updated.ClientType,
+		ClientVersion:    updated.ClientVersion,
 		UpdatedTimestamp: updated.UpdatedTimestamp,
 		UpdatedAt:        timex.Time(updated.UpdatedAt),
 		CreatedAt:        timex.Time(updated.CreatedAt),
@@ -495,34 +566,16 @@ func (s *noteHistoryService) cleanupExcessVersions(ctx context.Context, noteID i
 		}
 	}
 
-	// Get all history versions for this note
-	// 获取该笔记的所有历史版本
-	histories, _, err := s.historyRepo.ListByNoteID(ctx, noteID, 1, keepVersions+1, uid)
-	if err != nil {
-		s.logger.Warn("failed to list note histories for cleanup",
-			zap.Int64("noteID", noteID),
-			zap.Int64("uid", uid),
-			zap.Error(err))
-		return nil // Does not affect main flow // 不影响主流程
-	}
-
-	// No cleanup needed if version count does not exceed limit
-	// 如果版本数未超过限制，无需清理
-	if len(histories) <= keepVersions {
-		return nil
-	}
-
-	// Delete oldest version exceeding limit
-	// histories are sorted by Version DESC, so the last one is the oldest
-	// 删除超出限制的最旧版本
-	// histories 已按 Version DESC 排序，所以最后一个是最旧的
-	oldestHistory := histories[len(histories)-1]
-	if err := s.historyRepo.Delete(ctx, oldestHistory.ID, uid); err != nil {
-		s.logger.Warn("failed to delete excess history version",
-			zap.Int64("noteID", noteID),
-			zap.Int64("historyID", oldestHistory.ID),
-			zap.Int64("uid", uid),
-			zap.Error(err))
+	// Batch-delete excess versions without loading historical note contents into memory (#499)
+	// 直接批量清理超量历史记录与磁盘目录，不再全量加载历史正文进内存（#499）
+	if err := s.historyRepo.DeleteExcessByNoteID(ctx, noteID, keepVersions, uid); err != nil {
+		if s.logger != nil {
+			s.logger.Warn("failed to delete excess history versions",
+				zap.Int64("noteID", noteID),
+				zap.Int("keepVersions", keepVersions),
+				zap.Int64("uid", uid),
+				zap.Error(err))
+		}
 		return nil // Does not affect main flow // 不影响主流程
 	}
 
@@ -538,6 +591,9 @@ func (s *noteHistoryService) ensureValidUTF8(str string) string {
 	return strings.ToValidUTF8(str, "")
 }
 
-// Verify noteHistoryService implements NoteHistoryService interface
-// 确保 noteHistoryService 实现了 NoteHistoryService 接口
-var _ NoteHistoryService = (*noteHistoryService)(nil)
+// Verify noteHistoryService implements NoteHistoryService and NoteHistoryVaultRestorer interfaces
+// 确保 noteHistoryService 实现了 NoteHistoryService 与 NoteHistoryVaultRestorer 接口
+var (
+	_ NoteHistoryService       = (*noteHistoryService)(nil)
+	_ NoteHistoryVaultRestorer = (*noteHistoryService)(nil)
+)

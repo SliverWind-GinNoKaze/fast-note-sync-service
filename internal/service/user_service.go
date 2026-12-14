@@ -64,15 +64,39 @@ type userService struct {
 	config       *ServiceConfig        // Service configuration // 服务配置
 }
 
+// dummyPasswordHash is a precomputed valid bcrypt cost-10 hash used when a login
+// lookup finds no user so that bcrypt verification timing matches the invalid-password
+// path and prevents user enumeration via timing side-channel (PR #502).
+const dummyPasswordHash = "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"
+
 // NewUserService creates UserService instance
 // NewUserService 创建 UserService 实例
 func NewUserService(userRepo domain.UserRepository, tokenManager app.TokenManager, tokenService TokenService, logger *zap.Logger, config *ServiceConfig) UserService {
+	if validator, ok := tokenService.(TokenServiceUserValidator); ok && userRepo != nil {
+		validator.SetUserRepo(userRepo)
+	}
 	return &userService{
 		userRepo:     userRepo,
 		tokenManager: tokenManager,
 		tokenService: tokenService,
 		logger:       logger,
 		config:       config,
+	}
+}
+
+// revokeAllUserTokens revokes all active tokens of uid and kicks online WS sessions.
+// revokeAllUserTokens 吊销用户所有活跃令牌并踢断在线 WS 连接。
+func (s *userService) revokeAllUserTokens(ctx context.Context, uid int64) {
+	if s.tokenService == nil {
+		return
+	}
+	if revoker, ok := s.tokenService.(TokenRevokerAll); ok {
+		if err := revoker.RevokeAllByUID(ctx, uid); err != nil && s.logger != nil {
+			s.logger.Error("UserService: failed to revoke user tokens",
+				zap.Int64("uid", uid),
+				zap.Error(err),
+			)
+		}
 	}
 }
 
@@ -295,6 +319,12 @@ func (s *userService) Update(ctx context.Context, params *dto.UserUpdateRequest)
 		return code.ErrorUserUpdate.WithDetails(err.Error())
 	}
 
+	// Revoke all active tokens and kick online WS sessions when disabling/soft-deleting user or changing password
+	// 当禁用/软删除用户或管理员重置密码时，立即吊销该用户所有活跃令牌并踢断在线 WS 连接
+	if params.IsDeleted || password != "" {
+		s.revokeAllUserTokens(ctx, params.UID)
+	}
+
 	return nil
 }
 
@@ -304,19 +334,21 @@ func (s *userService) Login(ctx context.Context, params *dto.UserLoginRequest, c
 	var user *domain.User
 	var err error
 
-	// Find user based on credential type
-	// 根据凭证类型查找用户
-	if util.IsValidEmail(params.Credentials) {
-		email := strings.ToLower(strings.TrimSpace(params.Credentials))
+	// Find user based on credential type (normalize email case & trim spaces, Issue #365)
+	// 根据凭证类型查找用户（统一规范化邮箱大小写与首尾空白，Issue #365）
+	credentials := strings.TrimSpace(params.Credentials)
+	if util.IsValidEmail(credentials) {
+		email := strings.ToLower(credentials)
 		user, err = s.userRepo.GetByEmail(ctx, email)
-		if err != nil {
-			return nil, code.ErrorUserLoginPasswordFailed
-		}
 	} else {
-		user, err = s.userRepo.GetByUsername(ctx, params.Credentials)
-		if err != nil {
-			return nil, code.ErrorUserLoginPasswordFailed
-		}
+		user, err = s.userRepo.GetByUsername(ctx, credentials)
+	}
+
+	if err != nil || user == nil || user.IsDeleted {
+		// Equalize response timing with invalid-password path to prevent user enumeration (PR #502)
+		// 对预计算的 dummy bcrypt 哈希执行一次校验，与密码错误路径保持耗时一致以防止用户枚举
+		_ = util.CheckPasswordHash(dummyPasswordHash, params.Password)
+		return nil, code.ErrorUserLoginPasswordFailed
 	}
 
 	// Validate password
@@ -395,6 +427,10 @@ func (s *userService) ChangePassword(ctx context.Context, uid int64, params *dto
 	if err != nil {
 		return code.ErrorDBQuery.WithDetails(err.Error())
 	}
+
+	// Revoke all active tokens and kick online WS sessions after password change
+	// 修改密码成功后，吊销该用户所有活跃令牌并踢断在线 WS 连接
+	s.revokeAllUserTokens(ctx, uid)
 	return nil
 }
 
@@ -453,11 +489,17 @@ func (s *userService) IsRegisterEnabled(ctx context.Context) bool {
 		return false
 	}
 
-	// If AdminUID is 0, registration is only allowed if there are no users
-	// 如果 AdminUID 为 0，则仅在没有用户时允许注册
+	// If AdminUID is 0, registration is only allowed if there are no users (fail-closed on DB error)
+	// 如果 AdminUID 为 0，则仅在没有用户时允许注册（数据库查询异常时 fail-closed 拒绝注册）
 	if s.config.User.AdminUID == 0 {
 		uids, err := s.userRepo.GetAllUIDs(ctx)
-		if err == nil && len(uids) > 0 {
+		if err != nil {
+			if s.logger != nil {
+				s.logger.Error("UserService.IsRegisterEnabled: failed to query user UIDs, failing closed", zap.Error(err))
+			}
+			return false
+		}
+		if len(uids) > 0 {
 			return false
 		}
 	}

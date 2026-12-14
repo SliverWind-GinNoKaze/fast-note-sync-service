@@ -63,6 +63,10 @@ type UserShareRepository interface {
 	// MigrateResID 在笔记/文件重命名时更新分享记录的资源 ID 和资源列表。
 	MigrateResID(ctx context.Context, uid int64, oldResID int64, newResID int64) error
 
+	// DeleteByResIDs deletes shares matching the given resource type and IDs.
+	// DeleteByResIDs 按资源类型与资源 ID 列表批量删除分享记录（兼容 SQLite 分库模式）。
+	DeleteByResIDs(ctx context.Context, uid int64, resType string, resIDs []int64) error
+
 	// DeleteByVaultID deletes all shares belonging to a vault (notes/files in that vault)
 	// DeleteByVaultID 删除属于该仓库的所有分享记录（仓库下的笔记或文件）
 	DeleteByVaultID(ctx context.Context, vaultID, uid int64) error

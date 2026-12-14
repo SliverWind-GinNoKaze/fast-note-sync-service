@@ -11,6 +11,7 @@ func VerifyVaultAccess(allowedVaults string, targetVault string) bool {
 	if allowedVaults == "" {
 		return true
 	}
+	targetVault = strings.TrimSpace(targetVault)
 	if targetVault == "" {
 		return false
 	}

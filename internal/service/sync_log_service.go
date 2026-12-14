@@ -224,15 +224,12 @@ func (s *syncLogService) Shutdown(ctx context.Context) error {
 // List retrieves sync logs with optional filters and pagination
 // List 按条件分页查询同步日志
 func (s *syncLogService) List(ctx context.Context, uid int64, vaultID int64, logType, action string, page, pageSize int) ([]*dto.SyncLogDTO, int64, error) {
-	logs, total, err := s.repo.List(ctx, uid, logType, action, page, pageSize)
+	logs, total, err := s.repo.ListByVault(ctx, uid, vaultID, logType, action, page, pageSize)
 	if err != nil {
 		return nil, 0, err
 	}
 	result := make([]*dto.SyncLogDTO, 0, len(logs))
 	for _, l := range logs {
-		if vaultID > 0 && l.VaultID != vaultID {
-			continue
-		}
 		result = append(result, s.domainToDTO(l))
 	}
 	return result, total, nil

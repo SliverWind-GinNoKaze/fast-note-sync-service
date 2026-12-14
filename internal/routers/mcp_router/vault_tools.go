@@ -35,10 +35,13 @@ func registerVaultTools(srv *mcpsrv.MCPServer, appContainer *app.App) {
 		mcp.WithOutputSchema[mcpVaultListOutput](),
 	)
 	srv.AddTool(readOnlyMCPTool(toolListVaults, cfg, "vaults:read"), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		if err := checkPermission(ctx, "note_r"); err != nil {
+		if err := checkPermissionAny(ctx, "vault_r", "note_r"); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-		uid := getUIDFromContext(ctx)
+		uid, err := requireAuthenticatedUID(ctx)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
 
 		vaults, err := vaultSvc.List(ctx, uid)
 		if err != nil {
@@ -82,10 +85,13 @@ func registerVaultTools(srv *mcpsrv.MCPServer, appContainer *app.App) {
 		mcp.WithOutputSchema[mcpVaultOutput](),
 	)
 	srv.AddTool(readOnlyMCPTool(toolGetVault, cfg, "vaults:read"), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		if err := checkPermission(ctx, "note_r"); err != nil {
+		if err := checkPermissionAny(ctx, "vault_r", "note_r"); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-		uid := getUIDFromContext(ctx)
+		uid, err := requireAuthenticatedUID(ctx)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
 		args := getArgs(req)
 		id := getInt64Arg(args, "id")
 
@@ -117,7 +123,10 @@ func registerVaultTools(srv *mcpsrv.MCPServer, appContainer *app.App) {
 		if err := checkPermission(ctx, "note_w"); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-		uid := getUIDFromContext(ctx)
+		uid, err := requireAuthenticatedUID(ctx)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
 		args := getArgs(req)
 		vaultName, _ := args["vault"].(string)
 		id := getInt64Arg(args, "id")
@@ -172,7 +181,10 @@ func registerVaultTools(srv *mcpsrv.MCPServer, appContainer *app.App) {
 		if err := checkPermission(ctx, "note_w"); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-		uid := getUIDFromContext(ctx)
+		uid, err := requireAuthenticatedUID(ctx)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
 		args := getArgs(req)
 		id := getInt64Arg(args, "id")
 

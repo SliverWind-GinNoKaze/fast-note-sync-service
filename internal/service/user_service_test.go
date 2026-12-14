@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"go.uber.org/zap"
+	"golang.org/x/crypto/bcrypt"
 	"gorm.io/gorm"
 )
 
@@ -39,7 +40,14 @@ func (m *mockTokenManager) ShareParse(token string) (*pkgapp.ShareEntity, error)
 func (m *mockTokenManager) Validate(token string) error { return nil }
 func (m *mockTokenManager) GetSecretKey() string        { return "test-key" }
 
-type mockUserTokenService struct{}
+type mockUserTokenService struct {
+	revokedUIDs []int64
+}
+
+func (m *mockUserTokenService) RevokeAllByUID(ctx context.Context, uid int64) error {
+	m.revokedUIDs = append(m.revokedUIDs, uid)
+	return nil
+}
 
 func (m *mockUserTokenService) Create(ctx context.Context, uid int64, params *dto.TokenIssueRequest) (*dto.TokenCreateResponse, error) {
 	return nil, errors.New("not implemented")
@@ -739,5 +747,151 @@ func TestUserService_IsRegisterEnabled(t *testing.T) {
 		})
 		assert.False(t, svc.IsRegisterEnabled(context.Background()))
 		mockRepo.AssertExpectations(t)
+	})
+
+	t.Run("AdminUIDZero_DBErrorFailsClosed", func(t *testing.T) {
+		mockRepo := new(domainmocks.MockUserRepository)
+		mockRepo.On("GetAllUIDs", mock.Anything).Return([]int64(nil), errors.New("db unavailable"))
+		svc := NewUserService(mockRepo, &mockTokenManager{}, &mockUserTokenService{}, zap.NewNop(), &ServiceConfig{
+			User: UserServiceConfig{RegisterIsEnable: true, AdminUID: 0},
+		})
+		assert.False(t, svc.IsRegisterEnabled(context.Background()), "must fail closed when DB query errors")
+		mockRepo.AssertExpectations(t)
+	})
+}
+
+// TestUserService_Login_DummyBcryptHashValidAndEqualized verifies PR #502:
+// dummyPasswordHash is a valid cost-10 bcrypt hash and non-existent users still execute bcrypt.
+func TestUserService_Login_DummyBcryptHashValidAndEqualized(t *testing.T) {
+	cost, err := bcrypt.Cost([]byte(dummyPasswordHash))
+	assert.NoError(t, err, "dummyPasswordHash must be a valid bcrypt hash")
+	assert.Equal(t, 10, cost, "dummyPasswordHash cost should match GeneratePasswordHash cost 10")
+
+	mockRepo := new(domainmocks.MockUserRepository)
+	mockRepo.On("GetByEmail", mock.Anything, "nobody@example.com").Return(nil, gorm.ErrRecordNotFound)
+
+	svc := newUserSvc(mockRepo, true)
+	_, err = svc.Login(context.Background(), &dto.UserLoginRequest{
+		Credentials: "  NOBODY@Example.COM  ",
+		Password:    "any-password",
+	}, "127.0.0.1", "webgui", "test-agent")
+
+	assert.ErrorIs(t, err, code.ErrorUserLoginPasswordFailed)
+	mockRepo.AssertExpectations(t)
+}
+
+// TestUserService_EmailCaseNormalized verifies Issue #365: mixed-case/whitespace email normalization.
+func TestUserService_EmailCaseNormalized(t *testing.T) {
+	mockRepo := new(domainmocks.MockUserRepository)
+	hashedPwd := "$2a$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi" // "password"
+
+	user := &domain.User{
+		UID:      7,
+		Email:    "alice@example.com",
+		Username: "alice",
+		Password: hashedPwd,
+	}
+	mockRepo.On("GetByEmail", mock.Anything, "alice@example.com").Return(user, nil)
+
+	svc := newUserSvc(mockRepo, true)
+	res, err := svc.Login(context.Background(), &dto.UserLoginRequest{
+		Credentials: "  Alice@EXAMPLE.com ",
+		Password:    "password",
+	}, "127.0.0.1", "webgui", "ua")
+
+	assert.NoError(t, err)
+	assert.NotNil(t, res)
+	assert.Equal(t, int64(7), res.UID)
+	mockRepo.AssertExpectations(t)
+}
+
+// TestUserService_UpdateAndChangePassword_RevokeTokens verifies that disabling a user,
+// admin password reset, and user ChangePassword all revoke all active tokens.
+func TestUserService_UpdateAndChangePassword_RevokeTokens(t *testing.T) {
+	t.Run("Update_SoftDelete_RevokesAllTokens", func(t *testing.T) {
+		mockRepo := new(domainmocks.MockUserRepository)
+		tokenSvc := &mockUserTokenService{}
+
+		existing := &domain.User{UID: 10, Email: "u@example.com", Username: "user10"}
+		mockRepo.On("GetByUID", mock.Anything, int64(10)).Return(existing, nil)
+		mockRepo.On("GetByEmail", mock.Anything, "u@example.com").Return(existing, nil)
+		mockRepo.On("GetByUsername", mock.Anything, "user10").Return(existing, nil)
+		mockRepo.On("Update", mock.Anything, mock.AnythingOfType("*domain.User")).Return(existing, nil)
+
+		svc := NewUserService(mockRepo, &mockTokenManager{}, tokenSvc, zap.NewNop(), &ServiceConfig{})
+		err := svc.Update(context.Background(), &dto.UserUpdateRequest{
+			UID:       10,
+			Email:     "U@Example.com",
+			Username:  "user10",
+			IsDeleted: true,
+		})
+
+		assert.NoError(t, err)
+		assert.Equal(t, []int64{10}, tokenSvc.revokedUIDs)
+	})
+
+	t.Run("Update_AdminPasswordReset_RevokesAllTokens", func(t *testing.T) {
+		mockRepo := new(domainmocks.MockUserRepository)
+		tokenSvc := &mockUserTokenService{}
+
+		existing := &domain.User{UID: 11, Email: "u11@example.com", Username: "user11"}
+		mockRepo.On("GetByUID", mock.Anything, int64(11)).Return(existing, nil)
+		mockRepo.On("GetByEmail", mock.Anything, "u11@example.com").Return(existing, nil)
+		mockRepo.On("GetByUsername", mock.Anything, "user11").Return(existing, nil)
+		mockRepo.On("Update", mock.Anything, mock.AnythingOfType("*domain.User")).Return(existing, nil)
+
+		svc := NewUserService(mockRepo, &mockTokenManager{}, tokenSvc, zap.NewNop(), &ServiceConfig{})
+		err := svc.Update(context.Background(), &dto.UserUpdateRequest{
+			UID:      11,
+			Email:    "u11@example.com",
+			Username: "user11",
+			Password: "new-admin-password",
+		})
+
+		assert.NoError(t, err)
+		assert.Equal(t, []int64{11}, tokenSvc.revokedUIDs)
+	})
+
+	t.Run("Update_MetadataOnly_DoesNotRevokeTokens", func(t *testing.T) {
+		mockRepo := new(domainmocks.MockUserRepository)
+		tokenSvc := &mockUserTokenService{}
+
+		existing := &domain.User{UID: 12, Email: "u12@example.com", Username: "user12"}
+		mockRepo.On("GetByUID", mock.Anything, int64(12)).Return(existing, nil)
+		mockRepo.On("GetByEmail", mock.Anything, "u12@example.com").Return(existing, nil)
+		mockRepo.On("GetByUsername", mock.Anything, "user12").Return(existing, nil)
+		mockRepo.On("Update", mock.Anything, mock.AnythingOfType("*domain.User")).Return(existing, nil)
+
+		svc := NewUserService(mockRepo, &mockTokenManager{}, tokenSvc, zap.NewNop(), &ServiceConfig{})
+		err := svc.Update(context.Background(), &dto.UserUpdateRequest{
+			UID:      12,
+			Email:    "u12@example.com",
+			Username: "user12",
+		})
+
+		assert.NoError(t, err)
+		assert.Empty(t, tokenSvc.revokedUIDs)
+	})
+
+	t.Run("ChangePassword_RevokesAllTokens", func(t *testing.T) {
+		mockRepo := new(domainmocks.MockUserRepository)
+		tokenSvc := &mockUserTokenService{}
+
+		user := &domain.User{
+			UID:      13,
+			Password: "$2a$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi", // "password"
+		}
+		mockRepo.On("GetByUID", mock.Anything, int64(13)).Return(user, nil)
+		mockRepo.On("UpdatePassword", mock.Anything, mock.AnythingOfType("string"), int64(13)).Return(nil)
+
+		svc := NewUserService(mockRepo, &mockTokenManager{}, tokenSvc, zap.NewNop(), &ServiceConfig{})
+		err := svc.ChangePassword(context.Background(), 13, &dto.UserChangePasswordRequest{
+			OldPassword:     "password",
+			Password:        "newpass123",
+			ConfirmPassword: "newpass123",
+		})
+
+		assert.NoError(t, err)
+		assert.Equal(t, []int64{13}, tokenSvc.revokedUIDs)
 	})
 }

@@ -181,6 +181,20 @@ func (r *settingRepository) Create(ctx context.Context, setting *domain.Setting,
 		// 保存到文件存储
 		folderPath := r.dao.GetSettingFolderPath(uid, m.ID)
 		if err := r.dao.SaveContentToFile(folderPath, "content.txt", content); err != nil {
+			r.dao.Logger().Error("failed to save setting content file after Create, rolling back DB row",
+				zap.Int64(logger.FieldUID, uid),
+				zap.Int64("settingId", m.ID),
+				zap.String("folderPath", folderPath),
+				zap.Error(err),
+			)
+			if _, delErr := u.WithContext(ctx).Where(u.ID.Eq(m.ID)).Delete(); delErr != nil {
+				r.dao.Logger().Error("failed to roll back orphaned setting row after SaveContentToFile failure",
+					zap.Int64(logger.FieldUID, uid),
+					zap.Int64("settingId", m.ID),
+					zap.Error(delErr),
+				)
+			}
+			_ = r.dao.RemoveContentFolder(folderPath)
 			return err
 		}
 
@@ -226,15 +240,31 @@ func (r *settingRepository) Update(ctx context.Context, setting *domain.Setting,
 		content := setting.Content
 		m.Content = "" // Do not update content in database // 不在数据库更新内容
 
-		updateErr = u.WithContext(ctx).Where(u.ID.Eq(setting.ID)).Save(m)
-		if updateErr != nil {
-			return updateErr
-		}
-
-		// 保存到文件存储
+		// Save to file storage before updating DB row so an IO error aborts before mutating metadata.
+		// 保存到文件存储（先写盘后更新 DB，避免写盘失败导致元数据与磁盘不一致）
 		folderPath := r.dao.GetSettingFolderPath(uid, setting.ID)
 		if err := r.dao.SaveContentToFile(folderPath, "content.txt", content); err != nil {
 			return err
+		}
+
+		// Explicitly select updatable columns (excluding CreatedAt) so created_at is never overwritten with zero time.
+		// 显式指定可更新列（排除 CreatedAt），防止零值 CreatedAt 覆盖清空数据库中的 created_at。
+		_, updateErr = u.WithContext(ctx).Where(u.ID.Eq(setting.ID)).Select(
+			u.VaultID,
+			u.Action,
+			u.Path,
+			u.PathHash,
+			u.Content,
+			u.ContentHash,
+			u.Size,
+			u.Rename,
+			u.Ctime,
+			u.Mtime,
+			u.UpdatedTimestamp,
+			u.UpdatedAt,
+		).Updates(m)
+		if updateErr != nil {
+			return updateErr
 		}
 
 		sRes, err := r.toDomain(m, uid)

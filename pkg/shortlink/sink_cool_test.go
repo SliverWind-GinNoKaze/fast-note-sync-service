@@ -61,3 +61,48 @@ func TestSinkCoolClient_ErrorHandling(t *testing.T) {
 	assert.Contains(t, err.Error(), "sink.cool api error: status=400")
 	assert.Empty(t, shortLink)
 }
+
+func TestSinkCoolClient_TrailingSlashAndEmptyShortLink(t *testing.T) {
+	t.Run("trims trailing slashes from BaseURL", func(t *testing.T) {
+		mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, "/api/link/create", r.URL.Path)
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(CreateResponse{
+				Slug:      "ok",
+				URL:       "https://example.com",
+				ShortLink: "https://sink.cool/ok",
+			})
+		}))
+		defer mockServer.Close()
+
+		client := NewSinkCoolClient(mockServer.URL+"///", "k")
+		assert.Equal(t, mockServer.URL, client.BaseURL)
+		got, err := client.Create("https://example.com", time.Time{}, "", false, "")
+		assert.NoError(t, err)
+		assert.Equal(t, "https://sink.cool/ok", got)
+
+		// Also handles direct struct construction with trailing slash
+		direct := &SinkCoolClient{BaseURL: mockServer.URL + "/", APIKey: "k"}
+		got2, err := direct.Create("https://example.com", time.Time{}, "", false, "")
+		assert.NoError(t, err)
+		assert.Equal(t, "https://sink.cool/ok", got2)
+	})
+
+	t.Run("returns error when shortLink is empty", func(t *testing.T) {
+		mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(CreateResponse{
+				Slug:      "empty",
+				URL:       "https://example.com",
+				ShortLink: "",
+			})
+		}))
+		defer mockServer.Close()
+
+		client := NewSinkCoolClient(mockServer.URL, "k")
+		got, err := client.Create("https://example.com", time.Time{}, "", false, "")
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "empty shortLink")
+		assert.Empty(t, got)
+	})
+}

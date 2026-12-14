@@ -4,9 +4,8 @@ package util
 
 import (
 	"io"
-	"net/url"
 	"os"
-	"path/filepath"
+	"path"
 	"strings"
 )
 
@@ -63,38 +62,53 @@ func GeneratePathVariations(path string) []string {
 // Returns true if the path is valid, false if it contains "..", is absolute, or contains null bytes.
 // ValidatePath 检查路径是否安全（无目录遍历）。
 // 如果路径有效则返回 true，如果包含 ".."、是绝对路径或包含空字节则返回 false。
-func ValidatePath(path string) bool {
-	if path == "" {
+func ValidatePath(p string) bool {
+	if p == "" {
 		return false
 	}
-	if strings.Contains(path, "\x00") {
+	if strings.Contains(p, "\x00") || strings.Contains(strings.ToLower(p), "%00") {
 		return false
 	}
-	decoded, err := url.QueryUnescape(path)
-	if err != nil {
+	normalized := strings.ReplaceAll(p, "\\", "/")
+	// Reject absolute POSIX/UNC paths (/etc/passwd, \etc\passwd, //host/share)
+	if strings.HasPrefix(normalized, "/") {
 		return false
 	}
-	if decoded != path {
-		path = decoded
-	}
-	if filepath.IsAbs(path) {
+	// Reject Windows drive-letter paths (C:, C:/foo, c:\foo)
+	if len(normalized) >= 2 &&
+		((normalized[0] >= 'a' && normalized[0] <= 'z') || (normalized[0] >= 'A' && normalized[0] <= 'Z')) &&
+		normalized[1] == ':' {
 		return false
 	}
-	cleaned := filepath.Clean(path)
-	return !strings.Contains(cleaned, "..") && !strings.HasPrefix(cleaned, "/")
+	// Reject any ".." segment while allowing legitimate filenames like "a..b.md"
+	for _, seg := range strings.Split(normalized, "/") {
+		if seg == ".." {
+			return false
+		}
+	}
+	cleaned := path.Clean(normalized)
+	if cleaned == "" || cleaned == "." || strings.HasPrefix(cleaned, "/") || strings.HasPrefix(cleaned, "..") {
+		return false
+	}
+	return true
 }
 
 // NormalizePath normalizes path for cross-platform compatibility.
-// Converts backslashes to forward slashes and cleans the path.
+// Converts backslashes to forward slashes, cleans with POSIX path.Clean, and trims leading/trailing slashes.
+// Returns "" if input is empty or cleans to ".".
 // NormalizePath 规范化路径以实现跨平台兼容性。
-// 将反斜杠转换为正斜杠并清理路径。
-func NormalizePath(path string) string {
-	path = strings.ReplaceAll(path, "\\", "/")
-	path = filepath.Clean(path)
-	if strings.HasSuffix(path, "/") && len(path) > 1 {
-		path = strings.TrimSuffix(path, "/")
+// 将反斜杠转换为正斜杠，使用 POSIX path.Clean 清理并去除首尾斜杠；若输入为空或 "." 返回 ""。
+func NormalizePath(p string) string {
+	if p == "" {
+		return ""
 	}
-	return path
+	p = strings.ReplaceAll(p, "\\", "/")
+	cleaned := path.Clean(p)
+	cleaned = strings.Trim(cleaned, "/")
+	if cleaned == "" || cleaned == "." {
+		return ""
+	}
+	return cleaned
 }
 
 // CopyFile copies a file from src to dst

@@ -2,12 +2,15 @@ package dao
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/haierkeys/fast-note-sync-service/internal/config"
@@ -33,9 +36,11 @@ import (
 // DatabaseConfig 数据库配置（用于依赖注入）
 // DatabaseConfig is now imported from internal/config
 
+var validDBIdentifierRegexp = regexp.MustCompile(`^[a-zA-Z0-9_]+$`)
+
 type dbEntry struct {
 	db       *gorm.DB
-	lastUsed time.Time
+	lastUsed atomic.Int64 // UnixNano timestamp // 纳秒级时间戳
 }
 
 // defaultMaxCachedDBConns is the default cap on how many tenant *gorm.DB instances
@@ -75,7 +80,7 @@ type Dao struct {
 	userConfig    *config.DatabaseConfig
 	logger        *zap.Logger
 	writeQueueMgr *writequeue.Manager
-	BleveMgr      *BleveManager       // Bleve index manager instance // Bleve 索引管理器实例
+	BleveMgr      *BleveManager // Bleve index manager instance // Bleve 索引管理器实例
 }
 
 // DaoOption option function for configuring Dao
@@ -253,9 +258,10 @@ func (d *Dao) QueryWithOnceInit(f func(*gorm.DB), onceKey string, key ...string)
 		actualOnceKey = onceKey + "@" + key[0]
 	}
 
-	if _, loaded := d.onceKeys.LoadOrStore(actualOnceKey, true); !loaded {
+	v, _ := d.onceKeys.LoadOrStore(actualOnceKey, &sync.Once{})
+	v.(*sync.Once).Do(func() {
 		f(db)
-	}
+	})
 	return query.Use(db)
 }
 
@@ -266,7 +272,7 @@ func (d *Dao) CleanupConnections(maxIdle time.Duration) {
 	defer d.mu.Unlock()
 	now := time.Now()
 	for k, v := range d.KeyDb {
-		if now.Sub(v.lastUsed) > maxIdle {
+		if now.Sub(time.Unix(0, v.lastUsed.Load())) > maxIdle {
 			delete(d.KeyDb, k)
 			if sqlDB, err := v.db.DB(); err == nil {
 				sqlDB.Close()
@@ -274,6 +280,53 @@ func (d *Dao) CleanupConnections(maxIdle time.Duration) {
 			d.Logger().Info("cleaned up idle DB connection", zap.String("key", k))
 		}
 	}
+}
+
+// CloseUserDBs closes all cached tenant/user database connections in KeyDb without closing the main DB.
+// CloseUserDBs 关闭 KeyDb 池中所有租户/用户数据库连接，但不关闭主库连接。
+func (d *Dao) CloseUserDBs() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	var errs []error
+	for k, v := range d.KeyDb {
+		delete(d.KeyDb, k)
+		if v == nil || v.db == nil {
+			continue
+		}
+		if sqlDB, err := v.db.DB(); err == nil {
+			if closeErr := sqlDB.Close(); closeErr != nil {
+				errs = append(errs, fmt.Errorf("close db %s: %w", k, closeErr))
+			}
+		} else {
+			errs = append(errs, fmt.Errorf("get sql.DB for %s: %w", k, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// CloseAll closes all cached tenant/user database connections in KeyDb as well as the main DB connection.
+// CloseAll 关闭 KeyDb 池中所有用户库连接以及主库连接，防止配置热重载与临时升级迁移泄漏 FD。
+func (d *Dao) CloseAll() error {
+	var errs []error
+	if err := d.CloseUserDBs(); err != nil {
+		errs = append(errs, err)
+	}
+
+	d.mu.Lock()
+	mainDB := d.Db
+	d.mu.Unlock()
+
+	if mainDB != nil {
+		if sqlDB, err := mainDB.DB(); err == nil {
+			if closeErr := sqlDB.Close(); closeErr != nil {
+				errs = append(errs, fmt.Errorf("close main db: %w", closeErr))
+			}
+		} else {
+			errs = append(errs, fmt.Errorf("get main sql.DB: %w", err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (d *Dao) ResolveDB(key ...string) *gorm.DB {
@@ -313,7 +366,7 @@ func (d *Dao) GetOrCreateDB(key string) *gorm.DB {
 	// 使用读锁检查是否已存在
 	d.mu.RLock()
 	if entry, ok := d.KeyDb[key]; ok {
-		entry.lastUsed = time.Now()
+		entry.lastUsed.Store(time.Now().UnixNano())
 		d.mu.RUnlock()
 		return entry.db
 	}
@@ -331,7 +384,7 @@ func (d *Dao) GetOrCreateDB(key string) *gorm.DB {
 			schemaName = key // Fallback logic, use original key if resolution fails // 回退逻辑，如果无法解析则使用原始 key
 		}
 
-		if err := d.ensurePostgresSchema(schemaName); err != nil {
+		if err := d.ensurePostgresSchema(c, schemaName); err != nil {
 			d.Logger().Error("ensurePostgresSchema failed", zap.String("schema", schemaName), zap.Error(err))
 			return nil
 		}
@@ -345,7 +398,7 @@ func (d *Dao) GetOrCreateDB(key string) *gorm.DB {
 			dbName = key // Fallback logic, use original key if resolution fails // 回退逻辑，如果无法解析则使用原始 key
 		}
 
-		if err := d.ensureMysqlDatabase(dbName); err != nil {
+		if err := d.ensureMysqlDatabase(c, dbName); err != nil {
 			d.Logger().Error("ensureMysqlDatabase failed", zap.String("db", dbName), zap.Error(err))
 			return nil
 		}
@@ -376,7 +429,7 @@ func (d *Dao) GetOrCreateDB(key string) *gorm.DB {
 		if sqlDB, err := dbNew.DB(); err == nil {
 			sqlDB.Close()
 		}
-		existingEntry.lastUsed = time.Now()
+		existingEntry.lastUsed.Store(time.Now().UnixNano())
 		return existingEntry.db
 	}
 
@@ -401,12 +454,13 @@ func (d *Dao) GetOrCreateDB(key string) *gorm.DB {
 		var oldestKey string
 		var oldestTime time.Time
 		for k, v := range d.KeyDb {
-			if now.Sub(v.lastUsed) < minIdle {
+			lastUsed := time.Unix(0, v.lastUsed.Load())
+			if now.Sub(lastUsed) < minIdle {
 				continue
 			}
-			if oldestKey == "" || v.lastUsed.Before(oldestTime) {
+			if oldestKey == "" || lastUsed.Before(oldestTime) {
 				oldestKey = k
-				oldestTime = v.lastUsed
+				oldestTime = lastUsed
 			}
 		}
 		if oldestKey != "" {
@@ -424,10 +478,11 @@ func (d *Dao) GetOrCreateDB(key string) *gorm.DB {
 		}
 	}
 
-	d.KeyDb[key] = &dbEntry{
-		db:       dbNew,
-		lastUsed: time.Now(),
+	entry := &dbEntry{
+		db: dbNew,
 	}
+	entry.lastUsed.Store(time.Now().UnixNano())
+	d.KeyDb[key] = entry
 
 	return dbNew
 }
@@ -773,14 +828,17 @@ func (d *Dao) GetAllUserUIDs() ([]int64, error) {
 
 // ensurePostgresSchema ensures the specified Schema exists in PostgreSQL
 // ensurePostgresSchema 确保 PostgreSQL 中指定的 Schema 存在
-func (d *Dao) ensurePostgresSchema(schemaName string) error {
-	if d.userConfig == nil || d.userConfig.Type != "postgres" {
+func (d *Dao) ensurePostgresSchema(c config.DatabaseConfig, schemaName string) error {
+	if c.Type != "postgres" {
 		return nil
+	}
+	if !validDBIdentifierRegexp.MatchString(schemaName) {
+		return fmt.Errorf("invalid postgres schema name: %q", schemaName)
 	}
 
 	// Construct basic connection DSN without schema
 	// 构造不带 schema 的基础连接 DSN
-	cfg := *d.userConfig
+	cfg := c
 	cfg.Schema = ""
 
 	// Use base connection to create a new Schema
@@ -825,14 +883,17 @@ func (d *Dao) extractUserSchema(key string) (string, bool) {
 
 // ensureMysqlDatabase ensures the specified database exists in MySQL
 // ensureMysqlDatabase 确保 MySQL 中指定的数据库存在
-func (d *Dao) ensureMysqlDatabase(dbName string) error {
-	if d.userConfig == nil || d.userConfig.Type != "mysql" {
+func (d *Dao) ensureMysqlDatabase(c config.DatabaseConfig, dbName string) error {
+	if c.Type != "mysql" {
 		return nil
+	}
+	if !validDBIdentifierRegexp.MatchString(dbName) {
+		return fmt.Errorf("invalid mysql database name: %q", dbName)
 	}
 
 	// Construct basic connection configuration without database name
 	// 构造不带数据库名的基础连接配置
-	cfg := *d.userConfig
+	cfg := c
 	cfg.Name = ""
 
 	// Use base connection to connect to MySQL service

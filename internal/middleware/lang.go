@@ -3,8 +3,6 @@ package middleware
 import (
 	"strings"
 
-	"github.com/haierkeys/fast-note-sync-service/pkg/code"
-
 	"github.com/gin-gonic/gin"
 	ut "github.com/go-playground/universal-translator"
 )
@@ -25,16 +23,16 @@ func LangWithTranslator(uni *ut.UniversalTranslator) gin.HandlerFunc {
 
 		lang = strings.ToLower(strings.ReplaceAll(lang, "-", "_"))
 
-		trans, found := uni.GetTranslator(lang)
-
-		if found {
-			c.Set("trans", trans)
-		} else {
-			trans, _ := uni.GetTranslator("en")
-			c.Set("trans", trans)
+		if uni != nil {
+			trans, found := uni.GetTranslator(lang)
+			if found {
+				c.Set("trans", trans)
+			} else {
+				trans, _ := uni.GetTranslator("en")
+				c.Set("trans", trans)
+			}
 		}
 
-		code.SetGlobalDefaultLang(lang)
 		c.Set("lang", lang)
 
 		c.Next()

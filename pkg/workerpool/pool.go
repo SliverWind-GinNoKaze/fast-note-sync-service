@@ -7,6 +7,8 @@ package workerpool
 import (
 	"context"
 	"errors"
+	"fmt"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -164,7 +166,25 @@ func (p *Pool) worker(id int) {
 // executeTask 执行单个任务
 func (p *Pool) executeTask(task taskWrapper) {
 	p.activeCount.Add(1)
-	defer p.activeCount.Add(-1)
+
+	var err error
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("worker pool task panicked: %v", r)
+			p.logger.Error("worker pool task panicked",
+				zap.Any("panic", r),
+				zap.ByteString("stack", debug.Stack()))
+		}
+		p.activeCount.Add(-1)
+		if task.done != nil {
+			select {
+			case task.done <- err:
+			default:
+				// done channel is closed or full, ignore
+				// done channel 已关闭或已满，忽略
+			}
+		}
+	}()
 
 	// Check warning threshold
 	// 检查告警阈值
@@ -172,23 +192,11 @@ func (p *Pool) executeTask(task taskWrapper) {
 
 	// Execute task
 	// 执行任务
-	var err error
 	select {
 	case <-task.ctx.Done():
 		err = ErrTaskCancelled
 	default:
 		err = task.fn(task.ctx)
-	}
-
-	// Send results
-	// 发送结果
-	if task.done != nil {
-		select {
-		case task.done <- err:
-		default:
-			// done channel is closed or full, ignore
-			// done channel 已关闭或已满，忽略
-		}
 	}
 }
 
@@ -211,12 +219,9 @@ func (p *Pool) checkWarningThreshold() {
 // Submit 提交任务并等待完成
 // 返回任务执行结果或错误（池满/已关闭）
 func (p *Pool) Submit(ctx context.Context, fn func(context.Context) error) error {
-	p.mu.RLock()
-	if p.closed {
-		p.mu.RUnlock()
-		return ErrWorkerPoolClosed
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	p.mu.RUnlock()
 
 	done := make(chan error, 1)
 	task := taskWrapper{
@@ -225,15 +230,17 @@ func (p *Pool) Submit(ctx context.Context, fn func(context.Context) error) error
 		done: done,
 	}
 
-	// Try submitting task
-	// 尝试提交任务
+	// Hold RLock across non-blocking send so Shutdown cannot close p.taskCh concurrently.
+	p.mu.RLock()
+	if p.closed {
+		p.mu.RUnlock()
+		return ErrWorkerPoolClosed
+	}
 	select {
 	case p.taskCh <- task:
-		// Task submitted, wait for results
-		// 任务已提交，等待结果
+		p.mu.RUnlock()
 	default:
-		// Queue full
-		// 队列已满
+		p.mu.RUnlock()
 		return ErrWorkerPoolFull
 	}
 
@@ -254,12 +261,9 @@ func (p *Pool) Submit(ctx context.Context, fn func(context.Context) error) error
 // SubmitAsync 异步提交任务（不等待结果）
 // 返回错误如果池已满或已关闭
 func (p *Pool) SubmitAsync(ctx context.Context, fn func(context.Context) error) error {
-	p.mu.RLock()
-	if p.closed {
-		p.mu.RUnlock()
-		return ErrWorkerPoolClosed
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	p.mu.RUnlock()
 
 	task := taskWrapper{
 		ctx:  ctx,
@@ -268,12 +272,18 @@ func (p *Pool) SubmitAsync(ctx context.Context, fn func(context.Context) error) 
 		// 异步任务不需要 done channel
 	}
 
-	// Try submitting task
-	// 尝试提交任务
+	// Hold RLock across non-blocking send so Shutdown cannot close p.taskCh concurrently.
+	p.mu.RLock()
+	if p.closed {
+		p.mu.RUnlock()
+		return ErrWorkerPoolClosed
+	}
 	select {
 	case p.taskCh <- task:
+		p.mu.RUnlock()
 		return nil
 	default:
+		p.mu.RUnlock()
 		return ErrWorkerPoolFull
 	}
 }
@@ -309,15 +319,14 @@ func (p *Pool) Shutdown(ctx context.Context) error {
 		return nil
 	}
 	p.closed = true
+	// Close task channel under write lock so Submit/SubmitAsync holding RLock can never send on a closed channel.
+	// 在写锁内关闭任务通道，确保持有读锁的 Submit/SubmitAsync 绝不会向已关闭通道发送。
+	close(p.taskCh)
 	p.mu.Unlock()
 
 	p.logger.Info("worker pool shutting down",
 		zap.Int64("activeCount", p.activeCount.Load()),
 		zap.Int("queuedCount", len(p.taskCh)))
-
-	// Close task channel, no longer accepts new tasks
-	// 关闭任务通道，不再接受新任务
-	close(p.taskCh)
 
 	// Wait for all workers to complete
 	// 等待所有 worker 完成
@@ -329,6 +338,7 @@ func (p *Pool) Shutdown(ctx context.Context) error {
 
 	select {
 	case <-done:
+		p.cancel()
 		p.logger.Info("worker pool shutdown completed")
 		return nil
 	case <-ctx.Done():

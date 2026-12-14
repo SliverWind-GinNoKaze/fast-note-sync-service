@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"time"
 
@@ -85,6 +86,8 @@ type BleveManager struct {
 	mu       sync.Mutex  // Mutex protecting open/create operations on index files // 保护索引文件打开/创建操作的互斥锁
 
 	ftsQueue    chan ftsOp     // Async FTS mutation queue consumed by ftsWorker // 由 ftsWorker 消费的异步 FTS 变更队列
+	stopCh      chan struct{}  // Closed at the start of Shutdown to unblock pending sends // Shutdown 启动时关闭，用于唤醒阻塞中的发送方
+	workerDone  chan struct{}  // Closed when ftsWorker exits // ftsWorker 退出时关闭
 	ftsWorkerWG sync.WaitGroup // Tracks the background ftsWorker goroutine // 跟踪后台 ftsWorker goroutine
 	ftsStopOnce sync.Once      // Ensures the queue is closed at most once // 保证队列只被关闭一次
 	ftsMu       sync.RWMutex   // Guards ftsQueue against send-after-close races with Shutdown // 防止 ftsQueue 在 Shutdown 时与投递发生 send-after-close 竞争
@@ -105,6 +108,16 @@ func NewBleveManager(enabled *bool, storeRaw *bool, logger *zap.Logger) *BleveMa
 	if logger == nil {
 		logger = zap.NewNop()
 	}
+
+	// Issue #413: Bleve's zapx/v17 uses 64-bit atomic operations on unaligned struct fields
+	// (interim.bytesWritten), causing an immediate panic on 32-bit platforms (e.g. ARM32).
+	// Force-disable Bleve FTS on 32-bit architectures to prevent startup/indexing crashes.
+	if en && strconv.IntSize == 32 {
+		logger.Warn("Bleve FTS is automatically disabled on 32-bit platforms to avoid 64-bit atomic alignment panic in zapx",
+			zap.Int("intSize", strconv.IntSize))
+		en = false
+	}
+
 	m := &BleveManager{
 		enabled:  en,
 		storeRaw: raw,
@@ -113,9 +126,12 @@ func NewBleveManager(enabled *bool, storeRaw *bool, logger *zap.Logger) *BleveMa
 
 	if en {
 		m.ftsQueue = make(chan ftsOp, ftsQueueSize)
+		m.stopCh = make(chan struct{})
+		m.workerDone = make(chan struct{})
 		m.ftsWorkerWG.Add(1)
 		safego.Go(logger, func() {
 			defer m.ftsWorkerWG.Done()
+			defer close(m.workerDone)
 			m.ftsWorker()
 		})
 	}
@@ -139,11 +155,15 @@ func (m *BleveManager) EnqueueUpsert(uid, vaultID int64, doc BleveNoteDoc) {
 		return // If FTS is disabled, do nothing // 若 FTS 未启用，则不进行任何操作
 	}
 	m.ftsMu.RLock()
-	defer m.ftsMu.RUnlock()
 	if m.ftsClosed {
+		m.ftsMu.RUnlock()
 		return
 	}
-	m.ftsQueue <- ftsOp{uid: uid, vaultID: vaultID, docID: doc.ID, doc: &doc}
+	select {
+	case m.ftsQueue <- ftsOp{uid: uid, vaultID: vaultID, docID: doc.ID, doc: &doc}:
+	case <-m.stopCh:
+	}
+	m.ftsMu.RUnlock()
 }
 
 // EnqueueDelete asynchronously queues a note delete from the Bleve FTS index.
@@ -153,11 +173,15 @@ func (m *BleveManager) EnqueueDelete(uid, vaultID int64, docID string) {
 		return // If FTS is disabled, do nothing // 若 FTS 未启用，则不进行任何操作
 	}
 	m.ftsMu.RLock()
-	defer m.ftsMu.RUnlock()
 	if m.ftsClosed {
+		m.ftsMu.RUnlock()
 		return
 	}
-	m.ftsQueue <- ftsOp{uid: uid, vaultID: vaultID, docID: docID}
+	select {
+	case m.ftsQueue <- ftsOp{uid: uid, vaultID: vaultID, docID: docID}:
+	case <-m.stopCh:
+	}
+	m.ftsMu.RUnlock()
 }
 
 // FlushSync forces the background worker to immediately flush all pending
@@ -170,8 +194,24 @@ func (m *BleveManager) FlushSync() {
 		return // If FTS is disabled, do nothing // 若 FTS 未启用，则不进行任何操作
 	}
 	done := make(chan struct{})
-	m.ftsQueue <- ftsOp{barrier: done}
-	<-done
+	m.ftsMu.RLock()
+	if m.ftsClosed {
+		m.ftsMu.RUnlock()
+		<-m.workerDone
+		return
+	}
+	select {
+	case m.ftsQueue <- ftsOp{barrier: done}:
+		m.ftsMu.RUnlock()
+	case <-m.stopCh:
+		m.ftsMu.RUnlock()
+		<-m.workerDone
+		return
+	}
+	select {
+	case <-done:
+	case <-m.workerDone:
+	}
 }
 
 // Shutdown stops accepting new async FTS ops, flushes all pending batches and
@@ -184,6 +224,8 @@ func (m *BleveManager) Shutdown() {
 		return // If FTS is disabled, do nothing // 若 FTS 未启用，则不进行任何操作
 	}
 	m.ftsStopOnce.Do(func() {
+		// Unblock any senders currently waiting on a full ftsQueue before acquiring ftsMu.Lock.
+		close(m.stopCh)
 		m.ftsMu.Lock()
 		m.ftsClosed = true
 		close(m.ftsQueue)
@@ -337,42 +379,51 @@ func (m *BleveManager) GetIndex(uid, vaultID int64) (bleve.Index, error) {
 	// If index path doesn't exist, create it and write meta.json
 	// 如果索引路径不存在，创建它并写入 meta.json
 	if _, statErr := os.Stat(path); os.IsNotExist(statErr) {
-		if err := os.MkdirAll(path, 0755); err != nil {
-			return nil, fmt.Errorf("failed to create index directory: %w", err)
-		}
-
-		// Write meta.json
-		// 写入 meta.json
-		meta := BleveMeta{
-			FtsBleveStoreRaw: m.storeRaw,
-			Version:          1,
-		}
-		metaData, marshalErr := json.Marshal(meta)
-		if marshalErr == nil {
-			_ = os.WriteFile(metaPath, metaData, 0644)
-		}
-
-		// Create a new Bleve index mapping
-		// 创建全新 Bleve 索引映射
-		mapping := m.createIndexMapping()
-		index, openErr = bleve.New(path, mapping)
+		index, openErr = m.createNewIndexLocked(path)
 		if openErr != nil {
-			return nil, fmt.Errorf("failed to create new bleve index: %w", openErr)
+			return nil, openErr
 		}
 	} else {
 		// Open existing Bleve index
 		// 打开已存在的 Bleve 索引
 		index, openErr = bleve.Open(path)
 		if openErr != nil {
-			// If failed to open, might be corrupted, delete and recreate
-			// 如果打开失败可能是索引损坏，尝试删除重建
+			// If failed to open, might be corrupted, delete and recreate in-place without recursive locking
+			// 如果打开失败可能是索引损坏，清理后直接就地重建（严禁持锁递归调用 GetIndex）
 			m.logger.Warn("failed to open bleve index, trying to recreate", zap.String("path", path), zap.Error(openErr))
 			_ = m.closeAndClean(uid, vaultID)
-			return m.GetIndex(uid, vaultID)
+			index, openErr = m.createNewIndexLocked(path)
+			if openErr != nil {
+				return nil, openErr
+			}
 		}
 	}
 
 	m.indexes.Store(key, index)
+	return index, nil
+}
+
+// createNewIndexLocked creates a fresh Bleve index at path and writes its meta.json.
+// Caller must hold m.mu.
+// createNewIndexLocked 在 path 处创建全新 Bleve 索引并写入 meta.json（调用方必须持有 m.mu）。
+func (m *BleveManager) createNewIndexLocked(path string) (bleve.Index, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return nil, fmt.Errorf("failed to create index parent directory: %w", err)
+	}
+
+	indexMapping := m.createIndexMapping()
+	index, err := bleve.New(path, indexMapping)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create new bleve index: %w", err)
+	}
+
+	meta := BleveMeta{
+		FtsBleveStoreRaw: m.storeRaw,
+		Version:          1,
+	}
+	if metaData, marshalErr := json.Marshal(meta); marshalErr == nil {
+		_ = os.WriteFile(filepath.Join(path, "meta.json"), metaData, 0644)
+	}
 	return index, nil
 }
 

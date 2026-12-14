@@ -14,15 +14,10 @@ import (
 	"github.com/gin-gonic/gin"
 	ut "github.com/go-playground/universal-translator"
 	"github.com/lxzan/gws"
+	"go.uber.org/zap"
 )
 
 var methodLimiters = limiter.NewMethodLimiter().AddBuckets(
-	limiter.BucketRule{
-		Key:          "/auth",
-		FillInterval: time.Second,
-		Capacity:     10,
-		Quantum:      10,
-	},
 	limiter.BucketRule{
 		Key:          "/api/user/login",
 		FillInterval: time.Second,
@@ -30,9 +25,9 @@ var methodLimiters = limiter.NewMethodLimiter().AddBuckets(
 		Quantum:      1,
 	},
 	limiter.BucketRule{
-		Key:          "/api/share/verify",
+		Key:          "/api/user/register",
 		FillInterval: time.Second,
-		Capacity:     10,
+		Capacity:     5,
 		Quantum:      1,
 	},
 	limiter.BucketRule{
@@ -41,7 +36,43 @@ var methodLimiters = limiter.NewMethodLimiter().AddBuckets(
 		Capacity:     10,
 		Quantum:      1,
 	},
+	limiter.BucketRule{
+		Key:          "/api/share/file",
+		FillInterval: time.Second,
+		Capacity:     20,
+		Quantum:      2,
+	},
+	limiter.BucketRule{
+		Key:          "/api/user/auth/oidc/start",
+		FillInterval: time.Second,
+		Capacity:     10,
+		Quantum:      1,
+	},
+	limiter.BucketRule{
+		Key:          "/api/user/auth/oidc/start/:providerID",
+		FillInterval: time.Second,
+		Capacity:     10,
+		Quantum:      1,
+	},
 )
+
+var defaultTrustedProxies = []string{"127.0.0.1", "::1"}
+
+func configureTrustedProxies(r *gin.Engine, trustedProxies []string, logger *zap.Logger) {
+	proxies := trustedProxies
+	if len(proxies) == 0 {
+		proxies = defaultTrustedProxies
+	}
+	if err := r.SetTrustedProxies(proxies); err != nil {
+		if logger != nil {
+			logger.Warn("invalid trusted proxies configuration, falling back to loopback only",
+				zap.Strings("trustedProxies", proxies),
+				zap.Error(err),
+			)
+		}
+		_ = r.SetTrustedProxies(defaultTrustedProxies)
+	}
+}
 
 func NewRouter(frontendFiles embed.FS, appContainer *app.App, uni *ut.UniversalTranslator) *gin.Engine {
 
@@ -90,6 +121,7 @@ func NewRouter(frontendFiles embed.FS, appContainer *app.App, uni *ut.UniversalT
 	initWebSocketRoutes(wss, appContainer)
 
 	r := gin.New()
+	configureTrustedProxies(r, cfg.Server.TrustedProxies, appContainer.Logger())
 	r.Use(middleware.Proxy(cfg.Server.TrustedProxies))
 	r.Use(middleware.Cors(cfg.Server.CORSAllowedOrigins, cfg.Server.ExtApiUrl))
 	if len(cfg.Server.CustomResponseHeaders) > 0 {
@@ -128,6 +160,7 @@ func NewRouter(frontendFiles embed.FS, appContainer *app.App, uni *ut.UniversalT
 func NewWebGuiRouter(frontendFiles embed.FS, appContainer *app.App) *gin.Engine {
 	cfg := appContainer.Config()
 	r := gin.New()
+	configureTrustedProxies(r, cfg.Server.TrustedProxies, appContainer.Logger())
 	r.Use(middleware.Proxy(cfg.Server.TrustedProxies))
 	r.Use(middleware.Cors(cfg.Server.CORSAllowedOrigins, cfg.Server.ExtApiUrl))
 	if len(cfg.Server.CustomResponseHeaders) > 0 {
@@ -145,6 +178,7 @@ func NewWebGuiRouter(frontendFiles embed.FS, appContainer *app.App) *gin.Engine 
 func NewShareRouter(frontendFiles embed.FS, appContainer *app.App) *gin.Engine {
 	cfg := appContainer.Config()
 	r := gin.New()
+	configureTrustedProxies(r, cfg.Server.TrustedProxies, appContainer.Logger())
 	r.Use(middleware.Proxy(cfg.Server.TrustedProxies))
 	r.Use(middleware.Cors(cfg.Server.CORSAllowedOrigins, cfg.Server.ExtApiUrl))
 	if len(cfg.Server.CustomResponseHeaders) > 0 {
