@@ -98,11 +98,11 @@ type SyncLogRepository interface {
 
 	// List retrieves sync logs for a user with filtering and pagination
 	// List 按条件分页查询用户的同步日志
-	List(ctx context.Context, uid int64, logType, action string, page, pageSize int) ([]*SyncLog, int64, error)
+	List(ctx context.Context, uid int64, logType, action, keyword string, page, pageSize int) ([]*SyncLog, int64, error)
 
 	// ListByVault retrieves sync logs for a user filtered by vaultID (if > 0), logType, and action with pagination.
 	// ListByVault 按仓库 ID（大于 0 时生效）、日志类型、操作类型分页查询用户的同步日志。
-	ListByVault(ctx context.Context, uid int64, vaultID int64, logType, action string, page, pageSize int) ([]*SyncLog, int64, error)
+	ListByVault(ctx context.Context, uid int64, vaultID int64, logType, action, keyword string, page, pageSize int) ([]*SyncLog, int64, error)
 
 	// CleanupByTime removes sync logs older than the given timestamp for a specific user
 	// CleanupByTime 清理指定用户在指定时间戳之前的同步日志

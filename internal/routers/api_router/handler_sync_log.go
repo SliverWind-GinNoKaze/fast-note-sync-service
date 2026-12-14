@@ -78,7 +78,7 @@ func (h *SyncLogHandler) List(c *gin.Context) {
 
 	pager := pkgapp.NewPager(c)
 
-	list, total, err := h.App.SyncLogService.List(ctx, uid, vaultID, params.Type, params.Action, pager.Page, pager.PageSize)
+	list, total, err := h.App.SyncLogService.List(ctx, uid, vaultID, params.Type, params.Action, params.Keyword, pager.Page, pager.PageSize)
 	if err != nil {
 		h.syncLogErr(ctx, "SyncLogHandler.List", err)
 		apperrors.ErrorResponse(c, err)

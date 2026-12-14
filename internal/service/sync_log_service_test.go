@@ -153,7 +153,7 @@ func TestSyncLogService_List_DelegatesVaultFilterToSQL(t *testing.T) {
 		{ID: 11, UID: 1, VaultID: 2, Type: domain.SyncLogTypeNote, Action: domain.SyncLogActionModify, Path: "v2/a.md"},
 		{ID: 12, UID: 1, VaultID: 2, Type: domain.SyncLogTypeNote, Action: domain.SyncLogActionCreate, Path: "v2/b.md"},
 	}
-	repo.On("ListByVault", mock.Anything, int64(1), int64(2), "note", "modify", 1, 10).
+	repo.On("ListByVault", mock.Anything, int64(1), int64(2), "note", "modify", "", 1, 10).
 		Return(expectedLogs, int64(2), nil)
 
 	svc := NewSyncLogService(repo, zap.NewNop())
@@ -163,12 +163,12 @@ func TestSyncLogService_List_DelegatesVaultFilterToSQL(t *testing.T) {
 		_ = svc.Shutdown(ctx)
 	}()
 
-	items, total, err := svc.List(context.Background(), 1, 2, "note", "modify", 1, 10)
+	items, total, err := svc.List(context.Background(), 1, 2, "note", "modify", "", 1, 10)
 	assert.NoError(t, err)
 	assert.Equal(t, int64(2), total)
 	assert.Len(t, items, 2)
 	assert.Equal(t, int64(2), items[0].VaultID)
 	assert.Equal(t, "v2/a.md", items[0].Path)
-	repo.AssertCalled(t, "ListByVault", mock.Anything, int64(1), int64(2), "note", "modify", 1, 10)
+	repo.AssertCalled(t, "ListByVault", mock.Anything, int64(1), int64(2), "note", "modify", "", 1, 10)
 	repo.AssertNotCalled(t, "List", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 }

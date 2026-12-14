@@ -2,6 +2,7 @@ package dao
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -357,7 +358,7 @@ func TestSyncLogRepository_ListByVault_CleanupByTime_And_ConcurrentInit(t *testi
 				VaultID:   vaultID,
 				Type:      domain.SyncLogTypeNote,
 				Action:    domain.SyncLogActionModify,
-				Path:      "a.md",
+				Path:      fmt.Sprintf("note-%d.md", idx),
 				Status:    1,
 				CreatedAt: timex.Time(ts),
 			}, uid)
@@ -367,7 +368,7 @@ func TestSyncLogRepository_ListByVault_CleanupByTime_And_ConcurrentInit(t *testi
 	wg.Wait()
 
 	// ListByVault for vault 1 vs vault 2 vs all (List)
-	v1Logs, v1Total, err := repo.ListByVault(ctx, uid, 1, "", "", 1, 2)
+	v1Logs, v1Total, err := repo.ListByVault(ctx, uid, 1, "", "", "", 1, 2)
 	require.NoError(t, err)
 	assert.Equal(t, int64(3), v1Total)
 	assert.Len(t, v1Logs, 2)
@@ -375,16 +376,27 @@ func TestSyncLogRepository_ListByVault_CleanupByTime_And_ConcurrentInit(t *testi
 		assert.Equal(t, int64(1), l.VaultID)
 	}
 
-	allLogs, allTotal, err := repo.List(ctx, uid, "", "", 1, 10)
+	allLogs, allTotal, err := repo.List(ctx, uid, "", "", "", 1, 10)
 	require.NoError(t, err)
 	assert.Equal(t, int64(6), allTotal)
 	assert.Len(t, allLogs, 6)
+
+	// Keyword filter is case-insensitive and escapes LIKE wildcards.
+	kwLogs, kwTotal, err := repo.ListByVault(ctx, uid, 0, "", "", "NOTE-1", 1, 10)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), kwTotal)
+	require.Len(t, kwLogs, 1)
+	assert.Equal(t, "note-1.md", kwLogs[0].Path)
+
+	_, wildcardTotal, err := repo.ListByVault(ctx, uid, 0, "", "", "%", 1, 10)
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), wildcardTotal, "LIKE wildcard in keyword must be treated literally")
 
 	// CleanupByTime: cutoff at baseTime + 2.5h should delete idx 0, 1, 2 (3 rows), keeping idx 3, 4, 5 (3 rows)
 	cutoffMs := baseTime.Add(150 * time.Minute).UnixMilli()
 	require.NoError(t, repo.CleanupByTime(ctx, cutoffMs, uid))
 
-	afterLogs, afterTotal, err := repo.List(ctx, uid, "", "", 1, 10)
+	afterLogs, afterTotal, err := repo.List(ctx, uid, "", "", "", 1, 10)
 	require.NoError(t, err)
 	assert.Equal(t, int64(3), afterTotal)
 	assert.Len(t, afterLogs, 3)
@@ -403,7 +415,7 @@ func TestSyncLogDirectionFilters(t *testing.T) {
 		}, uid))
 	}
 	for _, direction := range []string{"pull", "push"} {
-		rows, total, err := repo.ListByVault(ctx, uid, 1, direction, "sync_start", 1, 20)
+		rows, total, err := repo.ListByVault(ctx, uid, 1, direction, "sync_start", "", 1, 20)
 		require.NoError(t, err)
 		require.Equal(t, int64(1), total)
 		require.Len(t, rows, 1)
