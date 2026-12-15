@@ -56,6 +56,9 @@ type SettingRepository interface {
 	// ListByPathHash 根据路径哈希获取配置列表（处理重复记录）
 	ListByPathHash(ctx context.Context, pathHash string, vaultID, uid int64) ([]*Setting, error)
 
+	// GetByID 根据 ID 获取配置
+	GetByID(ctx context.Context, id, uid int64) (*Setting, error)
+
 	// Create 创建配置
 	Create(ctx context.Context, setting *Setting, uid int64) (*Setting, error)
 

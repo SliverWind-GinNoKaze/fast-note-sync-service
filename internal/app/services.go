@@ -12,8 +12,9 @@ type Services struct {
 	UserService        service.UserService
 	TokenService       service.TokenService
 	FileService        service.FileService
-	SettingService     service.SettingService
-	NoteHistoryService service.NoteHistoryService
+	SettingService        service.SettingService
+	SettingHistoryService service.SettingHistoryService
+	NoteHistoryService    service.NoteHistoryService
 	ConflictService    service.ConflictService
 	ShareService       service.ShareService
 	NoteLinkService    service.NoteLinkService
@@ -67,6 +68,9 @@ func initServices(cfg *AppConfig, infra *Infra, repos *Repositories, logger *zap
 		repos.BackupRepo,
 		logger,
 	)
+	if hook, ok := s.VaultService.(service.VaultSettingHistoryHook); ok {
+		hook.SetSettingHistoryRepository(repos.SettingHistoryRepo)
+	}
 	s.StorageService = service.NewStorageService(repos.StorageRepo, &cfg.Storage, &cfg.User)
 	s.BackupService = service.NewBackupService(repos.BackupRepo, repos.NoteRepo, repos.FolderRepo, repos.FileRepo, repos.VaultRepo, s.StorageService, &cfg.Storage, cfg.App.TempPath, logger)
 	s.GitSyncService = service.NewGitSyncService(repos.GitSyncRepo, repos.NoteRepo, repos.FolderRepo, repos.FileRepo, repos.VaultRepo, repos.SettingRepo, &cfg.Git, logger)
@@ -85,6 +89,10 @@ func initServices(cfg *AppConfig, infra *Infra, repos *Repositories, logger *zap
 	s.OIDCService = service.NewOIDCService(repos.UserRepo, repos.OIDCIdentityRepo, s.TokenService)
 	s.FileService = service.NewFileService(repos.UserRepo, repos.FileRepo, repos.NoteRepo, s.VaultService, s.FolderService, s.BackupService, s.GitSyncService, s.SyncLogService, svcConfig)
 	s.SettingService = service.NewSettingService(repos.SettingRepo, s.VaultService, s.SyncLogService, svcConfig)
+	if hook, ok := s.SettingService.(service.SettingHistoryHook); ok {
+		hook.SetSettingHistoryRepository(repos.SettingHistoryRepo)
+	}
+	s.SettingHistoryService = service.NewSettingHistoryService(repos.SettingHistoryRepo, repos.SettingRepo, s.VaultService, s.SyncLogService, svcConfig)
 	s.NoteHistoryService = service.NewNoteHistoryService(repos.NoteHistoryRepo, repos.NoteRepo, repos.UserRepo, s.VaultService, s.FolderService, s.NoteService, s.BackupService, s.GitSyncService, logger, &svcConfig.App)
 	s.ConflictService = service.NewConflictService(repos.NoteRepo, s.VaultService, logger)
 	s.ShareService = service.NewShareService(repos.ShareRepo, infra.TokenManager, repos.NoteRepo, repos.FileRepo, repos.VaultRepo, logger, svcConfig)

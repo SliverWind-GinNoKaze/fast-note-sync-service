@@ -20,6 +20,12 @@ func (d *Dao) GetSettingFolderPath(uid int64, settingID int64) string {
 	return filepath.Join("storage", "vault", fmt.Sprintf("u_%d", uid), "setting", fmt.Sprintf("s_%d", settingID))
 }
 
+// GetSettingHistoryFolderPath gets the setting history storage path
+// GetSettingHistoryFolderPath 获取配置历史存储路径
+func (d *Dao) GetSettingHistoryFolderPath(uid int64, historyID int64) string {
+	return filepath.Join("storage", "vault", fmt.Sprintf("u_%d", uid), "setting_history", fmt.Sprintf("sh_%d", historyID))
+}
+
 // GetFileFolderPath gets the file folder path
 // GetFileFolderPath 获取文件目录路径
 func (d *Dao) GetFileFolderPath(uid int64, fileID int64) string {

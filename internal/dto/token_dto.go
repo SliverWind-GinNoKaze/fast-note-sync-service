@@ -83,3 +83,20 @@ type TokenLogResponse struct {
 type TokenLogListRequest struct {
 	pkgapp.PaginationRequest
 }
+
+// PluginTokenDTO token info returned to plugin-side client management
+// PluginTokenDTO 插件侧客户端管理返回的令牌信息
+type PluginTokenDTO struct {
+	TokenResponse
+	IsCurrent bool `json:"isCurrent"`
+	Editable  bool `json:"editable"`
+	Revocable bool `json:"revocable"`
+}
+
+// PluginTokenListResponse plugin-side token list response
+// PluginTokenListResponse 插件侧令牌列表响应
+type PluginTokenListResponse struct {
+	List           []*PluginTokenDTO `json:"list"`
+	CurrentTokenID int64             `json:"currentTokenId"`
+	CanManage      bool              `json:"canManage"`
+}

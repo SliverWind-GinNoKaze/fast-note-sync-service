@@ -120,14 +120,24 @@ type vaultService struct {
 	folderRepo  domain.FolderRepository
 	logRepo     domain.SyncLogRepository
 	historyRepo domain.NoteHistoryRepository
-	linkRepo    domain.NoteLinkRepository
-	settingRepo domain.SettingRepository
-	ftsRepo     domain.NoteFTSRepository
-	shareRepo   domain.UserShareRepository
-	gitRepo     domain.GitSyncRepository
-	backupRepo  domain.BackupRepository
-	logger      *zap.Logger
-	sf          *singleflight.Group
+	linkRepo           domain.NoteLinkRepository
+	settingRepo        domain.SettingRepository
+	settingHistoryRepo domain.SettingHistoryRepository
+	ftsRepo            domain.NoteFTSRepository
+	shareRepo          domain.UserShareRepository
+	gitRepo            domain.GitSyncRepository
+	backupRepo         domain.BackupRepository
+	logger             *zap.Logger
+	sf                 *singleflight.Group
+}
+
+// VaultSettingHistoryHook allows injecting setting history repo after construction.
+type VaultSettingHistoryHook interface {
+	SetSettingHistoryRepository(repo domain.SettingHistoryRepository)
+}
+
+func (s *vaultService) SetSettingHistoryRepository(repo domain.SettingHistoryRepository) {
+	s.settingHistoryRepo = repo
 }
 
 // NewVaultService creates VaultService instance
@@ -482,6 +492,11 @@ func (s *vaultService) Delete(ctx context.Context, uid int64, id int64) error {
 	if s.settingRepo != nil {
 		if err := s.settingRepo.DeleteByVaultID(ctx, id, uid); err != nil && s.logger != nil {
 			s.logger.Warn("failed to cleanup settings when deleting vault", zap.Int64("vaultID", id), zap.Error(err))
+		}
+	}
+	if s.settingHistoryRepo != nil {
+		if err := s.settingHistoryRepo.DeleteByVaultID(ctx, id, uid); err != nil && s.logger != nil {
+			s.logger.Warn("failed to cleanup setting history when deleting vault", zap.Int64("vaultID", id), zap.Error(err))
 		}
 	}
 

@@ -111,6 +111,17 @@ func (r *settingRepository) fillSettingContent(uid int64, s *domain.Setting) err
 	return nil
 }
 
+// GetByID retrieves setting by ID
+// GetByID 根据 ID 获取配置
+func (r *settingRepository) GetByID(ctx context.Context, id, uid int64) (*domain.Setting, error) {
+	u := r.setting(uid).Setting
+	m, err := u.WithContext(ctx).Where(u.ID.Eq(id)).First()
+	if err != nil {
+		return nil, err
+	}
+	return r.toDomain(m, uid)
+}
+
 // GetByPathHash retrieves setting by path hash
 // GetByPathHash 根据路径哈希获取配置
 func (r *settingRepository) GetByPathHash(ctx context.Context, pathHash string, vaultID, uid int64) (*domain.Setting, error) {

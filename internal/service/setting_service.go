@@ -88,15 +88,26 @@ type SettingService interface {
 // settingService implementation of SettingService interface
 // settingService 实现 SettingService 接口
 type settingService struct {
-	settingRepo    domain.SettingRepository // Setting repository // 配置仓库
-	vaultService   VaultService             // Vault service // 仓库服务
-	syncLogService SyncLogService           // Sync log service // 同步日志服务
-	sf             *singleflight.Group      // Singleflight group // 并发请求合并组
-	kmu            *keyedmutex.KeyedMutex   // Per-key mutex for write paths // 写路径按 key 互斥锁
-	clientType     string                   // Client type // 客户端类型
-	clientName     string                   // Client name // 客户端名称
-	clientVer      string                   // Client version // 客户端版本
-	config         *ServiceConfig           // Service configuration // 服务配置
+	settingRepo    domain.SettingRepository       // Setting repository // 配置仓库
+	historyRepo    domain.SettingHistoryRepository // Setting history repository // 配置历史仓库
+	vaultService   VaultService                   // Vault service // 仓库服务
+	syncLogService SyncLogService                 // Sync log service // 同步日志服务
+	sf             *singleflight.Group            // Singleflight group // 并发请求合并组
+	kmu            *keyedmutex.KeyedMutex         // Per-key mutex for write paths // 写路径按 key 互斥锁
+	clientType     string                         // Client type // 客户端类型
+	clientName     string                         // Client name // 客户端名称
+	clientVer      string                         // Client version // 客户端版本
+	config         *ServiceConfig                 // Service configuration // 服务配置
+}
+
+// SettingHistoryHook allows injecting the setting history repository after construction.
+// SettingHistoryHook 允许在构造后注入配置历史仓库。
+type SettingHistoryHook interface {
+	SetSettingHistoryRepository(repo domain.SettingHistoryRepository)
+}
+
+func (s *settingService) SetSettingHistoryRepository(repo domain.SettingHistoryRepository) {
+	s.historyRepo = repo
 }
 
 // NewSettingService creates SettingService instance
@@ -247,6 +258,8 @@ func (s *settingService) ModifyOrCreate(ctx context.Context, uid int64, params *
 
 		// Set action
 		// 设置 action
+		oldContentHash := setting.ContentHash
+		oldAction := setting.Action
 		var action domain.SettingAction
 		if setting.Action == domain.SettingActionDelete {
 			action = domain.SettingActionCreate
@@ -269,6 +282,10 @@ func (s *settingService) ModifyOrCreate(ctx context.Context, uid int64, params *
 		updated, err := s.settingRepo.Update(ctx, setting, uid)
 		if err != nil {
 			return false, nil, code.ErrorDBQuery.WithDetails(err.Error())
+		}
+
+		if oldAction == domain.SettingActionDelete || oldContentHash != updated.ContentHash {
+			recordSettingHistorySnapshot(ctx, s.historyRepo, s.config, uid, updated, updated.Content, updated.ContentHash, updated.Size, s.clientType, s.clientName, s.clientVer)
 		}
 
 		// Log content modify // 记录内容变更日志
@@ -297,6 +314,8 @@ func (s *settingService) ModifyOrCreate(ctx context.Context, uid int64, params *
 	if err != nil {
 		return false, nil, code.ErrorDBQuery.WithDetails(err.Error())
 	}
+
+	recordSettingHistorySnapshot(ctx, s.historyRepo, s.config, uid, created, created.Content, created.ContentHash, created.Size, s.clientType, s.clientName, s.clientVer)
 
 	// Log create // 记录新建日志
 	if s.syncLogService != nil {
@@ -524,6 +543,12 @@ func (s *settingService) Rename(ctx context.Context, uid int64, params *dto.Sett
 		return nil, code.ErrorDBQuery.WithDetails(err.Error())
 	}
 
+	if s.historyRepo != nil && newSettingCreated.ID != n.ID {
+		if err := s.historyRepo.MigrateSetting(ctx, n.ID, newSettingCreated.ID, params.NewPath, params.NewPathHash, uid); err != nil {
+			zap.L().Warn("Failed to migrate setting history on rename", zap.Int64("uid", uid), zap.Int64("oldSettingID", n.ID), zap.Int64("newSettingID", newSettingCreated.ID), zap.Error(err))
+		}
+	}
+
 	// Log rename // 记录重命名日志
 	if s.syncLogService != nil {
 		s.syncLogService.Log(uid, vaultID, domain.SyncLogTypeSetting, domain.SyncLogActionRename, "path", newSettingCreated.Path, newSettingCreated.PathHash, s.clientType, s.clientName, s.clientVer, newSettingCreated.Size)
@@ -570,6 +595,9 @@ func (s *settingService) ClearByVault(ctx context.Context, uid int64, vaultName 
 	vaultID, err := s.vaultService.MustGetID(ctx, uid, vaultName)
 	if err != nil {
 		return err
+	}
+	if s.historyRepo != nil {
+		_ = s.historyRepo.DeleteByVaultID(ctx, vaultID, uid)
 	}
 	return s.settingRepo.DeleteByVaultID(ctx, vaultID, uid)
 }

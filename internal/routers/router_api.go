@@ -48,8 +48,10 @@ func registerAPIRoutes(r *gin.Engine, appContainer *app.App, wss *pkgapp.Websock
 		backupHandler := api_router.NewBackupHandler(appContainer)
 		gitSyncHandler := api_router.NewGitSyncHandler(appContainer)
 		settingHandler := api_router.NewSettingHandler(appContainer, wss)
+		settingHistoryHandler := api_router.NewSettingHistoryHandler(appContainer, wss)
 		syncLogHandler := api_router.NewSyncLogHandler(appContainer)
 		tokenHandler := api_router.NewTokenHandler(appContainer)
+		pluginTokenHandler := api_router.NewPluginTokenHandler(appContainer, wss)
 		stytchOAuthHandler := api_router.NewStytchOAuthHandler(appContainer)
 		oidcHandler := api_router.NewOIDCHandler(appContainer)
 
@@ -172,6 +174,15 @@ func registerAPIRoutes(r *gin.Engine, appContainer *app.App, wss *pkgapp.Websock
 			auth.DELETE("/setting", settingHandler.Delete)
 			auth.POST("/setting/rename", settingHandler.Rename)
 			auth.GET("/settings", settingHandler.List)
+			auth.GET("/setting/history", settingHistoryHandler.Get)
+			auth.GET("/setting/histories", settingHistoryHandler.List)
+			auth.PUT("/setting/history/restore", settingHistoryHandler.Restore)
+
+			// Restricted plugin-side token management (admin manual full-scope token only)
+			auth.GET("/plugin/tokens", pluginTokenHandler.List)
+			auth.PUT("/plugin/token/:id", pluginTokenHandler.Update)
+			auth.DELETE("/plugin/token/:id", pluginTokenHandler.Revoke)
+			auth.GET("/plugin/token/:id/logs", pluginTokenHandler.ListLogs)
 
 			// Vault discovery is required before REST clients can address note,
 			// file, and folder APIs. Mutating vault operations remain WebGUI-only.

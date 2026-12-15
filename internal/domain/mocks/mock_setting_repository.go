@@ -23,6 +23,14 @@ func (m *MockSettingRepository) GetByPathHash(ctx context.Context, pathHash stri
 	return args.Get(0).(*domain.Setting), args.Error(1)
 }
 
+func (m *MockSettingRepository) GetByID(ctx context.Context, id, uid int64) (*domain.Setting, error) {
+	args := m.Called(ctx, id, uid)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).(*domain.Setting), args.Error(1)
+}
+
 func (m *MockSettingRepository) ListByPathHash(ctx context.Context, pathHash string, vaultID, uid int64) ([]*domain.Setting, error) {
 	args := m.Called(ctx, pathHash, vaultID, uid)
 	if args.Get(0) == nil {
