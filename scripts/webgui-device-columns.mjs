@@ -15,8 +15,13 @@ const imports = {}
 
 function updateChunk(prefix, transform) {
   const matches = assets.filter(f => f.startsWith(prefix + '-') && f.endsWith('.js'))
-  assert.equal(matches.length, 1, prefix)
-  const path = '/assets/' + matches[0]
+  let asset = matches.length === 1 ? matches[0] : null
+  if (!asset && matches.length > 1) {
+    const dictionaries = matches.filter(f => fs.readFileSync(root + '/assets/' + f, 'utf8').includes('ui.common.title'))
+    if (dictionaries.length === 1) asset = dictionaries[0]
+  }
+  assert.ok(asset, prefix + ' matched ' + matches.length + ' chunks: ' + matches.join(','))
+  const path = '/assets/' + asset
   const content = transform(fs.readFileSync(root + path, 'utf8'))
   files.set(path, content)
   imports[path] = path + '?v=' + createHash('sha256').update(content).digest('hex').slice(0, 12)

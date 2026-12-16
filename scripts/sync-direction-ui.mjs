@@ -13,8 +13,13 @@ const files = new Map()
 const imports = {}
 function updateChunk(prefix, transform) {
   const matches = assets.filter(f => f.startsWith(prefix + '-') && f.endsWith('.js'))
-  assert.equal(matches.length, 1, prefix)
-  const path = '/assets/' + matches[0]
+  let asset = matches.length === 1 ? matches[0] : null
+  if (!asset && matches.length > 1) {
+    const dictionaries = matches.filter(f => fs.readFileSync(root + '/assets/' + f, 'utf8').includes('ui.common.title'))
+    if (dictionaries.length === 1) asset = dictionaries[0]
+  }
+  assert.ok(asset, prefix + ' matched ' + matches.length + ' chunks: ' + matches.join(','))
+  const path = '/assets/' + asset
   const content = transform(fs.readFileSync(root + path, 'utf8'))
   files.set(path, content)
   imports[path] = path + '?v=' + createHash('sha256').update(content).digest('hex').slice(0, 12)
@@ -55,7 +60,7 @@ updateChunk('sync-log-manager', source => {
     replaceOnce('folder:"#1E88E5"', 'folder:"#1E88E5",pull:"#0369a1",push:"#6d28d9"')
     replaceOnce('children:e.path.split("/").pop()', 'children:"sync_start"===e.action?"—":e.path.split("/").pop()')
     replaceOnce('children:j(e.size)', 'children:"sync_start"===e.action?"—":j(e.size)')
-    replaceOnce('1===r?i.jsxs(V,', '1===r&&"sync_start"===e.action?i.jsx(V,{variant:"outline",children:g("ui.syncLog.statusRequested")}):1===r?i.jsxs(V,')
+    replaceOnce('(r=e.status,1===r?', '(r=e.status,1===r&&"sync_start"===e.action?i.jsx(z,{variant:"outline",children:g("ui.syncLog.statusRequested")}):1===r?')
     replaceOnce('overflow-x-auto",children:i.jsxs(y,', 'overflow-x-auto",tabIndex:0,role:"region","aria-label":g("ui.syncLog.title"),children:i.jsxs(y,')
     source = source.replaceAll('i.jsx(S,{className:', 'i.jsx(S,{scope:"col",className:')
   }
@@ -66,9 +71,15 @@ updateChunk('sync-log-manager', source => {
 // The service caches hashed assets for a year. Redirect imports before module preload.
 const index = fs.readFileSync(root + '/index.html', 'utf8')
 const marker = '<script type="module"'
+const mapPattern = /<script type="importmap" id="sync-directions">(.*?)<\/script>\s*/
+const existing = index.match(mapPattern)
+const merged = existing ? JSON.parse(existing[1]).imports ?? {} : {}
+Object.assign(merged, imports)
+const map = '<script type="importmap" id="sync-directions">' + JSON.stringify({imports: merged}) + '</script>'
 assert.ok(index.includes(marker))
-const map = '<script type="importmap" id="sync-directions">' + JSON.stringify({imports}) + '</script>'
-files.set('/index.html', index.replace(/<script type="importmap" id="sync-directions">.*?<\/script>\s*/, '').replace(marker, map + '\n  ' + marker))
+files.set('/index.html', existing
+  ? index.replace(mapPattern, map + '\n  ')
+  : index.replace(marker, map + '\n  ' + marker))
 for (const [path, text] of files) {
   const file = root + path
   if (!check) {

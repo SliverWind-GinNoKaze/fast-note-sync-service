@@ -14,8 +14,13 @@ const imports = {}
 
 function updateChunk(prefix, transform) {
   const matches = assets.filter(f => f.startsWith(prefix + '-') && f.endsWith('.js'))
-  assert.equal(matches.length, 1, prefix)
-  const path = '/assets/' + matches[0]
+  let asset = matches.length === 1 ? matches[0] : null
+  if (!asset && matches.length > 1) {
+    const dictionaries = matches.filter(f => fs.readFileSync(root + '/assets/' + f, 'utf8').includes('ui.common.title'))
+    if (dictionaries.length === 1) asset = dictionaries[0]
+  }
+  assert.ok(asset, prefix + ' matched ' + matches.length + ' chunks: ' + matches.join(','))
+  const path = '/assets/' + asset
   const content = transform(fs.readFileSync(root + path, 'utf8'))
   files.set(path, content)
   imports[path] = path + '?v=' + createHash('sha256').update(content).digest('hex').slice(0, 12)
@@ -56,8 +61,8 @@ updateChunk('sync-log-manager', source => {
     )
     // Search input state, debounced applied keyword and match count.
     replaceOnce(
-      '[A,B]=s.useState(1),[T,$]=s.useState(1),I=s.useCallback(()=>{L(!0),x({vault:"all"===C?void 0:C,type:"all"===V?void 0:V,action:"all"===M?void 0:M,page:A,pageSize:20},e=>{var s;p(e.list||[]);const a=(null==(s=e.pager)?void 0:s.totalRows)||0;$(Math.max(1,Math.ceil(a/20))),L(!1)},()=>{L(!1)})},[x,C,V,M,A]);s.useEffect(()=>{u(e=>S(e))},[u]),s.useEffect(()=>{I()},[I]),',
-      '[A,B]=s.useState(1),[T,$]=s.useState(1),[kw,setKw]=s.useState(""),[kwA,setKwA]=s.useState(""),[matchTotal,setMatchTotal]=s.useState(0),I=s.useCallback(()=>{L(!0),x({vault:"all"===C?void 0:C,type:"all"===V?void 0:V,action:"all"===M?void 0:M,keyword:kwA||void 0,page:A,pageSize:20},e=>{var s;p(e.list||[]);const a=(null==(s=e.pager)?void 0:s.totalRows)||0;setMatchTotal(a),$(Math.max(1,Math.ceil(a/20))),L(!1)},()=>{L(!1)})},[x,C,V,M,A,kwA]);s.useEffect(()=>{u(e=>S(e))},[u]),s.useEffect(()=>{const t=setTimeout(()=>{setKwA(kw),B(1)},250);return()=>clearTimeout(t)},[kw]),s.useEffect(()=>{I()},[I]),'
+      '[h,p]=s.useState([]),[y,L]=s.useState(!1),[k,S]=s.useState([]),[C,F]=s.useState(e||"all"),[z,M]=s.useState("all"),[V,A]=s.useState("all"),[P,B]=s.useState(1),[T,$]=s.useState(1),I=s.useCallback(()=>{L(!0),x({vault:"all"===C?void 0:C,type:"all"===z?void 0:z,action:"all"===V?void 0:V,page:P,pageSize:20},e=>{var s;p(e.list||[]);const a=(null==(s=e.pager)?void 0:s.totalRows)||0;$(Math.max(1,Math.ceil(a/20))),L(!1)},()=>{L(!1)})},[x,C,z,V,P]);s.useEffect(()=>{u(e=>S(e))},[u]),s.useEffect(()=>{I()},[I]),s.useEffect(()=>{e&&e!==C?(F(e),B(1)):e||"all"===C||(F("all"),B(1))},[e,C]);',
+      '[h,p]=s.useState([]),[y,L]=s.useState(!1),[k,S]=s.useState([]),[C,F]=s.useState(e||"all"),[z,M]=s.useState("all"),[V,A]=s.useState("all"),[P,B]=s.useState(1),[T,$]=s.useState(1),[kw,setKw]=s.useState(""),[kwA,setKwA]=s.useState(""),[matchTotal,setMatchTotal]=s.useState(0),I=s.useCallback(()=>{L(!0),x({vault:"all"===C?void 0:C,type:"all"===z?void 0:z,action:"all"===V?void 0:V,keyword:kwA||void 0,page:P,pageSize:20},e=>{var s;p(e.list||[]);const a=(null==(s=e.pager)?void 0:s.totalRows)||0;setMatchTotal(a),$(Math.max(1,Math.ceil(a/20))),L(!1)},()=>{L(!1)})},[x,C,z,V,P,kwA]);s.useEffect(()=>{u(e=>S(e))},[u]),s.useEffect(()=>{I()},[I]),s.useEffect(()=>{const t=setTimeout(()=>{setKwA(kw),B(1)},250);return()=>clearTimeout(t)},[kw]),s.useEffect(()=>{e&&e!==C?(F(e),B(1)):e||"all"===C||(F("all"),B(1))},[e,C]);'
     )
     // Search box in the toolbar before the vault selector.
     replaceOnce(
@@ -66,8 +71,8 @@ updateChunk('sync-log-manager', source => {
     )
     // Reset filters also clears the keyword.
     replaceOnce(
-      '("all"!==C||"all"!==V||"all"!==M)&&"border-primary/50 text-primary bg-primary/5"),onClick:()=>{F("all"),z("all"),P("all"),B(1)},',
-      '("all"!==C||"all"!==V||"all"!==M||kw)&&"border-primary/50 text-primary bg-primary/5"),onClick:()=>{F("all"),z("all"),P("all"),setKw(""),setKwA(""),B(1)},'
+      '("all"!==C||"all"!==z||"all"!==V)&&"border-primary/50 text-primary bg-primary/5"),onClick:()=>{F("all"),M("all"),A("all"),B(1)},',
+      '("all"!==C||"all"!==z||"all"!==V||kw)&&"border-primary/50 text-primary bg-primary/5"),onClick:()=>{F("all"),M("all"),A("all"),setKw(""),setKwA(""),B(1)},'
     )
   }
   for (const marker of ['ui.syncLog.searchPlaceholder', 'setMatchTotal(a)', 'keyword:kwA||void 0',

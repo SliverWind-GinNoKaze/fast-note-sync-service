@@ -66,6 +66,12 @@ func (h *SyncLogHandler) List(c *gin.Context) {
 	// Get VaultID by vault name if provided (0 means no vault scope filter)
 	// 如果传入 vault 名称则解析 VaultID（0 表示不限 vault）
 	var vaultID int64
+	if allowedVaults := c.GetString("vaults"); allowedVaults != "" && params.Vault == "" {
+		// Restricted tokens must not list logs across all vaults by omitting the vault filter.
+		// 受限令牌不得通过省略 vault 过滤条件读取全部仓库的同步日志。
+		response.ToResponse(code.ErrorAuthTokenScopeRestricted.WithDetails("Vault access restricted: vault query parameter is required"))
+		return
+	}
 	if params.Vault != "" {
 		var err2 error
 		vaultID, err2 = h.App.VaultService.MustGetID(ctx, uid, params.Vault)
