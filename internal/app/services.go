@@ -1,30 +1,33 @@
 package app
 
 import (
+	"path/filepath"
+
 	"github.com/haierkeys/fast-note-sync-service/internal/service"
 	"go.uber.org/zap"
 )
 
 // Services encapsulates all business service instances
 type Services struct {
-	VaultService       service.VaultService
-	NoteService        service.NoteService
-	UserService        service.UserService
-	TokenService       service.TokenService
-	FileService        service.FileService
+	VaultService          service.VaultService
+	NoteService           service.NoteService
+	UserService           service.UserService
+	TokenService          service.TokenService
+	FileService           service.FileService
 	SettingService        service.SettingService
 	SettingHistoryService service.SettingHistoryService
 	NoteHistoryService    service.NoteHistoryService
-	ConflictService    service.ConflictService
-	ShareService       service.ShareService
-	NoteLinkService    service.NoteLinkService
-	FolderService      service.FolderService
-	StorageService     service.StorageService
-	BackupService      service.BackupService
-	GitSyncService     service.GitSyncService
-	CloudflareService  service.CloudflareService
-	SyncLogService     service.SyncLogService
-	OIDCService        service.OIDCService
+	ConflictService       service.ConflictService
+	ShareService          service.ShareService
+	NoteLinkService       service.NoteLinkService
+	FolderService         service.FolderService
+	StorageService        service.StorageService
+	BackupService         service.BackupService
+	GitSyncService        service.GitSyncService
+	CloudflareService     service.CloudflareService
+	SyncLogService        service.SyncLogService
+	OIDCService           service.OIDCService
+	HealthService         service.HealthService
 }
 
 // initServices initializes all services
@@ -98,6 +101,12 @@ func initServices(cfg *AppConfig, infra *Infra, repos *Repositories, logger *zap
 	s.ShareService = service.NewShareService(repos.ShareRepo, infra.TokenManager, repos.NoteRepo, repos.FileRepo, repos.VaultRepo, logger, svcConfig)
 	s.NoteLinkService = service.NewNoteLinkService(repos.NoteLinkRepo, repos.NoteRepo, s.VaultService)
 	s.CloudflareService = service.NewCloudflareService(logger)
+
+	healthDBPath := cfg.Database.Path
+	if healthDBPath == "" {
+		healthDBPath = filepath.Join("storage", "database", "db.sqlite3")
+	}
+	s.HealthService = service.NewHealthService(filepath.Join(filepath.Dir(healthDBPath), "health"), Version, GitTag, logger)
 
 	return s
 }

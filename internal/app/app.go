@@ -678,8 +678,6 @@ func (a *App) Shutdown(ctx context.Context) error {
 		}
 	}
 
-
-
 	// 0.2 Shutdown CloudflareService
 	if a.CloudflareService != nil {
 		a.logger.Info("Shutting down cloudflare service...")
@@ -771,6 +769,14 @@ func (a *App) Shutdown(ctx context.Context) error {
 		a.logger.Warn("App container shutdown completed with errors",
 			zap.Int("errorCount", len(errs)))
 		return fmt.Errorf("shutdown completed with %d errors: %v", len(errs), errs)
+	}
+
+	// Clear the dirty-shutdown marker only after all pending writes finished.
+	// 仅在必要写入完成后清除非正常退出标记。
+	if a.Services != nil && a.HealthService != nil {
+		if err := a.HealthService.MarkCleanShutdown(); err != nil {
+			a.logger.Warn("Failed to clear integrity shutdown marker", zap.Error(err))
+		}
 	}
 
 	a.logger.Info("App container shutdown completed successfully")

@@ -185,6 +185,13 @@ func NewServer(runEnv *runFlags) (*Server, error) {
 		return nil, fmt.Errorf("upgrade.Execute: %w", err)
 	}
 
+	// Initialize integrity marker / 初始化完整性运行标记
+	if app.HealthService != nil {
+		if err := app.HealthService.Start(); err != nil {
+			s.logger.Warn("Failed to initialize integrity state; continuing without it", zap.Error(err))
+		}
+	}
+
 	// Initialize validator
 	// 初始化验证器
 	uni, err := initValidatorWithLogger(s.logger)
@@ -371,8 +378,6 @@ func NewServer(runEnv *runFlags) (*Server, error) {
 			}
 		}
 	})
-
-
 
 	// Start Cloudflare tunnel if enabled
 	if appConfig.Cloudflare.Enabled && appConfig.Cloudflare.Token != "" {
