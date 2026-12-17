@@ -54,6 +54,8 @@ type NoteDeleteRequest struct {
 	Path     string `json:"path" form:"path" binding:"required" example:"ReadMe.md"` // Note path // 笔记路径
 	PathHash string `json:"pathHash" form:"pathHash" example:"hash123"`              // Path hash // 路径哈希
 	Context  string `json:"context" form:"context" example:"ctx123"`                 // Context // 同步上下文
+	// Validated HTTP mirror precondition. Never bind this from the request body.
+	MirrorTarget *NoteDTO `json:"-" form:"-" swaggerignore:"true"`
 }
 
 // NoteRestoreRequest parameters for restoring a note

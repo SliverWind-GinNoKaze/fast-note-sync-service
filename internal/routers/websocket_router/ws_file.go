@@ -8,13 +8,13 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/haierkeys/fast-note-sync-service/internal/app"
 	"github.com/haierkeys/fast-note-sync-service/internal/dto"
+	"github.com/haierkeys/fast-note-sync-service/internal/synccursor"
 	pkgapp "github.com/haierkeys/fast-note-sync-service/pkg/app"
 	"github.com/haierkeys/fast-note-sync-service/pkg/code"
 	"github.com/haierkeys/fast-note-sync-service/pkg/logger"
@@ -23,6 +23,7 @@ import (
 	"github.com/haierkeys/fast-note-sync-service/pkg/util"
 
 	"go.uber.org/zap"
+	"gorm.io/gorm"
 )
 
 // FileWSHandler WebSocket file handler
@@ -195,7 +196,7 @@ func (h *FileWSHandler) FileUploadCheck(c *pkgapp.WebsocketClient, msg *pkgapp.W
 		return
 	}
 	if !util.ValidateSafeRelPath(params.Path) {
-		c.ToResponse(code.ErrorInvalidPath)
+		c.ToResponse(code.ErrorInvalidPath.WithPath(params.Path).WithVault(params.Vault).WithContext(params.Context), msg.Type)
 		return
 	}
 
@@ -239,7 +240,7 @@ func (h *FileWSHandler) FileUploadCheck(c *pkgapp.WebsocketClient, msg *pkgapp.W
 	case "UpdateMtime":
 		// 当用户 mtime 小于服务端 mtime 时，通知用户更新mtime
 		if fileSvc == nil {
-			c.ToResponse(code.SuccessNoUpdate.WithVault(params.Vault).WithContext(params.Context))
+			c.ToResponse(code.ErrorFileUploadCheckFailed.WithPath(params.Path).WithVault(params.Vault).WithContext(params.Context), msg.Type)
 			return
 		}
 		c.ToResponse(code.Success.WithData(
@@ -251,9 +252,16 @@ func (h *FileWSHandler) FileUploadCheck(c *pkgapp.WebsocketClient, msg *pkgapp.W
 			},
 		).WithVault(params.Vault).WithContext(params.Context), FileSyncMtime)
 		return
+	case "":
+		// Even a no-op upload owns a client slot until a path-specific reply.
+		ack := dto.FileUploadAckMessage{Path: params.Path, PathHash: params.PathHash}
+		if fileSvc != nil {
+			ack.LastTime = fileSvc.UpdatedTimestamp
+		}
+		c.ToResponse(code.Success.WithData(ack).WithVault(params.Vault).WithContext(params.Context), FileUploadAck)
 	default:
-		// 无需更新
-		c.ToResponse(code.SuccessNoUpdate.WithVault(params.Vault).WithContext(params.Context))
+		// In particular, a stale upload rejected by a tombstone did not commit.
+		c.ToResponse(code.ErrorFileUploadCheckFailed.WithPath(params.Path).WithVault(params.Vault).WithContext(params.Context), msg.Type)
 	}
 }
 
@@ -901,7 +909,10 @@ func (h *FileWSHandler) doFileSync(c *pkgapp.WebsocketClient, params *dto.FileSy
 	// ListByLastTime resolves the vault without creating it during a pull.
 	// 拉取时仅由查询解析仓库，不创建仓库。
 	if !pullOnly {
-		h.App.VaultService.GetOrCreate(ctx, c.User.UID, params.Vault)
+		if _, err := h.App.VaultService.GetOrCreate(ctx, c.User.UID, params.Vault); err != nil {
+			h.respondErrorWithMeta(c, code.ErrorVaultNotFound, err, "FileSync.ResolveVault", FileReceiveSync, params.Vault, params.Context, "")
+			return
+		}
 	}
 
 	// Get list of changed files after last sync
@@ -910,7 +921,7 @@ func (h *FileWSHandler) doFileSync(c *pkgapp.WebsocketClient, params *dto.FileSy
 
 	// Record sync start time before querying to avoid missing writes that occur during query processing.
 	// 查询前记录同步开始时间，防止查询处理期间的写入被遗漏（经典增量同步快照时间戳方案）。
-	syncStartTime := timex.Now().UnixMilli()
+	syncStartTime := synccursor.BeforeRead(c.User.UID)
 
 	// Push must compare against older server tombstones and edits too.
 	// 推送须对照历史墓碑及已有版本，避免将其当作本地新增文件。
@@ -975,6 +986,10 @@ func (h *FileWSHandler) doFileSync(c *pkgapp.WebsocketClient, params *dto.FileSy
 				}
 				checkFile, err := fileService.Get(ctx, c.User.UID, getParams)
 
+				if err != nil && !errors.Is(err, code.ErrorFileNotFound) && !errors.Is(err, gorm.ErrRecordNotFound) {
+					h.respondErrorWithMeta(c, code.ErrorFileDeleteFailed, err, "FileSync.CheckDelete", FileReceiveSync, params.Vault, params.Context, delFile.Path)
+					return
+				}
 				if err == nil && checkFile != nil && checkFile.Action != "delete" {
 					delParams := &dto.FileDeleteRequest{
 						Vault:    params.Vault,
@@ -983,12 +998,8 @@ func (h *FileWSHandler) doFileSync(c *pkgapp.WebsocketClient, params *dto.FileSy
 					}
 					fileSvc, err := fileService.Delete(ctx, c.User.UID, delParams)
 					if err != nil {
-						h.App.Logger().Error("websocket_router.file.FileSync.FileService.Delete",
-							zap.String(logger.FieldTraceID, c.TraceID),
-							zap.Int64(logger.FieldUID, c.User.UID),
-							zap.String(logger.FieldPath, delFile.Path),
-							zap.Error(err))
-						continue
+						h.respondErrorWithMeta(c, code.ErrorFileDeleteFailed, err, "FileSync.Delete", FileReceiveSync, params.Vault, params.Context, delFile.Path)
+						return
 					}
 
 					// Record PathHash deleted by client to avoid duplicate sending
@@ -1031,17 +1042,11 @@ func (h *FileWSHandler) doFileSync(c *pkgapp.WebsocketClient, params *dto.FileSy
 			}
 			fileSvc, err := fileService.Get(ctx, c.User.UID, getParams)
 			if err != nil {
-				if strings.Contains(err.Error(), "record not found") {
-					h.App.Logger().Debug("websocket_router.file.FileSync.FileService.Get: missing file not found on server",
-						zap.String(logger.FieldTraceID, c.TraceID),
-						zap.String("pathHash", missingFile.PathHash))
-				} else {
-					h.App.Logger().Warn("websocket_router.file.FileSync.FileService.Get",
-						zap.String(logger.FieldTraceID, c.TraceID),
-						zap.String("pathHash", missingFile.PathHash),
-						zap.Error(err))
+				if errors.Is(err, code.ErrorFileNotFound) || errors.Is(err, gorm.ErrRecordNotFound) {
+					continue
 				}
-				continue
+				h.respondErrorWithMeta(c, code.ErrorFileGetFailed, err, "FileSync.GetMissing", FileReceiveSync, params.Vault, params.Context, missingFile.Path)
+				return
 			}
 
 			if fileSvc != nil && fileSvc.Action != "delete" {

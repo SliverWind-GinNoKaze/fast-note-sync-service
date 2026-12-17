@@ -63,6 +63,9 @@ func (n *Note) IsModified() bool {
 
 // NoteRepository 笔记仓储接口
 type NoteRepository interface {
+	// DeleteIfUnchanged conditionally soft-deletes the exact revision read by the caller.
+	DeleteIfUnchanged(ctx context.Context, note *Note, uid int64) error
+
 	// GetByID 根据ID获取笔记
 	GetByID(ctx context.Context, id, uid int64) (*Note, error)
 
@@ -93,6 +96,8 @@ type NoteRepository interface {
 
 	// Create 创建笔记
 	Create(ctx context.Context, note *Note, uid int64) (*Note, error)
+	// Rename commits the source tombstone and target together. ID zero creates a new target.
+	Rename(ctx context.Context, source, target *Note, uid int64) (*Note, error)
 
 	// Update 更新笔记
 	Update(ctx context.Context, note *Note, uid int64) (*Note, error)

@@ -253,15 +253,13 @@ func hashTempFile(filePath string) (string, error) {
 			return "", err
 		}
 	} else {
-		// Hash first 5MB + last 5MB, matching util.EncodeHash32Bytes
-		if _, err := io.CopyN(&hw, f, util.FileHashSliceSize); err != nil {
-			return "", err
-		}
-		if _, err := f.Seek(size-util.FileHashSliceSize, io.SeekStart); err != nil {
-			return "", err
-		}
-		if _, err := io.CopyN(&hw, f, util.FileHashSliceSize); err != nil {
-			return "", err
+		for _, start := range util.FileHashSampleOffsets(size) {
+			if _, err := f.Seek(start, io.SeekStart); err != nil {
+				return "", err
+			}
+			if _, err := io.CopyN(&hw, f, util.FileHashSliceSize); err != nil {
+				return "", err
+			}
 		}
 	}
 	return strconv.Itoa(int(hw.hash)), nil
@@ -324,6 +322,7 @@ func (h *FileHandler) Delete(c *gin.Context) {
 			response.ToResponse(code.ErrorInvalidParams.WithDetails("mirror target changed"))
 			return
 		}
+		params.MirrorTarget = current
 	}
 	// Execute deletion
 	// 执行删除

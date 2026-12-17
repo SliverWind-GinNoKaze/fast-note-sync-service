@@ -222,3 +222,15 @@ func (m *MockFileRepository) RecycleClear(ctx context.Context, path, pathHash st
 // Compile-time check: MockFileRepository must implement domain.FileRepository.
 // 编译时检查：MockFileRepository 必须实现 domain.FileRepository 接口。
 var _ domain.FileRepository = (*MockFileRepository)(nil)
+
+func (m *MockFileRepository) Rename(ctx context.Context, source, target *domain.File, uid int64) (*domain.File, error) {
+	args := m.Called(ctx, source, target, uid)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).(*domain.File), args.Error(1)
+}
+
+func (m *MockFileRepository) DeleteIfUnchanged(ctx context.Context, target *domain.File, uid int64) error {
+	return m.Called(ctx, target, uid).Error(0)
+}

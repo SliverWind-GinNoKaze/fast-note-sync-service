@@ -1,13 +1,15 @@
 package websocket_router
 
 import (
+	"errors"
+
 	"github.com/haierkeys/fast-note-sync-service/internal/app"
 	"github.com/haierkeys/fast-note-sync-service/internal/dto"
+	"github.com/haierkeys/fast-note-sync-service/internal/synccursor"
 	pkgapp "github.com/haierkeys/fast-note-sync-service/pkg/app"
 	"github.com/haierkeys/fast-note-sync-service/pkg/code"
 	logpkg "github.com/haierkeys/fast-note-sync-service/pkg/logger"
 	"github.com/haierkeys/fast-note-sync-service/pkg/safego"
-	"github.com/haierkeys/fast-note-sync-service/pkg/timex"
 	"go.uber.org/zap"
 )
 
@@ -114,7 +116,10 @@ func (h *FolderWSHandler) doFolderSync(c *pkgapp.WebsocketClient, params *dto.Fo
 
 	// A pull only reads existing vaults. 拉取只读取已有仓库。
 	if !pullOnly {
-		h.App.VaultService.GetOrCreate(ctx, uid, params.Vault)
+		if _, err := h.App.VaultService.GetOrCreate(ctx, uid, params.Vault); err != nil {
+			h.respondErrorWithMeta(c, code.ErrorVaultNotFound, err, "FolderSync.ResolveVault", FolderReceiveSync, params.Vault, params.Context, "")
+			return
+		}
 	}
 
 	folderSvc := h.App.GetFolderService(c.ClientType(), c.ClientName(), c.ClientVersion())
@@ -155,6 +160,10 @@ func (h *FolderWSHandler) doFolderSync(c *pkgapp.WebsocketClient, params *dto.Fo
 					PathHash: delFolder.PathHash,
 				})
 
+				if err != nil && !errors.Is(err, code.ErrorFolderNotFound) {
+					h.respondErrorWithMeta(c, code.ErrorFolderDeleteFailed, err, "FolderSync.CheckDelete", FolderReceiveSync, params.Vault, params.Context, delFolder.Path)
+					return
+				}
 				if err == nil && checkFolder != nil && checkFolder.Action != "delete" {
 					delParams := &dto.FolderDeleteRequest{
 						Vault:    params.Vault,
@@ -163,12 +172,8 @@ func (h *FolderWSHandler) doFolderSync(c *pkgapp.WebsocketClient, params *dto.Fo
 					}
 					folder, err := folderSvc.Delete(ctx, uid, delParams)
 					if err != nil {
-						h.App.Logger().Error("websocket_router.folder.FolderSync.FolderService.Delete",
-							zap.String(logpkg.FieldTraceID, c.TraceID),
-							zap.Int64(logpkg.FieldUID, uid),
-							zap.String(logpkg.FieldPath, delFolder.Path),
-							zap.Error(err))
-						continue
+						h.respondErrorWithMeta(c, code.ErrorFolderDeleteFailed, err, "FolderSync.Delete", FolderReceiveSync, params.Vault, params.Context, delFolder.Path)
+						return
 					}
 					cDelFoldersKeys[delFolder.PathHash] = struct{}{}
 
@@ -181,9 +186,8 @@ func (h *FolderWSHandler) doFolderSync(c *pkgapp.WebsocketClient, params *dto.Fo
 						UpdatedTimestamp: folder.UpdatedTimestamp,
 					}
 					vaultName := params.Vault
-					msgCtx := params.Context
 					safego.Go(h.App.Logger(), func() {
-						c.BroadcastResponse(code.Success.WithData(delMsg).WithVault(vaultName).WithContext(msgCtx), true, FolderSyncDelete)
+						c.BroadcastResponse(code.Success.WithData(delMsg).WithVault(vaultName), true, FolderSyncDelete)
 					})
 				} else {
 					// Record exclusion only; do NOT broadcast blind delete with UpdatedTimestamp: 0 (#514)
@@ -208,11 +212,11 @@ func (h *FolderWSHandler) doFolderSync(c *pkgapp.WebsocketClient, params *dto.Fo
 				PathHash: missingFolder.PathHash,
 			})
 			if err != nil {
-				h.App.Logger().Warn("websocket_router.folder.FolderSync.FolderService.Get",
-					zap.String(logpkg.FieldTraceID, c.TraceID),
-					zap.String("pathHash", missingFolder.PathHash),
-					zap.Error(err))
-				continue
+				if errors.Is(err, code.ErrorFolderNotFound) {
+					continue
+				}
+				h.respondErrorWithMeta(c, code.ErrorFolderGetFailed, err, "FolderSync.GetMissing", FolderReceiveSync, params.Vault, params.Context, missingFolder.Path)
+				return
 			}
 			if folder != nil && folder.Action != "delete" {
 				messageQueue = append(messageQueue, dto.WSQueuedMessage{
@@ -233,7 +237,7 @@ func (h *FolderWSHandler) doFolderSync(c *pkgapp.WebsocketClient, params *dto.Fo
 	}
 
 	// Record sync start time before querying to avoid missing writes that occur during query processing.
-	syncStartTime := timex.Now().UnixMilli()
+	syncStartTime := synccursor.BeforeRead(c.User.UID)
 
 	// Push must see older tombstones before creating local-only folders.
 	// 推送时必须对照历史墓碑，避免重建已删除的目录。
@@ -307,21 +311,27 @@ func (h *FolderWSHandler) doFolderSync(c *pkgapp.WebsocketClient, params *dto.Fo
 				// （增量窗口外的旧墓碑不在 list 中，必须单独查询）。
 				// Tombstone gate: client-reported folders must not revive server-side deletions
 				// (old tombstones fall outside the incremental window, so check explicitly).
-				if deleted, err := folderSvc.IsDeleted(ctx, uid, params.Vault, folder.PathHash); err == nil && deleted {
-					h.App.Logger().Debug("websocket_router.folder.FolderSync.skipDeletedFolder",
-						zap.String(logpkg.FieldTraceID, c.TraceID),
-						zap.String(logpkg.FieldPath, folder.Path))
-					continue
+				if !(pushOnly && mirrorPush(params.Context)) {
+					deleted, err := folderSvc.IsDeleted(ctx, uid, params.Vault, folder.PathHash)
+					if err != nil {
+						h.respondErrorWithMeta(c, code.ErrorFolderGetFailed, err, "FolderSync.IsDeleted", FolderReceiveSync, params.Vault, params.Context, folder.Path)
+						return
+					}
+					if deleted {
+						h.App.Logger().Debug("websocket_router.folder.FolderSync.skipDeletedFolder",
+							zap.String(logpkg.FieldTraceID, c.TraceID),
+							zap.String(logpkg.FieldPath, folder.Path))
+						continue
+					}
 				}
-
 				newFolder, err := folderSvc.UpdateOrCreate(ctx, uid, &dto.FolderCreateRequest{
 					Vault:    params.Vault,
 					Path:     folder.Path,
 					PathHash: folder.PathHash,
 				})
 				if err != nil {
-					h.logError(c, "websocket_router.folder.FolderSync.UpdateOrCreate", err)
-					continue
+					h.respondErrorWithMeta(c, code.ErrorFolderModifyOrCreateFailed, err, "FolderSync.UpdateOrCreate", FolderReceiveSync, params.Vault, params.Context, folder.Path)
+					return
 				}
 				modMsg := dto.FolderSyncModifyMessage{
 					Path:             newFolder.Path,
@@ -331,9 +341,8 @@ func (h *FolderWSHandler) doFolderSync(c *pkgapp.WebsocketClient, params *dto.Fo
 					UpdatedTimestamp: newFolder.UpdatedTimestamp,
 				}
 				vaultName := params.Vault
-				msgCtx := params.Context
 				safego.Go(h.App.Logger(), func() {
-					c.BroadcastResponse(code.Success.WithData(modMsg).WithVault(vaultName).WithContext(msgCtx), true, FolderSyncModify)
+					c.BroadcastResponse(code.Success.WithData(modMsg).WithVault(vaultName), true, FolderSyncModify)
 				})
 			}
 		}

@@ -234,7 +234,7 @@ func TestFileService_Rename_RejectsDeletedAndPreservesCtimeAndHandlesMissingDisk
 		assert.ErrorIs(t, err, code.ErrorFileNotFound)
 	})
 
-	t.Run("ghost attachment rename reusing deleted target uses UpdateDelete + UpdateMeta and sets Ctime", func(t *testing.T) {
+	t.Run("ghost attachment rename reuses deleted target without moving bytes and sets Ctime", func(t *testing.T) {
 		fileRepo := new(domainmocks.MockFileRepository)
 		vaultSvc := new(servicemocks.MockVaultService)
 		folderSvc := new(servicemocks.MockFolderService)
@@ -264,12 +264,11 @@ func TestFileService_Rename_RejectsDeletedAndPreservesCtimeAndHandlesMissingDisk
 		}
 		fileRepo.On("GetByPathHash", mock.Anything, newHash, int64(10), int64(1)).Return(deletedTarget, nil)
 		fileRepo.On("GetByPathHash", mock.Anything, oldHash, int64(10), int64(1)).Return(oldFile, nil)
-		fileRepo.On("UpdateDelete", mock.Anything, mock.MatchedBy(func(f *domain.File) bool {
-			return f.ID == 1 && f.Action == domain.FileActionDelete && f.Rename == 1
-		}), int64(1)).Return(nil)
 		folderSvc.On("EnsurePathFID", mock.Anything, int64(1), int64(10), "b").Return(int64(7), nil)
-		fileRepo.On("UpdateMeta", mock.Anything, mock.MatchedBy(func(f *domain.File) bool {
-			return f.ID == 2 && f.Action == domain.FileActionCreate && f.Ctime == 1690000000000 && f.Size == 4096
+		fileRepo.On("Rename", mock.Anything, mock.MatchedBy(func(f *domain.File) bool {
+			return f.ID == 1 && f.Action == domain.FileActionDelete && f.Rename == 1
+		}), mock.MatchedBy(func(f *domain.File) bool {
+			return f.SavePath == "" && f.ID == 2 && f.Action == domain.FileActionCreate && f.Ctime == 1690000000000 && f.Size == 4096
 		}), int64(1)).Return(&domain.File{ID: 2, Action: domain.FileActionCreate, Path: "b/new.png", PathHash: newHash, Ctime: 1690000000000, Size: 4096}, nil)
 		folderSvc.On("SyncResourceFID", mock.Anything, int64(1), int64(10), mock.Anything, mock.Anything).Return(nil).Maybe()
 		folderSvc.On("CleanupEmptyAncestors", mock.Anything, int64(1), int64(10), "a/old.png").Return(nil)
@@ -284,7 +283,7 @@ func TestFileService_Rename_RejectsDeletedAndPreservesCtimeAndHandlesMissingDisk
 		fileRepo.AssertExpectations(t)
 	})
 
-	t.Run("real disk file rename passes SavePath to Create", func(t *testing.T) {
+	t.Run("real disk file rename passes source SavePath to Rename", func(t *testing.T) {
 		tmpFile := filepath.Join(t.TempDir(), "file.dat")
 		require.NoError(t, os.WriteFile(tmpFile, []byte("binary"), 0644))
 
@@ -306,8 +305,7 @@ func TestFileService_Rename_RejectsDeletedAndPreservesCtimeAndHandlesMissingDisk
 			Ctime:    1000,
 			Mtime:    2000,
 		}, nil)
-		fileRepo.On("UpdateDelete", mock.Anything, mock.Anything, int64(1)).Return(nil)
-		fileRepo.On("Create", mock.Anything, mock.MatchedBy(func(f *domain.File) bool {
+		fileRepo.On("Rename", mock.Anything, mock.Anything, mock.MatchedBy(func(f *domain.File) bool {
 			return f.SavePath == tmpFile && f.Path == "new.png" && f.Ctime == 1000
 		}), int64(1)).Return(&domain.File{ID: 2, Action: domain.FileActionCreate, Path: "new.png", PathHash: newHash}, nil)
 

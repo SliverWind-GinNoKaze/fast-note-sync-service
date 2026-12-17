@@ -158,136 +158,67 @@ func (r *settingRepository) ListByPathHash(ctx context.Context, pathHash string,
 	return results, nil
 }
 
-// Create creates a setting
-// Create 创建配置
 func (r *settingRepository) Create(ctx context.Context, setting *domain.Setting, uid int64) (*domain.Setting, error) {
-	var result *domain.Setting
-	var createErr error
-
-	err := r.dao.ExecuteWrite(ctx, uid, r, func(db *gorm.DB) error {
-		u := r.setting(uid).Setting
-		m := &model.Setting{
-			VaultID:          setting.VaultID,
-			Action:           string(setting.Action),
-			Path:             setting.Path,
-			PathHash:         setting.PathHash,
-			ContentHash:      setting.ContentHash,
-			Size:             setting.Size,
-			Rename:           setting.Rename,
-			Ctime:            setting.Ctime,
-			Mtime:            setting.Mtime,
-			UpdatedTimestamp: timex.Now().UnixMilli(),
-			CreatedAt:        timex.Now(),
-			UpdatedAt:        timex.Now(),
-		}
-
-		content := setting.Content
-		m.Content = "" // Do not store content in database // 不在数据库存储内容
-
-		createErr = u.WithContext(ctx).Create(m)
-		if createErr != nil {
-			return createErr
-		}
-
-		// 保存到文件存储
-		folderPath := r.dao.GetSettingFolderPath(uid, m.ID)
-		if err := r.dao.SaveContentToFile(folderPath, "content.txt", content); err != nil {
-			r.dao.Logger().Error("failed to save setting content file after Create, rolling back DB row",
-				zap.Int64(logger.FieldUID, uid),
-				zap.Int64("settingId", m.ID),
-				zap.String("folderPath", folderPath),
-				zap.Error(err),
-			)
-			if _, delErr := u.WithContext(ctx).Where(u.ID.Eq(m.ID)).Delete(); delErr != nil {
-				r.dao.Logger().Error("failed to roll back orphaned setting row after SaveContentToFile failure",
-					zap.Int64(logger.FieldUID, uid),
-					zap.Int64("settingId", m.ID),
-					zap.Error(delErr),
-				)
-			}
-			_ = r.dao.RemoveContentFolder(folderPath)
-			return err
-		}
-
-		sRes, err := r.toDomain(m, uid)
-		if err != nil {
-			return err
-		}
-		result = sRes
-
-		result.Content = content
-		return nil
-	})
-
-	if err != nil {
-		return nil, err
-	}
-	return result, nil
+	return r.save(ctx, nil, setting, uid, true)
 }
 
-// Update updates the setting
-// Update 更新配置
 func (r *settingRepository) Update(ctx context.Context, setting *domain.Setting, uid int64) (*domain.Setting, error) {
+	return r.save(ctx, nil, setting, uid, false)
+}
+
+func (r *settingRepository) Rename(ctx context.Context, source, target *domain.Setting, uid int64) (*domain.Setting, error) {
+	return r.save(ctx, source, target, uid, target.ID == 0)
+}
+
+func (r *settingRepository) save(ctx context.Context, source, setting *domain.Setting, uid int64, create bool) (*domain.Setting, error) {
 	var result *domain.Setting
-	var updateErr error
-
 	err := r.dao.ExecuteWrite(ctx, uid, r, func(db *gorm.DB) error {
-		u := r.setting(uid).Setting
+		r.setting(uid) // Ensure the schema is ready before starting a transaction.
+		now := timex.Now()
 		m := &model.Setting{
-			ID:               setting.ID,
-			VaultID:          setting.VaultID,
-			Action:           string(setting.Action),
-			Path:             setting.Path,
-			PathHash:         setting.PathHash,
-			ContentHash:      setting.ContentHash,
-			Size:             setting.Size,
-			Rename:           setting.Rename,
-			Ctime:            setting.Ctime,
-			Mtime:            setting.Mtime,
-			UpdatedTimestamp: timex.Now().UnixMilli(),
-			UpdatedAt:        timex.Now(),
+			ID:          setting.ID,
+			VaultID:     setting.VaultID,
+			Action:      string(setting.Action),
+			Path:        setting.Path,
+			PathHash:    setting.PathHash,
+			ContentHash: setting.ContentHash,
+			Size:        setting.Size,
+			Rename:      setting.Rename,
+			Ctime:       setting.Ctime,
+			Mtime:       setting.Mtime,
+		}
+		m.UpdatedAt = now
+		m.UpdatedTimestamp = now.UnixMilli()
+		if create {
+			m.CreatedAt = now
 		}
 
-		content := setting.Content
-		m.Content = "" // Do not update content in database // 不在数据库更新内容
+		err := r.dao.writeResource(db, func(tx *gorm.DB, w *resourceWrite) error {
+			if source != nil {
+				if err := retireSource(tx, &model.Setting{}, source.ID, m.VaultID, now, nil); err != nil {
+					return err
+				}
+			}
+			if err := saveResourceRow(tx, m, create, source != nil); err != nil {
+				return err
+			}
 
-		// Save to file storage before updating DB row so an IO error aborts before mutating metadata.
-		// 保存到文件存储（先写盘后更新 DB，避免写盘失败导致元数据与磁盘不一致）
-		folderPath := r.dao.GetSettingFolderPath(uid, setting.ID)
-		if err := r.dao.SaveContentToFile(folderPath, "content.txt", content); err != nil {
+			if err := w.saveText(r.dao, r.dao.GetSettingFolderPath(uid, m.ID), setting.Content); err != nil {
+				return err
+			}
+			var err error
+			result, err = r.toDomain(m, uid)
 			return err
-		}
-
-		// Explicitly select updatable columns (excluding CreatedAt) so created_at is never overwritten with zero time.
-		// 显式指定可更新列（排除 CreatedAt），防止零值 CreatedAt 覆盖清空数据库中的 created_at。
-		_, updateErr = u.WithContext(ctx).Where(u.ID.Eq(setting.ID)).Select(
-			u.VaultID,
-			u.Action,
-			u.Path,
-			u.PathHash,
-			u.Content,
-			u.ContentHash,
-			u.Size,
-			u.Rename,
-			u.Ctime,
-			u.Mtime,
-			u.UpdatedTimestamp,
-			u.UpdatedAt,
-		).Updates(m)
-		if updateErr != nil {
-			return updateErr
-		}
-
-		sRes, err := r.toDomain(m, uid)
+		})
 		if err != nil {
 			return err
 		}
-		result = sRes
+		if source != nil {
+			source.UpdatedTimestamp = m.UpdatedTimestamp
+		}
 
-		result.Content = content
 		return nil
 	})
-
 	if err != nil {
 		return nil, err
 	}

@@ -1,6 +1,8 @@
 package websocket_router
 
 import (
+	"errors"
+
 	"context"
 	"fmt"
 	"time"
@@ -8,6 +10,7 @@ import (
 	"github.com/haierkeys/fast-note-sync-service/internal/app"
 	"github.com/haierkeys/fast-note-sync-service/internal/domain"
 	"github.com/haierkeys/fast-note-sync-service/internal/dto"
+	"github.com/haierkeys/fast-note-sync-service/internal/synccursor"
 	pkgapp "github.com/haierkeys/fast-note-sync-service/pkg/app"
 	"github.com/haierkeys/fast-note-sync-service/pkg/code"
 	"github.com/haierkeys/fast-note-sync-service/pkg/convert"
@@ -110,6 +113,20 @@ func (h *NoteWSHandler) NoteModify(c *pkgapp.WebsocketClient, msg *pkgapp.WebSoc
 		return
 	}
 
+	// Resolution applies only to the exact remote version shown in the dialog.
+	// A later edit or deletion must survive a stale confirmation.
+	if params.IsConflictResolved && (nodeCheck == nil || nodeCheck.Action == "delete" ||
+		(nodeCheck.ContentHash != params.BaseHash && nodeCheck.ContentHash != params.ContentHash)) {
+		if nodeCheck == nil || nodeCheck.Action == "delete" {
+			c.ToResponse(code.ErrorNoteConflict.WithPath(params.Path).WithVault(params.Vault).WithContext(params.Context), NoteReceiveModify)
+		} else {
+			c.ToResponse(code.ErrorSyncConflict.WithData(map[string]any{
+				"path": params.Path, "pathHash": params.PathHash, "serverContent": nodeCheck.Content,
+				"serverHash": nodeCheck.ContentHash,
+			}).WithVault(params.Vault).WithContext(params.Context), NoteSyncNeedPush)
+		}
+		return
+	}
 	if mirrorPush(params.Context) && updateMode == "Delete" {
 		updateMode = "Create"
 	}
@@ -891,7 +908,7 @@ func (h *NoteWSHandler) doNoteSync(c *pkgapp.WebsocketClient, params *dto.NoteSy
 
 	// Record sync start time before querying to avoid missing writes that occur during query processing.
 	// 查询前记录同步开始时间，防止查询处理期间的写入被遗漏（经典增量同步快照时间戳方案）。
-	syncStartTime := timex.Now().UnixMilli()
+	syncStartTime := synccursor.BeforeRead(c.User.UID)
 
 	// A partial listing could treat older tombstones as new local notes.
 	query := *params
@@ -958,11 +975,8 @@ func (h *NoteWSHandler) doNoteSync(c *pkgapp.WebsocketClient, params *dto.NoteSy
 			}
 			existsMap, batchErr := noteSvc.ExistsBatch(ctx, c.User.UID, params.Vault, delPathHashes)
 			if batchErr != nil {
-				h.App.Logger().Warn("websocket_router.note.NoteSync.noteSvc.ExistsBatch",
-					zap.String(logger.FieldTraceID, c.TraceID),
-					zap.Int64(logger.FieldUID, c.User.UID),
-					zap.Error(batchErr))
-				existsMap = map[string]bool{}
+				h.respondErrorWithMeta(c, code.ErrorNoteDeleteFailed, batchErr, "NoteSync.ExistsBatch", NoteReceiveSync, params.Vault, params.Context, "")
+				return
 			}
 
 			for _, delNote := range params.DelNotes {
@@ -975,12 +989,8 @@ func (h *NoteWSHandler) doNoteSync(c *pkgapp.WebsocketClient, params *dto.NoteSy
 					}
 					note, err := noteSvc.Delete(ctx, c.User.UID, delParams)
 					if err != nil {
-						h.App.Logger().Error("websocket_router.note.NoteSync.noteSvc.Delete",
-							zap.String(logger.FieldTraceID, c.TraceID),
-							zap.Int64(logger.FieldUID, c.User.UID),
-							zap.String(logger.FieldPath, delNote.Path),
-							zap.Error(err))
-						continue
+						h.respondErrorWithMeta(c, code.ErrorNoteDeleteFailed, err, "NoteSync.Delete", NoteReceiveSync, params.Vault, params.Context, delNote.Path)
+						return
 					}
 
 					// Record PathHash deleted by client to avoid duplicate sending
@@ -1024,13 +1034,11 @@ func (h *NoteWSHandler) doNoteSync(c *pkgapp.WebsocketClient, params *dto.NoteSy
 			}
 			note, err := noteSvc.Get(ctx, c.User.UID, getParams)
 			if err != nil {
-				h.App.Logger().Warn("websocket_router.note.NoteSync.noteSvc.Get",
-					zap.String(logger.FieldTraceID, c.TraceID),
-					zap.Int64(logger.FieldUID, c.User.UID),
-					zap.String("path", missingNote.Path),
-					zap.String("pathHash", missingNote.PathHash),
-					zap.Error(err))
-				continue
+				if errors.Is(err, code.ErrorNoteNotFound) {
+					continue
+				}
+				h.respondErrorWithMeta(c, code.ErrorNoteGetFailed, err, "NoteSync.GetMissing", NoteReceiveSync, params.Vault, params.Context, missingNote.Path)
+				return
 			}
 			if note != nil && note.Action != "delete" {
 				messageQueue = append(messageQueue, dto.WSQueuedMessage{

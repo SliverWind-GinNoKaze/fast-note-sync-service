@@ -37,6 +37,9 @@ func (f *Folder) IsDeleted() bool {
 
 // FolderRepository 文件夹仓储接口
 type FolderRepository interface {
+	// DeleteIfUnchanged conditionally soft-deletes the exact revision read by the caller.
+	DeleteIfUnchanged(ctx context.Context, folder *Folder, uid int64) error
+
 	// GetByID 根据ID获取文件夹
 	GetByID(ctx context.Context, id, uid int64) (*Folder, error)
 

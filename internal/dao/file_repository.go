@@ -16,7 +16,6 @@ import (
 	"github.com/haierkeys/fast-note-sync-service/internal/query"
 	"github.com/haierkeys/fast-note-sync-service/pkg/app"
 	"github.com/haierkeys/fast-note-sync-service/pkg/timex"
-	"github.com/haierkeys/fast-note-sync-service/pkg/util"
 	"go.uber.org/zap"
 	"gorm.io/gen/field"
 	"gorm.io/gorm"
@@ -239,140 +238,80 @@ func (r *fileRepository) GetByPathLike(ctx context.Context, path string, vaultID
 	return r.toDomain(m, uid), nil
 }
 
-// Create creates a file
-// Create 创建文件
 func (r *fileRepository) Create(ctx context.Context, file *domain.File, uid int64) (*domain.File, error) {
-	var result *domain.File
-	var createErr error
-
-	err := r.dao.ExecuteWrite(ctx, uid, r, func(db *gorm.DB) error {
-		u := r.file(uid).File
-		m := r.toModel(file)
-
-		m.UpdatedTimestamp = timex.Now().UnixMilli()
-		m.CreatedAt = timex.Now()
-		m.UpdatedAt = timex.Now()
-
-		tempSavePath := m.SavePath
-		m.SavePath = "" // 不在数据库中保存路径
-
-		createErr = u.WithContext(ctx).Create(m)
-		if createErr != nil {
-			return createErr
-		}
-
-		// Move file to Vault directory, fixed naming as file.dat
-		// 移动文件到 Vault 目录，固定命名为 file.dat
-		if tempSavePath != "" {
-			folderPath := r.dao.GetFileFolderPath(uid, m.ID)
-			finalPath := filepath.Join(folderPath, "file.dat")
-			if filepath.Clean(tempSavePath) != filepath.Clean(finalPath) {
-				if err := os.MkdirAll(folderPath, 0755); err != nil {
-					_, _ = u.WithContext(ctx).Where(u.ID.Eq(m.ID)).Delete()
-					return err
-				}
-				if err := util.MoveFile(tempSavePath, finalPath); err != nil {
-					r.dao.Logger().Error("failed to move uploaded file into place after Create, deleting orphaned row",
-						zap.Int64("uid", uid),
-						zap.Int64("fileId", m.ID),
-						zap.String("tempSavePath", tempSavePath),
-						zap.String("finalPath", finalPath),
-						zap.Error(err),
-					)
-					// Best-effort cleanup so the DB does not silently claim the file exists // 尽力清理，避免数据库静默声称文件已存在
-					if _, delErr := u.WithContext(ctx).Where(u.ID.Eq(m.ID)).Delete(); delErr != nil {
-						r.dao.Logger().Error("failed to delete orphaned file row after rename failure",
-							zap.Int64("uid", uid),
-							zap.Int64("fileId", m.ID),
-							zap.Error(delErr),
-						)
-					}
-					return err
-				}
-			}
-		}
-
-		result = r.toDomain(m, uid)
-		return nil
-	})
-
-	if err != nil {
-		return nil, err
-	}
-	return result, createErr
+	return r.save(ctx, nil, file, uid, true)
 }
 
-// Update updates a file
-// Update 更新文件
 func (r *fileRepository) Update(ctx context.Context, file *domain.File, uid int64) (*domain.File, error) {
+	return r.save(ctx, nil, file, uid, false)
+}
+
+func (r *fileRepository) Rename(ctx context.Context, source, target *domain.File, uid int64) (*domain.File, error) {
+	return r.save(ctx, source, target, uid, target.ID == 0)
+}
+
+func (r *fileRepository) save(ctx context.Context, source, file *domain.File, uid int64, create bool) (*domain.File, error) {
 	var result *domain.File
-	var updateErr error
-
 	err := r.dao.ExecuteWrite(ctx, uid, r, func(db *gorm.DB) error {
-		u := r.file(uid).File
+		r.file(uid) // Ensure the schema is ready before starting a transaction.
+		now := timex.Now()
 		m := r.toModel(file)
+		m.UpdatedAt = now
+		m.UpdatedTimestamp = now.UnixMilli()
+		if create {
+			m.CreatedAt = now
+		}
+		m.SavePath = ""
+		var move bool
 
-		m.UpdatedTimestamp = timex.Now().UnixMilli()
-		m.UpdatedAt = timex.Now()
-
-		tempSavePath := m.SavePath
-		m.SavePath = "" // 不在数据库中更新路径
-
-		// If a new temporary path is provided (distinct from the standard final path), move it to file.dat.
-		// Never attempt to move finalPath onto itself (e.g. during metadata update or soft-delete when file.dat may be absent).
-		// 仅当提供了与标准目标路径不同的临时路径时才移动文件，严禁对 finalPath 原地 rename（否则磁盘文件缺失时软删也会报 ENOENT）。
-		if tempSavePath != "" {
-			folderPath := r.dao.GetFileFolderPath(uid, m.ID)
-			finalPath := filepath.Join(folderPath, "file.dat")
-			if filepath.Clean(tempSavePath) != filepath.Clean(finalPath) {
-				if err := os.MkdirAll(folderPath, 0755); err != nil {
-					return err
-				}
-				if err := util.MoveFile(tempSavePath, finalPath); err != nil {
-					r.dao.Logger().Error("failed to move uploaded file into place during Update, aborting before DB write",
-						zap.Int64("uid", uid),
-						zap.Int64("fileId", m.ID),
-						zap.String("tempSavePath", tempSavePath),
-						zap.String("finalPath", finalPath),
-						zap.Error(err),
-					)
-					// Abort before updating the DB row so it keeps pointing at the previous, // 在更新数据库行之前中止，
-					// still-valid file.dat instead of silently claiming the new content landed // 使其仍指向此前有效的 file.dat，而不是静默声称新内容已落地
+		err := r.dao.writeResource(db, func(tx *gorm.DB, w *resourceWrite) error {
+			if source != nil {
+				if err := retireSource(tx, &model.File{}, source.ID, m.VaultID, now, nil); err != nil {
 					return err
 				}
 			}
+			if err := saveResourceRow(tx, m, create, source != nil); err != nil {
+				return err
+			}
+
+			finalPath := filepath.Join(r.dao.GetFileFolderPath(uid, m.ID), "file.dat")
+			// A metadata-only rename must not advertise a deleted target's
+			// unrelated attachment under the source hash.
+			if source != nil && file.SavePath == "" {
+				if _, err := os.Stat(finalPath); err == nil {
+					return &os.PathError{Op: "rename missing attachment", Path: finalPath, Err: os.ErrExist}
+				} else if !os.IsNotExist(err) {
+					return err
+				}
+			}
+			move = file.SavePath != "" && filepath.Clean(file.SavePath) != filepath.Clean(finalPath)
+			if move {
+				if err := w.installAttachment(file.SavePath, finalPath); err != nil {
+					return err
+				}
+			}
+			result = r.toDomain(m, uid)
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		if source != nil {
+			source.UpdatedTimestamp = m.UpdatedTimestamp
 		}
 
-		updateErr = u.WithContext(ctx).Where(
-			u.ID.Eq(m.ID),
-		).Select(
-			u.ID,
-			u.VaultID,
-			u.Action,
-			u.FID,
-			u.Path,
-			u.PathHash,
-			u.ContentHash,
-			u.SavePath,
-			u.Rename,
-			u.Size,
-			u.Ctime,
-			u.Mtime,
-			u.UpdatedTimestamp,
-			u.UpdatedAt,
-		).Save(m)
-
-		if updateErr != nil {
-			return updateErr
+		if move {
+			if err := os.Remove(file.SavePath); err != nil && !os.IsNotExist(err) {
+				r.dao.Logger().Warn("remove attachment source after commit", zap.Error(err))
+			}
 		}
-		result = r.toDomain(m, uid)
+
 		return nil
 	})
-
 	if err != nil {
 		return nil, err
 	}
-	return result, updateErr
+	return result, nil
 }
 
 // UpdateMeta updates file metadata in DB without moving or touching disk files.

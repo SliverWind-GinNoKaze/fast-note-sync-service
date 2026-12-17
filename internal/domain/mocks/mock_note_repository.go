@@ -308,3 +308,15 @@ var _ domain.NoteRepository = (*MockNoteRepository)(nil)
 
 // suppress unused import warning for time
 var _ = time.Now
+
+func (m *MockNoteRepository) Rename(ctx context.Context, source, target *domain.Note, uid int64) (*domain.Note, error) {
+	args := m.Called(ctx, source, target, uid)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).(*domain.Note), args.Error(1)
+}
+
+func (m *MockNoteRepository) DeleteIfUnchanged(ctx context.Context, target *domain.Note, uid int64) error {
+	return m.Called(ctx, target, uid).Error(0)
+}

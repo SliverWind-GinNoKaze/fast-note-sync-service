@@ -61,6 +61,8 @@ type SettingRepository interface {
 
 	// Create 创建配置
 	Create(ctx context.Context, setting *Setting, uid int64) (*Setting, error)
+	// Rename commits the source tombstone and target together. ID zero creates a new target.
+	Rename(ctx context.Context, source, target *Setting, uid int64) (*Setting, error)
 
 	// Update 更新配置
 	Update(ctx context.Context, setting *Setting, uid int64) (*Setting, error)

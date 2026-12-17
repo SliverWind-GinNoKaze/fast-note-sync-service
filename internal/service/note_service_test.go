@@ -146,9 +146,8 @@ func TestNoteService_Rename_MigratesNoteHistory(t *testing.T) {
 	vaultSvc.On("MustGetID", mock.Anything, int64(1), "obsidian-vault").Return(int64(1), nil)
 	noteRepo.On("GetAllByPathHash", mock.Anything, "newpathhash", int64(1), int64(1)).Return(nil, nil)
 	noteRepo.On("GetByPathHash", mock.Anything, "oldpathhash", int64(1), int64(1)).Return(oldNote, nil)
-	noteRepo.On("Update", mock.Anything, mock.AnythingOfType("*domain.Note"), int64(1)).Return(oldNote, nil)
 	folderSvc.On("EnsurePathFID", mock.Anything, int64(1), int64(1), "").Return(int64(10), nil)
-	noteRepo.On("Create", mock.Anything, mock.AnythingOfType("*domain.Note"), int64(1)).Return(newNote, nil)
+	noteRepo.On("Rename", mock.Anything, oldNote, mock.AnythingOfType("*domain.Note"), int64(1)).Return(newNote, nil)
 	fidDone := make(chan struct{})
 	folderSvc.On("SyncResourceFID", mock.Anything, int64(1), int64(1), mock.Anything, mock.Anything).Run(func(mock.Arguments) { close(fidDone) }).Return(nil).Once()
 	folderSvc.On("CleanupEmptyAncestors", mock.Anything, int64(1), int64(1), "旧笔记.md").Return(nil)
@@ -484,11 +483,10 @@ func TestNoteService_Rename_SetsSizeCtimeAndPreservesHigherVersionAndMigratesLin
 		vaultSvc.On("MustGetID", mock.Anything, int64(1), "v1").Return(int64(1), nil)
 		noteRepo.On("GetAllByPathHash", mock.Anything, newHash, int64(1), int64(1)).Return(deletedTarget, nil)
 		noteRepo.On("GetByPathHash", mock.Anything, oldHash, int64(1), int64(1)).Return(oldNote, nil)
-		noteRepo.On("Update", mock.Anything, mock.MatchedBy(func(n *domain.Note) bool {
-			return n.ID == 10 && n.Action == domain.NoteActionDelete && n.Rename == 1
-		}), int64(1)).Return(oldNote, nil)
 		folderSvc.On("EnsurePathFID", mock.Anything, int64(1), int64(1), "b").Return(int64(5), nil)
-		noteRepo.On("Update", mock.Anything, mock.MatchedBy(func(n *domain.Note) bool {
+		noteRepo.On("Rename", mock.Anything, mock.MatchedBy(func(n *domain.Note) bool {
+			return n.ID == 10 && n.Action == domain.NoteActionDelete && n.Rename == 1
+		}), mock.MatchedBy(func(n *domain.Note) bool {
 			return n.ID == 20 && n.Action == domain.NoteActionCreate && n.Size == 12 && n.Ctime == 1700000000000 && n.Path == newNorm
 		}), int64(1)).Return(&domain.Note{
 			ID:       20,

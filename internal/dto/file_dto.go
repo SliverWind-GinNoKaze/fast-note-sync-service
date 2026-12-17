@@ -47,6 +47,8 @@ type FileDeleteRequest struct {
 	Path     string `json:"path" form:"path" binding:"required" example:"Image.png"`        // File path // 文件路径
 	PathHash string `json:"pathHash" form:"pathHash" binding:"required" example:"fhash123"` // Path hash // 路径哈希
 	Context  string `json:"context" form:"context" example:"ctx123"`                        // Context // 同步上下文
+	// Validated HTTP mirror precondition. Never bind this from the request body.
+	MirrorTarget *FileDTO `json:"-" form:"-" swaggerignore:"true"`
 }
 
 // FileRestoreRequest parameters for restoring a file

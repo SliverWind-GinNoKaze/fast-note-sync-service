@@ -108,3 +108,7 @@ func (m *MockFolderRepository) DeleteByVaultID(ctx context.Context, vaultID, uid
 // Compile-time check: MockFolderRepository must implement domain.FolderRepository.
 // 编译时检查：MockFolderRepository 必须实现 domain.FolderRepository 接口。
 var _ domain.FolderRepository = (*MockFolderRepository)(nil)
+
+func (m *MockFolderRepository) DeleteIfUnchanged(ctx context.Context, target *domain.Folder, uid int64) error {
+	return m.Called(ctx, target, uid).Error(0)
+}

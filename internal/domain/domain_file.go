@@ -50,6 +50,9 @@ func (f *File) IsModified() bool {
 
 // FileRepository 文件仓储接口
 type FileRepository interface {
+	// DeleteIfUnchanged conditionally soft-deletes the exact revision read by the caller.
+	DeleteIfUnchanged(ctx context.Context, file *File, uid int64) error
+
 	// GetByID 根据 ID 获取文件
 	GetByID(ctx context.Context, id, uid int64) (*File, error)
 
@@ -67,6 +70,8 @@ type FileRepository interface {
 
 	// Create 创建文件
 	Create(ctx context.Context, file *File, uid int64) (*File, error)
+	// Rename commits the source tombstone and target together. ID zero creates a new target.
+	Rename(ctx context.Context, source, target *File, uid int64) (*File, error)
 
 	// Update 更新文件
 	Update(ctx context.Context, file *File, uid int64) (*File, error)

@@ -1,14 +1,16 @@
 package websocket_router
 
 import (
+	"errors"
+
 	"github.com/haierkeys/fast-note-sync-service/internal/app"
 	"github.com/haierkeys/fast-note-sync-service/internal/dto"
+	"github.com/haierkeys/fast-note-sync-service/internal/synccursor"
 	pkgapp "github.com/haierkeys/fast-note-sync-service/pkg/app"
 	"github.com/haierkeys/fast-note-sync-service/pkg/code"
 	"github.com/haierkeys/fast-note-sync-service/pkg/convert"
 	"github.com/haierkeys/fast-note-sync-service/pkg/logger"
 	"github.com/haierkeys/fast-note-sync-service/pkg/safego"
-	"github.com/haierkeys/fast-note-sync-service/pkg/timex"
 	"go.uber.org/zap"
 )
 
@@ -302,12 +304,15 @@ func (h *SettingWSHandler) doSettingSync(c *pkgapp.WebsocketClient, params *dto.
 
 	pkgapp.NoteModifyLog(c.TraceID, c.User.UID, "SettingSync", "", params.Vault)
 
-	h.App.VaultService.GetOrCreate(ctx, c.User.UID, params.Vault)
+	if _, err := h.App.VaultService.GetOrCreate(ctx, c.User.UID, params.Vault); err != nil {
+		h.respondErrorWithMeta(c, code.ErrorVaultNotFound, err, "Sync.ResolveVault", SettingReceiveSync, params.Vault, params.Context, "")
+		return
+	}
 
 	settingSvc := h.App.GetSettingService(c.ClientType(), c.ClientName(), c.ClientVersion())
 
 	// Record sync start time before querying to avoid missing writes that occur during query processing.
-	syncStartTime := timex.Now().UnixMilli()
+	syncStartTime := synccursor.BeforeRead(c.User.UID)
 
 	list, err := settingSvc.Sync(ctx, c.User.UID, params)
 	if err != nil {
@@ -350,6 +355,10 @@ func (h *SettingWSHandler) doSettingSync(c *pkgapp.WebsocketClient, params *dto.
 				}
 				checkSetting, err := settingSvc.Get(ctx, c.User.UID, getCheckParams)
 
+				if err != nil && !errors.Is(err, code.ErrorSettingNotFound) {
+					h.respondErrorWithMeta(c, code.ErrorSettingDeleteFailed, err, "SettingSync.CheckDelete", SettingReceiveSync, params.Vault, params.Context, delSetting.Path)
+					return
+				}
 				if err == nil && checkSetting != nil && checkSetting.Action != "delete" {
 					delParams := &dto.SettingDeleteRequest{
 						Vault:    params.Vault,
@@ -358,12 +367,8 @@ func (h *SettingWSHandler) doSettingSync(c *pkgapp.WebsocketClient, params *dto.
 					}
 					setting, err := settingSvc.Delete(ctx, c.User.UID, delParams)
 					if err != nil {
-						h.App.Logger().Error("websocket_router.setting.SettingSync.SettingService.Delete",
-							zap.String(logger.FieldTraceID, c.TraceID),
-							zap.Int64(logger.FieldUID, c.User.UID),
-							zap.String(logger.FieldPath, delSetting.Path),
-							zap.Error(err))
-						continue
+						h.respondErrorWithMeta(c, code.ErrorSettingDeleteFailed, err, "SettingSync.Delete", SettingReceiveSync, params.Vault, params.Context, delSetting.Path)
+						return
 					}
 
 					// 记录客户端已主动删除的 PathHash,避免重复下发
@@ -401,11 +406,11 @@ func (h *SettingWSHandler) doSettingSync(c *pkgapp.WebsocketClient, params *dto.
 			}
 			setting, err := settingSvc.Get(ctx, c.User.UID, getParams)
 			if err != nil {
-				h.App.Logger().Warn("websocket_router.setting.SettingSync.SettingService.Get",
-					zap.String(logger.FieldTraceID, c.TraceID),
-					zap.String("pathHash", missingSetting.PathHash),
-					zap.Error(err))
-				continue
+				if errors.Is(err, code.ErrorSettingNotFound) {
+					continue
+				}
+				h.respondErrorWithMeta(c, code.ErrorSettingGetFailed, err, "SettingSync.GetMissing", SettingReceiveSync, params.Vault, params.Context, missingSetting.Path)
+				return
 			}
 
 			if setting != nil && setting.Action != "delete" {

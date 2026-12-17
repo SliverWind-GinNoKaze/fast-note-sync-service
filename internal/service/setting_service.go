@@ -88,16 +88,16 @@ type SettingService interface {
 // settingService implementation of SettingService interface
 // settingService 实现 SettingService 接口
 type settingService struct {
-	settingRepo    domain.SettingRepository       // Setting repository // 配置仓库
+	settingRepo    domain.SettingRepository        // Setting repository // 配置仓库
 	historyRepo    domain.SettingHistoryRepository // Setting history repository // 配置历史仓库
-	vaultService   VaultService                   // Vault service // 仓库服务
-	syncLogService SyncLogService                 // Sync log service // 同步日志服务
-	sf             *singleflight.Group            // Singleflight group // 并发请求合并组
-	kmu            *keyedmutex.KeyedMutex         // Per-key mutex for write paths // 写路径按 key 互斥锁
-	clientType     string                         // Client type // 客户端类型
-	clientName     string                         // Client name // 客户端名称
-	clientVer      string                         // Client version // 客户端版本
-	config         *ServiceConfig                 // Service configuration // 服务配置
+	vaultService   VaultService                    // Vault service // 仓库服务
+	syncLogService SyncLogService                  // Sync log service // 同步日志服务
+	sf             *singleflight.Group             // Singleflight group // 并发请求合并组
+	kmu            *keyedmutex.KeyedMutex          // Per-key mutex for write paths // 写路径按 key 互斥锁
+	clientType     string                          // Client type // 客户端类型
+	clientName     string                          // Client name // 客户端名称
+	clientVer      string                          // Client version // 客户端版本
+	config         *ServiceConfig                  // Service configuration // 服务配置
 }
 
 // SettingHistoryHook allows injecting the setting history repository after construction.
@@ -494,7 +494,10 @@ func (s *settingService) Rename(ctx context.Context, uid int64, params *dto.Sett
 	}
 
 	// 2. Check if new path already exists
-	existSetting, _ := s.settingRepo.GetByPathHash(ctx, params.NewPathHash, vaultID, uid)
+	existSetting, lookupErr := s.settingRepo.GetByPathHash(ctx, params.NewPathHash, vaultID, uid)
+	if lookupErr != nil && !errors.Is(lookupErr, gorm.ErrRecordNotFound) {
+		return nil, code.ErrorDBQuery.WithDetails(lookupErr.Error())
+	}
 	if existSetting != nil && existSetting.Action != domain.SettingActionDelete {
 		return nil, code.ErrorSettingExist
 	}
@@ -502,43 +505,22 @@ func (s *settingService) Rename(ctx context.Context, uid int64, params *dto.Sett
 	// 3. Mark old setting as deleted with rename flag
 	n.Action = domain.SettingActionDelete
 	n.Rename = 1
-	n.UpdatedTimestamp = timex.Now().UnixMilli()
-	_, err = s.settingRepo.Update(ctx, n, uid)
-	if err != nil {
-		return nil, code.ErrorDBQuery.WithDetails(err.Error())
+	target := &domain.Setting{
+		VaultID:     vaultID,
+		Action:      domain.SettingActionCreate,
+		Path:        params.NewPath,
+		PathHash:    params.NewPathHash,
+		Content:     n.Content,
+		ContentHash: n.ContentHash,
+		Size:        n.Size,
+		Ctime:       n.Ctime,
+		Mtime:       n.Mtime,
 	}
-
-	// 4. Create new or reuse setting record
-	var newSettingCreated *domain.Setting
 	if existSetting != nil {
-		existSetting.Action = domain.SettingActionModify
-		existSetting.Path = params.NewPath
-		existSetting.PathHash = params.NewPathHash
-		existSetting.Content = n.Content
-		existSetting.ContentHash = n.ContentHash
-		existSetting.Size = n.Size
-		existSetting.Ctime = n.Ctime
-		existSetting.Mtime = n.Mtime // Preserve original mtime
-		existSetting.Rename = 0
-		existSetting.UpdatedTimestamp = timex.Now().UnixMilli()
-		newSettingCreated, err = s.settingRepo.Update(ctx, existSetting, uid)
-	} else {
-		newSetting := &domain.Setting{
-			VaultID:          vaultID,
-			Action:           domain.SettingActionCreate,
-			Path:             params.NewPath,
-			PathHash:         params.NewPathHash,
-			Content:          n.Content,
-			ContentHash:      n.ContentHash,
-			Size:             n.Size,
-			Ctime:            n.Ctime,
-			Mtime:            n.Mtime, // Preserve original mtime
-			Rename:           0,
-			UpdatedTimestamp: timex.Now().UnixMilli(),
-		}
-		newSettingCreated, err = s.settingRepo.Create(ctx, newSetting, uid)
+		target.ID = existSetting.ID
+		target.Action = domain.SettingActionModify
 	}
-
+	newSettingCreated, err := s.settingRepo.Rename(ctx, n, target, uid)
 	if err != nil {
 		return nil, code.ErrorDBQuery.WithDetails(err.Error())
 	}

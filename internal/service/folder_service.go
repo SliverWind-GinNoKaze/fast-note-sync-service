@@ -236,6 +236,13 @@ func (s *folderService) Delete(ctx context.Context, uid int64, params *dto.Folde
 	}
 
 	f, err := s.folderRepo.GetByPathHash(ctx, params.PathHash, vaultID, uid)
+	if target := params.MirrorTarget; target != nil && (err == nil || errors.Is(err, gorm.ErrRecordNotFound)) {
+		if f == nil || f.ID != target.ID || f.Path != target.Path || f.Action == domain.FolderActionDelete ||
+			f.UpdatedTimestamp != target.UpdatedTimestamp || f.Mtime != target.Mtime {
+			return nil, code.ErrorInvalidParams.WithDetails("mirror target changed")
+		}
+	}
+
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, code.ErrorFolderNotFound
@@ -246,8 +253,16 @@ func (s *folderService) Delete(ctx context.Context, uid int64, params *dto.Folde
 	// Update to deleted status
 	// 更新为删除状态
 	f.Action = domain.FolderActionDelete
-	f.UpdatedTimestamp = time.Now().UnixMilli()
-	_, err = s.folderRepo.Update(ctx, f, uid)
+	if params.MirrorTarget != nil {
+		err = s.folderRepo.DeleteIfUnchanged(ctx, f, uid)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, code.ErrorInvalidParams.WithDetails("mirror target changed")
+		}
+	} else {
+		f.UpdatedTimestamp = time.Now().UnixMilli()
+		_, err = s.folderRepo.Update(ctx, f, uid)
+	}
+
 	if err != nil {
 		return nil, code.ErrorFolderDeleteFailed.WithDetails(err.Error())
 	}
@@ -616,6 +631,7 @@ func (s *folderService) ListFiles(ctx context.Context, uid int64, params *dto.Fo
 // A proper fix would be to either:
 //   - Use singleflight keyed by (vaultID, path) to coalesce concurrent creates
 //   - Add a UNIQUE constraint on (vault_id, path_hash) and handle conflict
+//
 // ensurePathFIDSingle performs the underlying lookup or creation of a folder.
 // ensurePathFIDSingle 执行底层的文件夹查询或创建。
 func (s *folderService) ensurePathFIDSingle(ctx context.Context, uid int64, vaultID int64, pathHash string, currentPath string, currentFID int64, level int) (any, error) {

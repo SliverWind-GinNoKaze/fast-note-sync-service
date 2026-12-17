@@ -147,6 +147,7 @@ func (h *FolderHandler) Delete(c *gin.Context) {
 			response.ToResponse(code.ErrorInvalidParams.WithDetails("mirror target changed"))
 			return
 		}
+		params.MirrorTarget = current
 	}
 	_, err := h.App.GetFolderService(h.getClientInfo(c)).Delete(c.Request.Context(), uid, params)
 	if err != nil {

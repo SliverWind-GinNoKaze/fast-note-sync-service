@@ -347,6 +347,7 @@ func (h *NoteHandler) Delete(c *gin.Context) {
 			response.ToResponse(code.ErrorInvalidParams.WithDetails("mirror target changed"))
 			return
 		}
+		params.MirrorTarget = current
 	}
 	// Execute deletion
 	// 执行删除

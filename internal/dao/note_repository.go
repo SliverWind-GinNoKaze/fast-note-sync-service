@@ -398,137 +398,72 @@ func (r *noteRepository) GetByPath(ctx context.Context, path string, vaultID, ui
 	return r.toDomain(m, uid)
 }
 
-// Create creates a note
-// Create 创建笔记
 func (r *noteRepository) Create(ctx context.Context, note *domain.Note, uid int64) (*domain.Note, error) {
-	var result *domain.Note
-	var createErr error
-
-	err := r.dao.ExecuteWrite(ctx, uid, r, func(db *gorm.DB) error {
-		u := r.note(uid).Note
-		m := r.toModel(note)
-
-		m.UpdatedTimestamp = timex.Now().UnixMilli()
-		m.CreatedAt = timex.Now()
-		m.UpdatedAt = timex.Now()
-
-		content := m.Content
-		m.Content = ""             // Do not store content in database // 不在数据库存储内容
-		m.ContentLastSnapshot = "" // Do not store snapshot in database // 不在数据库存储快照
-
-		createErr = u.WithContext(ctx).Create(m)
-		if createErr != nil {
-			return createErr
-		}
-
-		// Save content to file
-		// 保存内容到文件
-		folder := r.dao.GetNoteFolderPath(uid, m.ID)
-		if err := r.dao.SaveContentToFile(folder, "content.txt", content); err != nil {
-			r.dao.Logger().Error("failed to save note content file after Create, rolling back DB row",
-				zap.Int64(logger.FieldUID, uid),
-				zap.Int64("noteId", m.ID),
-				zap.String("folder", folder),
-				zap.Error(err),
-			)
-			if _, delErr := u.WithContext(ctx).Where(u.ID.Eq(m.ID)).Delete(); delErr != nil {
-				r.dao.Logger().Error("failed to roll back orphaned note row after SaveContentToFile failure",
-					zap.Int64(logger.FieldUID, uid),
-					zap.Int64("noteId", m.ID),
-					zap.Error(delErr),
-				)
-			}
-			_ = r.dao.RemoveContentFolder(folder)
-			return err
-		}
-
-		// 更新 FTS 索引
-		r.upsertFTS(m, content, uid)
-
-		noteRes, err := r.toDomain(m, uid)
-		if err != nil {
-			return err
-		}
-		result = noteRes
-
-		result.Content = content
-		return nil
-	})
-
-	if err != nil {
-		return nil, err
-	}
-	return result, createErr
+	return r.save(ctx, nil, note, uid, true)
 }
 
-// Update updates a note
-// Update 更新笔记
 func (r *noteRepository) Update(ctx context.Context, note *domain.Note, uid int64) (*domain.Note, error) {
+	return r.save(ctx, nil, note, uid, false)
+}
+
+func (r *noteRepository) Rename(ctx context.Context, source, target *domain.Note, uid int64) (*domain.Note, error) {
+	return r.save(ctx, source, target, uid, target.ID == 0)
+}
+
+func (r *noteRepository) save(ctx context.Context, source, note *domain.Note, uid int64, create bool) (*domain.Note, error) {
 	var result *domain.Note
-	var updateErr error
-
 	err := r.dao.ExecuteWrite(ctx, uid, r, func(db *gorm.DB) error {
-		u := r.note(uid).Note
+		r.note(uid) // Ensure the schema is ready before starting a transaction.
+		now := timex.Now()
 		m := r.toModel(note)
+		m.UpdatedAt = now
+		m.UpdatedTimestamp = now.UnixMilli()
+		if create {
+			m.CreatedAt = now
+		}
+		m.Content = ""
+		m.ContentLastSnapshot = ""
 
-		m.UpdatedTimestamp = timex.Now().UnixMilli()
-		m.UpdatedAt = timex.Now()
+		err := r.dao.writeResource(db, func(tx *gorm.DB, w *resourceWrite) error {
+			if source != nil {
+				client := map[string]any{
+					"client_type":    source.ClientType,
+					"client_name":    source.ClientName,
+					"client_version": source.ClientVersion,
+				}
+				if err := retireSource(tx, &model.Note{}, source.ID, m.VaultID, now, client); err != nil {
+					return err
+				}
+			}
+			if err := saveResourceRow(tx, m, create, source != nil, "content_last_snapshot", "content_last_snapshot_hash"); err != nil {
+				return err
+			}
 
-		content := m.Content
-		m.Content = "" // Do not update content in database // 不在数据库更新内容
-
-		// Save content to file atomically before updating DB row so an IO failure
-		// leaves the previous content and DB metadata intact.
-		// 更新数据库行前先原子落盘正文，若写盘失败则中止，避免数据库元数据与正文不一致。
-		folder := r.dao.GetNoteFolderPath(uid, m.ID)
-		if err := r.dao.SaveContentToFile(folder, "content.txt", content); err != nil {
+			if err := w.saveText(r.dao, r.dao.GetNoteFolderPath(uid, m.ID), note.Content); err != nil {
+				return err
+			}
+			var err error
+			result, err = r.toDomain(m, uid)
 			return err
-		}
-
-		updateErr = u.WithContext(ctx).Where(
-			u.ID.Eq(m.ID),
-		).Select(
-			u.ID,
-			u.VaultID,
-			u.Action,
-			u.Rename,
-			u.Path,
-			u.PathHash,
-			u.Content,
-			u.ContentHash,
-			u.ClientName,
-			u.ClientType,
-			u.ClientVersion,
-			u.Size,
-			u.Ctime,
-			u.Mtime,
-			u.Version,
-			u.UpdatedAt,
-			u.UpdatedTimestamp,
-			u.FID,
-		).Save(m)
-
-		if updateErr != nil {
-			return updateErr
-		}
-
-		// 更新 FTS 索引
-		r.upsertFTS(m, content, uid)
-
-		noteRes, err := r.toDomain(m, uid)
+		})
 		if err != nil {
 			return err
 		}
-		result = noteRes
+		if source != nil {
+			source.UpdatedTimestamp = m.UpdatedTimestamp
+			tombstone := r.toModel(source)
+			tombstone.Action = string(domain.NoteActionDelete)
+			tombstone.Rename = 1
+			r.upsertFTS(tombstone, source.Content, uid)
+		}
+		r.upsertFTS(m, note.Content, uid)
 
-		result.Content = content
 		return nil
 	})
-
 	if err != nil {
 		return nil, err
 	}
-	return result, updateErr
+	return result, nil
 }
 
 // UpdateDelete updates note to deleted status

@@ -287,8 +287,6 @@ func prepareSyncPageMessages(ctx context.Context, entry *syncDownloadEntry, page
 	copy(pageMsgs, rawChunk)
 	failed := make([]bool, len(pageMsgs))
 
-	emptyContentHash := util.EncodeHash32("")
-
 	// 按需回填本页内尚未填充正文的笔记消息，用后即可被后续 GC 回收，
 	// 而不是在 doNoteSync 阶段就把全部待发笔记正文一次性物化进内存。
 	if entry.FillContent != nil {
@@ -361,7 +359,7 @@ func prepareSyncPageMessages(ctx context.Context, entry *syncDownloadEntry, page
 		if failed[i] {
 			continue
 		}
-		// Invariant guard (#522): never emit a lazy-filled note with empty Content when its ContentHash != hash("").
+		// The body may have changed since the metadata query. Never pair two versions.
 		if msg.NoteID != 0 {
 			var m dto.NoteSyncModifyMessage
 			var isModify bool
@@ -372,8 +370,8 @@ func prepareSyncPageMessages(ctx context.Context, entry *syncDownloadEntry, page
 				m = *p
 				isModify = true
 			}
-			if isModify && m.Content == "" && m.ContentHash != emptyContentHash {
-				zap.L().Error("sendSyncPage: invariant violation (empty content for non-empty contentHash), dropping item",
+			if isModify && util.EncodeHash32(m.Content) != m.ContentHash {
+				zap.L().Error("sendSyncPage: content changed or unreadable, dropping item",
 					zap.Int64("uid", entry.UID),
 					zap.String("vault", entry.Vault),
 					zap.Int64("noteID", msg.NoteID),
@@ -410,6 +408,15 @@ func sendSyncPage(c *pkgapp.WebsocketClient, entry *syncDownloadEntry) (isLast b
 		return isLast
 	}
 
+	// An incomplete page must not authorize the client to commit the cursor.
+	// Stop the pump and keep the previous checkpoint for the next round.
+	if entry.TypeName == "note" && len(toSend) != min(entry.PageSize, len(entry.MessageQueue)-page*entry.PageSize) {
+		entry.completedAt = time.Now()
+		entry.MessageQueue = nil
+		entry.FillContent = nil
+		c.ToResponse(code.ErrorNoteSyncFailed.WithVault(entry.Vault).WithContext(entry.Context), NoteReceiveSync)
+		return true
+	}
 	// 明细信封 pageIndex（§2.4）：仅 pv>=2 连接填写，旧连接维持零值/缺省
 	withPageIndex := func(c2 *code.Code) *code.Code {
 		if c.ProtoVersion >= 2 {

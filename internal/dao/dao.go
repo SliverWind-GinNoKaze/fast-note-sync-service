@@ -16,6 +16,7 @@ import (
 	"github.com/haierkeys/fast-note-sync-service/internal/config"
 	"github.com/haierkeys/fast-note-sync-service/internal/model"
 	"github.com/haierkeys/fast-note-sync-service/internal/query"
+	"github.com/haierkeys/fast-note-sync-service/internal/synccursor"
 	"github.com/haierkeys/fast-note-sync-service/pkg/fileurl"
 	"github.com/haierkeys/fast-note-sync-service/pkg/util"
 	"github.com/haierkeys/fast-note-sync-service/pkg/writequeue"
@@ -30,6 +31,7 @@ import (
 
 	"go.uber.org/zap"
 	"golang.org/x/sync/semaphore"
+	"golang.org/x/sync/singleflight"
 )
 
 // DatabaseConfig database configuration (for dependency injection)
@@ -68,6 +70,7 @@ type Dao struct {
 	KeyDb    map[string]*dbEntry
 	ctx      context.Context
 	onceKeys sync.Map
+	opening  singleflight.Group
 	mu       sync.RWMutex // protects concurrent access to KeyDb // 保护 KeyDb 的并发访问
 
 	poolSemaphores sync.Map // map[string]*semaphore.Weighted 针对不同配置的并发控制
@@ -361,17 +364,32 @@ func (d *Dao) resolveConfig(key string) config.DatabaseConfig {
 	return cfg
 }
 
-func (d *Dao) GetOrCreateDB(key string) *gorm.DB {
-	// Use read lock to check if already exists
-	// 使用读锁检查是否已存在
+func (d *Dao) cachedDB(key string) *gorm.DB {
 	d.mu.RLock()
+	defer d.mu.RUnlock()
 	if entry, ok := d.KeyDb[key]; ok {
 		entry.lastUsed.Store(time.Now().UnixNano())
-		d.mu.RUnlock()
 		return entry.db
 	}
-	d.mu.RUnlock()
+	return nil
+}
 
+func (d *Dao) GetOrCreateDB(key string) *gorm.DB {
+	if db := d.cachedDB(key); db != nil {
+		return db
+	}
+	// Coalesce initialization per tenant. Racing SQLite opens can fail while
+	// switching journal mode, before the cache insertion lock is reached.
+	value, _, _ := d.opening.Do(key, func() (any, error) {
+		if db := d.cachedDB(key); db != nil {
+			return db, nil
+		}
+		return d.openDB(key), nil
+	})
+	return value.(*gorm.DB)
+}
+
+func (d *Dao) openDB(key string) *gorm.DB {
 	// Get configuration
 	// 获取配置
 	c := d.resolveConfig(key)
@@ -670,6 +688,12 @@ func (d *Dao) WithRetry(fn func() error) error {
 // Return value: Error of the write operation // 返回值: 写操作的错误
 // Note: Write queue manager must be injected via WithWriteQueueManager // 注意: 必须通过 WithWriteQueueManager 注入写队列管理器
 func (d *Dao) ExecuteWrite(ctx context.Context, uid int64, r daoDBCustomKey, fn func(*gorm.DB) error) error {
+	// Track execution inside the queue, even if a waiting caller cancels.
+	run := func(db *gorm.DB) error {
+		done := synccursor.BeginWrite(uid)
+		defer done()
+		return fn(db.WithContext(ctx))
+	}
 	dbKey := r.GetKey(uid)
 	cfg := d.resolveConfig(dbKey)
 
@@ -686,7 +710,7 @@ func (d *Dao) ExecuteWrite(ctx context.Context, uid int64, r daoDBCustomKey, fn 
 			if db == nil {
 				return fmt.Errorf("database connection is nil (uid=%d, dbKey=%s)", uid, dbKey)
 			}
-			return fn(db.WithContext(ctx))
+			return run(db)
 		})
 	}
 
@@ -717,7 +741,7 @@ func (d *Dao) ExecuteWrite(ctx context.Context, uid int64, r daoDBCustomKey, fn 
 	if db == nil {
 		return fmt.Errorf("database connection is nil (uid=%d)", uid)
 	}
-	return fn(db.WithContext(ctx))
+	return run(db)
 }
 
 // ExecuteRead executes read operation (executed directly, not through write queue)

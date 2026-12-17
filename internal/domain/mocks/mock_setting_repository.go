@@ -109,3 +109,11 @@ func (m *MockSettingRepository) DeleteByVaultID(ctx context.Context, vaultID, ui
 // Compile-time check: MockSettingRepository must implement domain.SettingRepository.
 // 编译时检查：MockSettingRepository 必须实现 domain.SettingRepository 接口。
 var _ domain.SettingRepository = (*MockSettingRepository)(nil)
+
+func (m *MockSettingRepository) Rename(ctx context.Context, source, target *domain.Setting, uid int64) (*domain.Setting, error) {
+	args := m.Called(ctx, source, target, uid)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).(*domain.Setting), args.Error(1)
+}
