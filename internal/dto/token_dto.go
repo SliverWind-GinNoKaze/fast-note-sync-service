@@ -88,6 +88,10 @@ type TokenLogListRequest struct {
 // PluginTokenDTO 插件侧客户端管理返回的令牌信息
 type PluginTokenDTO struct {
 	TokenResponse
+	// OnlineClients 仅包含当前真实在线的 WS 连接名（与 ActiveClients 的“近一小时活跃”区分）
+	// OnlineClients contains only currently connected WS client names (unlike ActiveClients,
+	// which also includes clients seen in the last hour)
+	OnlineClients []string `json:"onlineClients"`
 	IsCurrent bool `json:"isCurrent"`
 	Editable  bool `json:"editable"`
 	Revocable bool `json:"revocable"`

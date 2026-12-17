@@ -110,8 +110,10 @@ func (h *PluginTokenHandler) List(c *gin.Context) {
 			continue
 		}
 		tokenCopy := *token
+		var onlineClients []string
 		if names, ok := activeClientsMap[token.ID]; ok {
 			tokenCopy.IsWsOnline = true
+			onlineClients = append([]string{}, names...)
 			if tokenCopy.ActiveClients == nil {
 				tokenCopy.ActiveClients = names
 			}
@@ -134,6 +136,7 @@ func (h *PluginTokenHandler) List(c *gin.Context) {
 		editable := token.IssueType == 2 && token.ID != currentID
 		list = append(list, &dto.PluginTokenDTO{
 			TokenResponse: tokenCopy,
+			OnlineClients: onlineClients,
 			IsCurrent:     token.ID == currentID,
 			Editable:      editable,
 			Revocable:     editable,
