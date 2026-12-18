@@ -365,7 +365,8 @@ func (h *FileWSHandler) FileUploadChunkBinary(c *pkgapp.WebsocketClient, data []
 		offset = 0
 	} else {
 		offset = int64(chunkIndex) * session.ChunkSize
-		if session.ChunkSize <= 0 || int64(chunkIndex) >= session.TotalChunks || offset < 0 || offset+int64(len(chunkData)) > session.Size {
+		if session.ChunkSize <= 0 || int64(chunkIndex) >= session.TotalChunks || offset < 0 || offset >= session.Size ||
+			int64(len(chunkData)) != min(session.ChunkSize, session.Size-offset) {
 			sessPath := session.Path
 			totalChunks := session.TotalChunks
 			totalSize := session.Size
