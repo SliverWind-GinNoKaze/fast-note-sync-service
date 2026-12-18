@@ -2,10 +2,12 @@ package app
 
 import (
 	"encoding/json"
-	"go.uber.org/zap"
 	"os"
 	"reflect"
+	"strings"
 	"time"
+
+	"go.uber.org/zap"
 )
 
 func (w *WebsocketServer) registerProgress() {
@@ -33,6 +35,9 @@ func (c *WebsocketClient) progressAllowed() bool {
 }
 
 type progressRequest struct {
+	Replay   bool   `json:"replay"`
+	Epoch    string `json:"epoch"`
+	After    uint64 `json:"after"`
 	Vault    string `json:"vault"`
 	Sequence bool   `json:"sequence"`
 	Receipt  string `json:"receipt"`
@@ -63,7 +68,16 @@ func (w *WebsocketServer) syncWatch(c *WebsocketClient, msg *WebSocketMessage) {
 	if !p.Sequence || w.journal == nil {
 		return
 	}
-	if head, err := w.journal.head(uid, p.Vault, false); err == nil {
+	var head syncHead
+	var err error
+	if p.Replay {
+		head, err = w.journal.replay(uid, p.Vault, p.Epoch, p.After)
+	} else {
+		head, err = w.journal.head(uid, p.Vault, false)
+	}
+	if err != nil {
+		log(LogWarn, "Sync sequence read failed", zap.Error(err))
+	} else {
 		c.sendProgress("SyncHead", p.Vault, head)
 	}
 }
@@ -86,7 +100,7 @@ func (w *WebsocketServer) syncApplied(c *WebsocketClient, msg *WebSocketMessage)
 	}
 }
 
-func (w *WebsocketServer) advanceProgress(uid string, vault any, action string) {
+func (w *WebsocketServer) advanceProgress(uid string, vault any, action string, payload any) {
 	v, ok := vault.(string)
 	if w.journal == nil || !ok || v == "" {
 		return
@@ -94,7 +108,15 @@ func (w *WebsocketServer) advanceProgress(uid string, vault any, action string) 
 	switch action {
 	case "NoteSyncModify", "NoteSyncDelete", "NoteSyncRename", "FileSyncUpdate", "FileSyncDelete", "FileSyncRename",
 		"FolderSyncModify", "FolderSyncDelete", "FolderSyncRename", "SettingSyncModify", "SettingSyncDelete", "SettingSyncClear":
-		if _, err := w.journal.head(uid, v, true); err != nil {
+		r := syncRevision{Kind: strings.ToLower(strings.SplitN(action, "Sync", 2)[0])}
+		data := reflect.Indirect(reflect.ValueOf(payload))
+		if data.IsValid() && data.Kind() == reflect.Struct {
+			stamp := data.FieldByName("UpdatedTimestamp")
+			if stamp.IsValid() && stamp.CanInt() {
+				r.Stamp = stamp.Int()
+			}
+		}
+		if _, err := w.journal.head(uid, v, true, r); err != nil {
 			log(LogWarn, "Sync counter unavailable; normal sync remains active", zap.Error(err))
 		}
 	}

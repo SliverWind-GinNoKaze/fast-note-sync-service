@@ -18,9 +18,21 @@ func progressID() string {
 	return hex.EncodeToString(b[:])
 }
 
-type syncHead struct {
-	Epoch string `json:"epoch"`
+// Revision metadata only. Replay asks the existing conflict-aware delta queries
+// for current state, never reapplies a stale write or deletion directly.
+type syncRevision struct {
 	Seq   uint64 `json:"seq"`
+	Kind  string `json:"kind"`
+	Stamp int64  `json:"stamp"`
+}
+
+const replayLimit = 256
+
+type syncHead struct {
+	Changes   []syncRevision `json:"changes,omitempty"`
+	Inventory bool           `json:"inventory,omitempty"`
+	Epoch     string         `json:"epoch"`
+	Seq       uint64         `json:"seq"`
 }
 
 // One writer per directory. Reserve counters in blocks so a burst of small writes
@@ -29,6 +41,7 @@ type syncHead struct {
 type syncJournal struct {
 	dir, epoch string
 	mu         sync.Mutex
+	history    map[[32]byte][]syncRevision
 	counters   map[[32]byte]uint64
 }
 
@@ -39,10 +52,10 @@ func newSyncJournal(dir string) (*syncJournal, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
-	return &syncJournal{dir: dir, epoch: progressID(), counters: make(map[[32]byte]uint64)}, nil
+	return &syncJournal{dir: dir, epoch: progressID(), history: make(map[[32]byte][]syncRevision), counters: make(map[[32]byte]uint64)}, nil
 }
 
-func (j *syncJournal) head(uid, vault string, advance bool) (syncHead, error) {
+func (j *syncJournal) head(uid, vault string, advance bool, changes ...syncRevision) (syncHead, error) {
 	key := sha256.Sum256([]byte(uid + "\x00" + vault))
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -70,8 +83,18 @@ func (j *syncJournal) head(uid, vault string, advance bool) (syncHead, error) {
 		}
 		n++
 		j.counters[key] = n
+		var r syncRevision
+		if len(changes) > 0 {
+			r = changes[0]
+		}
+		r.Seq = n
+		list := j.history[key]
+		if len(list) == replayLimit {
+			list = list[1:]
+		}
+		j.history[key] = append(list, r)
 	}
-	return syncHead{j.epoch, n}, nil
+	return syncHead{Epoch: j.epoch, Seq: n}, nil
 }
 
 func (j *syncJournal) reserve(key [32]byte, n uint64) error {
@@ -150,4 +173,38 @@ func (b *receiptBook) consume(uid, vault, token string, now time.Time) (pendingR
 	r, ok := b.pending[token]
 	delete(b.pending, token)
 	return r, ok && now.Before(r.until)
+}
+
+// Snapshot up to h. A writer racing this read can evict a revision, in which
+// case inventory is the only safe answer. Never acknowledge a partial prefix.
+func (j *syncJournal) replay(uid, vault, epoch string, after uint64) (syncHead, error) {
+	h, err := j.head(uid, vault, false)
+	if err != nil {
+		return h, err
+	}
+	if epoch != h.Epoch || after > h.Seq || h.Seq-after > replayLimit {
+		h.Inventory = true
+		return h, nil
+	}
+	if after == h.Seq {
+		return h, nil
+	}
+	key := sha256.Sum256([]byte(uid + "\x00" + vault))
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	for _, r := range j.history[key] {
+		if r.Seq <= after || r.Seq > h.Seq {
+			continue
+		}
+		if r.Seq != after+1 || r.Stamp <= 1 || r.Kind == "" {
+			break
+		}
+		h.Changes = append(h.Changes, r)
+		after++
+	}
+	if after != h.Seq {
+		h.Changes = nil
+		h.Inventory = true
+	}
+	return h, nil
 }

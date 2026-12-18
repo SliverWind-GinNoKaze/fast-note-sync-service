@@ -115,3 +115,34 @@ func TestBoundReceipt(t *testing.T) {
 		t.Fatal("expired entries block new receipts")
 	}
 }
+
+func TestReplayBoundary(t *testing.T) {
+	j, err := newSyncJournal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < replayLimit+1; i++ {
+		if _, err := j.head("a", "v", true, syncRevision{Kind: "file", Stamp: 99}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h, err := j.replay("a", "v", j.epoch, 1)
+	if err != nil || h.Inventory || len(h.Changes) != replayLimit || h.Changes[0].Seq != 2 || h.Changes[replayLimit-1].Seq != h.Seq {
+		t.Fatal(h, err)
+	}
+	for _, after := range []uint64{0, h.Seq + 1} {
+		if r, _ := j.replay("a", "v", j.epoch, after); !r.Inventory || len(r.Changes) != 0 {
+			t.Fatal(r)
+		}
+	}
+	if r, _ := j.replay("a", "v", "stale", h.Seq); !r.Inventory {
+		t.Fatal(r)
+	}
+	if r, _ := j.replay("a", "v", j.epoch, h.Seq); r.Inventory || len(r.Changes) != 0 {
+		t.Fatal(r)
+	}
+	j.head("a", "v", true)
+	if r, _ := j.replay("a", "v", j.epoch, h.Seq); !r.Inventory {
+		t.Fatal(r)
+	}
+}

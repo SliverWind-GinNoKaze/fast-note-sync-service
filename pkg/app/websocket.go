@@ -919,7 +919,7 @@ func (c *WebsocketClient) sendBroadcast(content *Res, actionType string, isExclu
 	if isExcludeSelf {
 		excludeConn = c.conn
 	}
-	c.Server.advanceProgress(user.ID, content.Vault, actionType)
+	c.Server.advanceProgress(user.ID, content.Vault, actionType, content.Data)
 	targets := c.Server.snapshotUserClients(user.ID, excludeConn)
 	if len(targets) == 0 {
 		return
@@ -1451,6 +1451,7 @@ func (w *WebsocketServer) Authorization(c *WebsocketClient, msg *WebSocketMessag
 		// Only pv>=2 connections get the negotiation block. 仅 pv>=2 的连接接收协商字段。
 		authData := map[string]interface{}{
 			"syncReceipts": c.progressAllowed(),
+			"syncReplay":   w.journal != nil && c.progressAllowed(),
 			"syncSequence": w.journal != nil && c.progressAllowed(),
 			"version":      versionInfo.Version,
 			"gitTag":       versionInfo.GitTag,
@@ -2191,7 +2192,7 @@ func (w *WebsocketServer) BroadcastToUser(uid int64, code *code.Code, action str
 	// Snapshot target connections under RLock and release immediately before encoding/writing.
 	// 仅在 RLock 下拷贝目标连接切片并立即释放锁，在锁外按每个连接独立编码并并发扇出。
 	if code.HaveVault() {
-		w.advanceProgress(uidStr, code.Vault(), action)
+		w.advanceProgress(uidStr, code.Vault(), action, code.Data())
 	}
 	targets := w.snapshotUserClients(uidStr, nil)
 	if len(targets) == 0 {
