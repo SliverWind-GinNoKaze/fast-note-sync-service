@@ -274,6 +274,7 @@ type DiffMergeEntry struct {
 // WebsocketClient struct to store each WebSocket connection and its associated state
 // WebsocketClient 结构体来存储每个 WebSocket 连接及其相关状态
 type WebsocketClient struct {
+	windows             windowRegistry
 	receipts            receiptBook
 	conn                *gws.Conn                 // Underlying WebSocket connection handle // WebSocket 底层连接句柄
 	done                chan struct{}             // Close signal channel, used for graceful shutdown // 关闭信号通道，用于优雅关闭读/写协程
@@ -1450,6 +1451,7 @@ func (w *WebsocketServer) Authorization(c *WebsocketClient, msg *WebSocketMessag
 
 		// Only pv>=2 connections get the negotiation block. 仅 pv>=2 的连接接收协商字段。
 		authData := map[string]interface{}{
+			"syncWindow":   c.progressAllowed(),
 			"syncReceipts": c.progressAllowed(),
 			"syncReplay":   w.journal != nil && c.progressAllowed(),
 			"syncSequence": w.journal != nil && c.progressAllowed(),

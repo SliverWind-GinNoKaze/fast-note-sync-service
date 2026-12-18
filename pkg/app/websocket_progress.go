@@ -17,6 +17,7 @@ func (w *WebsocketServer) registerProgress() {
 	}
 	w.journal = j
 	w.Use("SyncWatch", w.syncWatch)
+	w.Use("SyncChunk", w.chunkRequest)
 	w.Use("SyncApplied", w.syncApplied)
 }
 
@@ -35,6 +36,7 @@ func (c *WebsocketClient) progressAllowed() bool {
 }
 
 type progressRequest struct {
+	Window   bool   `json:"window"`
 	Replay   bool   `json:"replay"`
 	Epoch    string `json:"epoch"`
 	After    uint64 `json:"after"`
@@ -65,6 +67,9 @@ func (w *WebsocketServer) syncWatch(c *WebsocketClient, msg *WebSocketMessage) {
 	}
 	uid := c.UserID()
 	c.receipts.watch(uid, p.Vault)
+	if p.Window {
+		c.windows.enable()
+	}
 	if !p.Sequence || w.journal == nil {
 		return
 	}
