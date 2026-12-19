@@ -43,28 +43,29 @@ func NewFileWSHandler(a *app.App) *FileWSHandler {
 }
 
 type FileUploadBinaryChunkSession struct {
-	ID             string              // Session ID // 会话 ID
-	Vault          string              // Vault Name // 仓库名称
-	Path           string              // File Path // 文件路径
-	PathHash       string              // File Path Hash // 文件路径哈希值
-	ContentHash    string              // File Content Hash // 文件内容哈希值
-	Ctime          int64               // Creation time // 创建时间
-	Mtime          int64               // Modification time // 修改时间
-	Size           int64               // File size // 文件大小
-	TotalChunks    int64               // Total chunks // 总分块数
-	UploadedChunks int64               // Uploaded chunks // 已上传分块数
-	UploadedBytes  int64               // Uploaded bytes // 已上传字节数
-	ChunkSize      int64               // Chunk size // 分块大小
-	SavePath       string              // Temp save path // 临时保存路径
-	FileHandle     *os.File            // File handle // 文件句柄
-	mu             sync.Mutex          // Mutex to protect concurrent operations // 互斥锁，保护并发操作
-	CreatedAt      time.Time           // Created time // 创建时间
-	CancelFunc     context.CancelFunc  // Cancel function for timeout control // 取消函数，用于超时控制
-	inflightChunks map[uint32]struct{} // Chunks currently being written // 正在写入中的分块索引集合
-	uploadedChunks map[uint32]struct{} // Record of uploaded chunk indices for idempotency // 已上传分块索引记录，用于幂等
-	completing     bool                // Whether UploadComplete is currently executing // 是否已有协程进入 UploadComplete
-	isCompleted    bool                // Whether upload is completely finished // 上传是否已彻底完成
-	Context        string              // Context // 上下文
+	confirmedPrefix int64
+	ID              string              // Session ID // 会话 ID
+	Vault           string              // Vault Name // 仓库名称
+	Path            string              // File Path // 文件路径
+	PathHash        string              // File Path Hash // 文件路径哈希值
+	ContentHash     string              // File Content Hash // 文件内容哈希值
+	Ctime           int64               // Creation time // 创建时间
+	Mtime           int64               // Modification time // 修改时间
+	Size            int64               // File size // 文件大小
+	TotalChunks     int64               // Total chunks // 总分块数
+	UploadedChunks  int64               // Uploaded chunks // 已上传分块数
+	UploadedBytes   int64               // Uploaded bytes // 已上传字节数
+	ChunkSize       int64               // Chunk size // 分块大小
+	SavePath        string              // Temp save path // 临时保存路径
+	FileHandle      *os.File            // File handle // 文件句柄
+	mu              sync.Mutex          // Mutex to protect concurrent operations // 互斥锁，保护并发操作
+	CreatedAt       time.Time           // Created time // 创建时间
+	CancelFunc      context.CancelFunc  // Cancel function for timeout control // 取消函数，用于超时控制
+	inflightChunks  map[uint32]struct{} // Chunks currently being written // 正在写入中的分块索引集合
+	uploadedChunks  map[uint32]struct{} // Record of uploaded chunk indices for idempotency // 已上传分块索引记录，用于幂等
+	completing      bool                // Whether UploadComplete is currently executing // 是否已有协程进入 UploadComplete
+	isCompleted     bool                // Whether upload is completely finished // 上传是否已彻底完成
+	Context         string              // Context // 上下文
 }
 
 func (s *FileUploadBinaryChunkSession) Cleanup() {
@@ -154,6 +155,7 @@ func (s *FileUploadBinaryChunkSession) GetCreatedAt() time.Time {
 // FileDownloadChunkSession 定义文件分块下载的会话状态。
 // 用于跟踪大文件分块下载的进度和文件信息。
 type FileDownloadChunkSession struct {
+	Window      *pkgapp.DownloadWindow
 	SessionID   string // Session ID // 会话 ID
 	Path        string // File path (for logging) // 文件路径(用于日志)
 	Size        int64  // File size // 文件大小
@@ -363,7 +365,8 @@ func (h *FileWSHandler) FileUploadChunkBinary(c *pkgapp.WebsocketClient, data []
 		offset = 0
 	} else {
 		offset = int64(chunkIndex) * session.ChunkSize
-		if session.ChunkSize <= 0 || int64(chunkIndex) >= session.TotalChunks || offset < 0 || offset+int64(len(chunkData)) > session.Size {
+		if session.ChunkSize <= 0 || int64(chunkIndex) >= session.TotalChunks || offset < 0 || offset >= session.Size ||
+			int64(len(chunkData)) != min(session.ChunkSize, session.Size-offset) {
 			sessPath := session.Path
 			totalChunks := session.TotalChunks
 			totalSize := session.Size
@@ -436,6 +439,10 @@ func (h *FileWSHandler) FileUploadChunkBinary(c *pkgapp.WebsocketClient, data []
 	session.uploadedChunks[chunkIndex] = struct{}{}
 	session.UploadedChunks = int64(len(session.uploadedChunks))
 	session.UploadedBytes += int64(len(chunkData))
+	oldPrefix := session.confirmedPrefix
+	session.confirmedPrefix = pkgapp.ContiguousChunks(oldPrefix, session.uploadedChunks)
+	next, block, pathHashForAck := session.confirmedPrefix, session.ChunkSize, session.PathHash
+	checkpoint := session.Size >= 8<<20 && (next/4 > oldPrefix/4 || next == 1)
 
 	expectedChunks := session.TotalChunks
 	if session.Size == 0 && expectedChunks == 0 {
@@ -473,6 +480,9 @@ func (h *FileWSHandler) FileUploadChunkBinary(c *pkgapp.WebsocketClient, data []
 	session.mu.Unlock()
 
 	if !shouldComplete {
+		if checkpoint {
+			c.ConfirmUploadPrefix(sessionVault, sessionID, sessionPath, pathHashForAck, next, block)
+		}
 		return
 	}
 
@@ -790,20 +800,28 @@ func (h *FileWSHandler) FileChunkDownload(c *pkgapp.WebsocketClient, msg *pkgapp
 		ContentHash: fileSvc.ContentHash,
 	}
 
-	// Send download ready message
-	// 发送下载准备消息
-	c.ToResponse(code.Success.WithData(
-		dto.FileSyncDownloadMessage{
-			Path:        fileSvc.Path,
-			ContentHash: session.ContentHash,
-			Ctime:       fileSvc.Ctime,
-			Mtime:       fileSvc.Mtime,
-			SessionID:   session.SessionID,
-			ChunkSize:   session.ChunkSize,
-			TotalChunks: session.TotalChunks,
-			Size:        session.Size,
-		},
-	).WithVault(params.Vault).WithContext(params.Context), FileSyncChunkDownload)
+	session.Window = c.NewDownloadWindow(params.Vault, sessionID, session.Size, chunkSize)
+	if session.Window != nil {
+		c.AnnounceDownload(session.Window, params.Context, map[string]any{
+			"sessionId": sessionID, "path": fileSvc.Path, "size": session.Size, "chunkSize": chunkSize,
+			"totalChunks": totalChunks, "contentHash": session.ContentHash, "mtime": fileSvc.Mtime, "ctime": fileSvc.Ctime,
+		})
+	} else {
+		// Send download ready message
+		// 发送下载准备消息
+		c.ToResponse(code.Success.WithData(
+			dto.FileSyncDownloadMessage{
+				Path:        fileSvc.Path,
+				ContentHash: session.ContentHash,
+				Ctime:       fileSvc.Ctime,
+				Mtime:       fileSvc.Mtime,
+				SessionID:   session.SessionID,
+				ChunkSize:   session.ChunkSize,
+				TotalChunks: session.TotalChunks,
+				Size:        session.Size,
+			},
+		).WithVault(params.Vault).WithContext(params.Context), FileSyncChunkDownload)
+	}
 
 	// Start chunk sending, pass timeout and logger
 	// 启动分片发送,传入超时时间和 logger
@@ -1468,6 +1486,9 @@ func (h *FileWSHandler) handleFileUploadSessionCreate(c *pkgapp.WebsocketClient,
 // 在独立的 goroutine 中运行,读取文件并通过 WebSocket 发送二进制分片。
 func (h *FileWSHandler) handleFileChunkDownloadSendChunks(c *pkgapp.WebsocketClient, session *FileDownloadChunkSession) {
 	logger := h.App.Logger()
+	if session.Window != nil {
+		defer c.CloseDownloadWindow(session.Window)
+	}
 	// Get timeout from config, default 1 hour
 	// 从配置获取超时时间，默认 1 小时
 	timeout := 1 * time.Hour
@@ -1492,10 +1513,26 @@ func (h *FileWSHandler) handleFileChunkDownloadSendChunks(c *pkgapp.WebsocketCli
 	file, err := os.Open(session.SavePath)
 	if err != nil {
 		LogErrorWithLogger(logger, c, "sendFileChunks: failed to open file", err)
+		if session.Window != nil {
+			c.FailDownloadWindow(session.Window)
+			return
+		}
 		c.ToResponse(code.ErrorFileGetFailed.WithDetails("failed to open file"))
 		return
 	}
 	defer file.Close()
+	if session.Window != nil {
+		info, statErr := file.Stat()
+		if statErr != nil || info.Size() != session.Size {
+			c.FailDownloadWindow(session.Window)
+			return
+		}
+		if err := c.ServeDownloadWindow(ctx, session.Window, file, VaultFileMsgType); err != nil && !errors.Is(err, context.Canceled) {
+			LogErrorWithLogger(logger, c, "windowed download failed", err)
+			c.FailDownloadWindow(session.Window)
+		}
+		return
+	}
 
 	LogInfoWithLogger(logger, c, "sendFileChunks: starting file download",
 		zap.String("sessionID", session.SessionID),

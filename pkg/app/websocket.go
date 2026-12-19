@@ -274,6 +274,8 @@ type DiffMergeEntry struct {
 // WebsocketClient struct to store each WebSocket connection and its associated state
 // WebsocketClient 结构体来存储每个 WebSocket 连接及其相关状态
 type WebsocketClient struct {
+	windows             windowRegistry
+	receipts            receiptBook
 	conn                *gws.Conn                 // Underlying WebSocket connection handle // WebSocket 底层连接句柄
 	done                chan struct{}             // Close signal channel, used for graceful shutdown // 关闭信号通道，用于优雅关闭读/写协程
 	closeOnce           sync.Once                 // Ensures done channel is closed exactly once // 确保 done 通道仅关闭一次
@@ -918,6 +920,7 @@ func (c *WebsocketClient) sendBroadcast(content *Res, actionType string, isExclu
 	if isExcludeSelf {
 		excludeConn = c.conn
 	}
+	c.Server.advanceProgress(user.ID, content.Vault, actionType, content.Data)
 	targets := c.Server.snapshotUserClients(user.ID, excludeConn)
 	if len(targets) == 0 {
 		return
@@ -938,12 +941,15 @@ func (c *WebsocketClient) sendBroadcast(content *Res, actionType string, isExclu
 			defer wg.Done()
 
 			var err error
-			sentPB := false
-			if uc.UseProtobuf() && uc.Server != nil && uc.Server.ProtobufEncoder != nil && actionType != "" {
+			sent := false
+			if frame := c.receiptFrame(uc, user.ID, actionType, content, jsonBytes); frame != nil {
+				err = uc.writeMessage(gws.OpcodeText, frame)
+				sent = true
+			} else if uc.UseProtobuf() && uc.Server != nil && uc.Server.ProtobufEncoder != nil && actionType != "" {
 				pbBytes, encErr := uc.Server.ProtobufEncoder(actionType, content)
 				if encErr == nil {
 					err = uc.writeMessage(gws.OpcodeBinary, pbBytes)
-					sentPB = true
+					sent = true
 				} else {
 					log(LogError, "WS Broadcast Protobuf encode failed, falling back to JSON",
 						zap.String("actionType", actionType),
@@ -951,7 +957,7 @@ func (c *WebsocketClient) sendBroadcast(content *Res, actionType string, isExclu
 						zap.Error(encErr))
 				}
 			}
-			if !sentPB {
+			if !sent {
 				err = uc.writeMessage(gws.OpcodeText, jsonBytes)
 			}
 
@@ -1044,6 +1050,7 @@ type ValidatorInterface interface {
 }
 
 type WebsocketServer struct {
+	journal            *syncJournal
 	app                AppContainer // App Container (Required) // App Container（必须）
 	handlers           map[string]func(*WebsocketClient, *WebSocketMessage)
 	noAuthHandlers     map[string]func(*WebsocketClient, *WebSocketMessage) // Handlers that do not require user authentication // 免登录鉴权消息处理器集合
@@ -1207,6 +1214,7 @@ func NewWebsocketServer(c WSConfig, app AppContainer) *WebsocketServer {
 	// 自动注册系统内置免登录鉴权的消息处理器
 	wss.UseWithoutAuth("Authorization", wss.Authorization)
 	wss.UseWithoutAuth("ClientInfo", wss.ClientInfo)
+	wss.registerProgress()
 
 	// Initialize upgrader exactly once at server creation to prevent concurrent writes in Run()
 	// 在服务器创建时一次性初始化 Upgrader，消除 Run() 并发写 w.up 的 DATA RACE
@@ -1443,10 +1451,14 @@ func (w *WebsocketServer) Authorization(c *WebsocketClient, msg *WebSocketMessag
 
 		// Only pv>=2 connections get the negotiation block. 仅 pv>=2 的连接接收协商字段。
 		authData := map[string]interface{}{
-			"version":   versionInfo.Version,
-			"gitTag":    versionInfo.GitTag,
-			"buildTime": versionInfo.BuildTime,
-			"changelog": versionInfo.Changelog,
+			"syncWindow":   c.progressAllowed(),
+			"syncReceipts": c.progressAllowed(),
+			"syncReplay":   w.journal != nil && c.progressAllowed(),
+			"syncSequence": w.journal != nil && c.progressAllowed(),
+			"version":      versionInfo.Version,
+			"gitTag":       versionInfo.GitTag,
+			"buildTime":    versionInfo.BuildTime,
+			"changelog":    versionInfo.Changelog,
 		}
 
 		protobufAck := c.Protocol == "protobuf" && c.PbEnabled
@@ -2181,6 +2193,9 @@ func (w *WebsocketServer) BroadcastToUser(uid int64, code *code.Code, action str
 	uidStr := strconv.FormatInt(uid, 10)
 	// Snapshot target connections under RLock and release immediately before encoding/writing.
 	// 仅在 RLock 下拷贝目标连接切片并立即释放锁，在锁外按每个连接独立编码并并发扇出。
+	if code.HaveVault() {
+		w.advanceProgress(uidStr, code.Vault(), action, code.Data())
+	}
 	targets := w.snapshotUserClients(uidStr, nil)
 	if len(targets) == 0 {
 		return
