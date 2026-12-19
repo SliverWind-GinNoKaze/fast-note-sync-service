@@ -28,11 +28,12 @@ func NewHealthHandler(a *app.App) *HealthHandler {
 // HealthResponse health check response
 // HealthResponse 健康检查响应
 type HealthResponse struct {
-	Status    string                  `json:"status"`              // "healthy" or "unhealthy" // "healthy" 或 "unhealthy"
-	Version   string                  `json:"version"`             // Service version number // 服务版本号
-	Uptime    float64                 `json:"uptime"`              // Uptime (seconds) // 运行时间（秒）
-	Database  string                  `json:"database"`            // "connected" or "error" // "connected" 或 "error"
-	Integrity *dto.HealthIntegrityDTO `json:"integrity,omitempty"` // Data consistency risk state // 数据一致性风险状态
+	ResourceHints resourceHints           `json:"resourceHints"`
+	Status        string                  `json:"status"`              // "healthy" or "unhealthy" // "healthy" 或 "unhealthy"
+	Version       string                  `json:"version"`             // Service version number // 服务版本号
+	Uptime        float64                 `json:"uptime"`              // Uptime (seconds) // 运行时间（秒）
+	Database      string                  `json:"database"`            // "connected" or "error" // "connected" 或 "error"
+	Integrity     *dto.HealthIntegrityDTO `json:"integrity,omitempty"` // Data consistency risk state // 数据一致性风险状态
 }
 
 // Check health check interface
@@ -44,10 +45,11 @@ type HealthResponse struct {
 // @Router /api/health [get]
 func (h *HealthHandler) Check(c *gin.Context) {
 	response := HealthResponse{
-		Status:   "healthy",
-		Version:  h.App.Version().Version,
-		Uptime:   time.Since(h.App.StartTime).Seconds(),
-		Database: "connected",
+		ResourceHints: currentResourceHints(),
+		Status:        "healthy",
+		Version:       h.App.Version().Version,
+		Uptime:        time.Since(h.App.StartTime).Seconds(),
+		Database:      "connected",
 	}
 
 	if h.App != nil && h.App.Services != nil && h.App.HealthService != nil {
