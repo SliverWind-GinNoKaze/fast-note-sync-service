@@ -91,9 +91,16 @@
 * **🗄️ Multi-Database Support**:
   * Native support for mainstream databases including SQLite, MySQL, and PostgreSQL, meeting deployment needs from individuals to teams.
 
-## ☕ Sponsorship and Support
+## ☕ Attribution, Sponsorship & Support
 
-- If you find this plugin useful and want to support its ongoing development, please support me in the following ways:
+This project is a derivative work of [haierkeys/fast-note-sync-service](https://github.com/haierkeys/fast-note-sync-service) under the **Apache-2.0 License**. Because the original project has been updated infrequently, this Altered fork was created to keep improving daily usability. Every change is personally evaluated by the maintainer, the backend service has gone through multiple rounds of race-detection, real-vault, and edge-case testing, and all test reports, mechanism design notes, and architecture diagrams are published openly in this repository.
+
+### Altered Fork Maintainer (`SliverWind-GinNoKaze`)
+- **Repository & Contributions**: [SliverWind-GinNoKaze/fast-note-sync-service](https://github.com/SliverWind-GinNoKaze/fast-note-sync-service) · [Issues & PRs Welcome](https://github.com/SliverWind-GinNoKaze/fast-note-sync-service/issues)
+- **Support / Sponsor**: *(Link or QR code placeholder — coming soon)*
+
+### Original Author (`haierkeys`)
+- Thank you to [haierkeys](https://github.com/haierkeys/fast-note-sync-service) for creating Fast Note Sync Service:
 
   | Ko-fi *Outside China*                                                                            |    | WeChat Pay *China*                             |
   |--------------------------------------------------------------------------------------------------|----|------------------------------------------------|

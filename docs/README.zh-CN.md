@@ -91,9 +91,16 @@
 * **🗄️ 多数据库支持**：
   * 原生支持 SQLite、MySQL、PostgreSQL 等多种主流数据库，满足从个人到团队的不同部署需求。
 
-## ☕ 赞助与支持
+## ☕ 开源协议、原作者署名与赞助支持
 
-- 如果觉得这个插件很有用，并且想要它继续开发，请在以下方式支持我:
+本项目遵循 **Apache-2.0 开源协议**，基于原作者 [haierkeys/fast-note-sync-service](https://github.com/haierkeys/fast-note-sync-service) 衍生。由于原项目近期不常维护，故发起了这个 Altered 分支：由当前维护者亲自评估并持续优化使用体验，后端服务经过多重并发竞态、大库与极端边界测试，测试报告、机制设计说明及架构图均已全部公开。
+
+### Altered 分支维护者（`SliverWind-GinNoKaze`）
+- **仓库与贡献**：[SliverWind-GinNoKaze/fast-note-sync-service](https://github.com/SliverWind-GinNoKaze/fast-note-sync-service) · 欢迎提交 [Issue / PR](https://github.com/SliverWind-GinNoKaze/fast-note-sync-service/issues)
+- **赞助 / 支持**：*（维护者赞助链接 / 二维码图片待补充）*
+
+### 原作者贡献（`haierkeys`）
+- 感谢原作者 [haierkeys](https://github.com/haierkeys/fast-note-sync-service) 打造了 Fast Note Sync Service 的原始基础：
 
   | Ko-fi *非中国地区*                                                                               |    | 微信扫码打赏 *中国地区*                        |
   |--------------------------------------------------------------------------------------------------|----|------------------------------------------------|
