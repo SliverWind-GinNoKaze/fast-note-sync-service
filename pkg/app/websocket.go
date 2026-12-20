@@ -236,6 +236,9 @@ type WSConfig struct {
 	// 调用方已在配置层解析好 nil 与显式 0 的区别，这里 0 就表示"不设超时"（旧行为），
 	// 不会再被内部默认值覆盖。
 	WriteTimeout time.Duration
+	// JournalDir sets the default directory for sync sequence/replay journal persistence
+	// when FNS_SYNC_JOURNAL_DIR is unset. Set FNS_SYNC_JOURNAL_DIR=off|disabled to opt out.
+	JournalDir string
 }
 
 // SessionCleaner interface, used to clean up session resources when the connection is disconnected

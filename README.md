@@ -1,11 +1,13 @@
-[简体中文](https://github.com/haierkeys/fast-note-sync-service/blob/master/docs/README.zh-CN.md) / [English](https://github.com/haierkeys/fast-note-sync-service/blob/master/README.md) / [日本語](https://github.com/haierkeys/fast-note-sync-service/blob/master/docs/README.ja.md) / [한국어](https://github.com/haierkeys/fast-note-sync-service/blob/master/docs/README.ko.md) / [繁體中文](https://github.com/haierkeys/fast-note-sync-service/blob/master/docs/README.zh-TW.md)
+[简体中文](docs/README.zh-CN.md) / [English](README.md) / [日本語](docs/README.ja.md) / [한국어](docs/README.ko.md) / [繁體中文](docs/README.zh-TW.md)
 
-If you have any questions, please create an [issue](https://github.com/haierkeys/fast-note-sync-service/issues/new) or join our Telegram group for help: [https://t.me/obsidian_users](https://t.me/obsidian_users)
+> **Fast Note Sync Service — Altered Fork (`v3.9.0`)**
+> - **New users**: Deploy this fork server directly with the companion plugin ([`SliverWind-GinNoKaze/obsidian-fast-note-sync`](https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync)).
+> - **Existing Fast Note Sync users**: Upgrade your server from `3.7.x` to `v3.9.0` directly in place — your database, notes, attachments, and existing tokens stay intact, and persistent `sync_journal` enables automatically.
+> - **Two-way transition friendly**: If the original author resumes updates and you prefer the upstream version, both upgrading and rolling back are supported without breaking your data layout.
+> - **Open to contributions**: GitHub Issues and PRs are completely open. Update source supports `pull-source: "altered"` (this repo) alongside upstream `github` and `cnb`.
+> - **Reports & Architecture**: [Mechanism Design Report](docs/MECHANISM_DESIGN.md) · [Public Test Report](docs/PUBLIC_TEST_REPORT.md) · [Excalidraw Architecture Diagram](docs/architecture/fns-sync-architecture.excalidraw)
 
-For users in Mainland China, it is recommended to use the Tencent cnb.cool mirror repository: [https://cnb.cool/haierkeys/fast-note-sync-service](https://cnb.cool/haierkeys/fast-note-sync-service)
-
-
-<h1 align="center">Fast Note Sync Service</h1>
+<h1 align="center">Fast Note Sync Service (Altered v3.9.0)</h1>
 
 <p align="center">
     <a href="https://github.com/haierkeys/fast-note-sync-service/releases"><img src="https://img.shields.io/github/release/haierkeys/fast-note-sync-service?style=flat-square" alt="release"></a>

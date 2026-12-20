@@ -19,7 +19,13 @@ import (
 const maxProtobufJSONReceiptBytes = 16 * 1024
 
 func (w *WebsocketServer) registerProgress() {
-	j, err := newSyncJournal(os.Getenv("FNS_SYNC_JOURNAL_DIR"))
+	dir := strings.TrimSpace(os.Getenv("FNS_SYNC_JOURNAL_DIR"))
+	if strings.EqualFold(dir, "off") || strings.EqualFold(dir, "disabled") {
+		dir = ""
+	} else if dir == "" {
+		dir = strings.TrimSpace(w.config.JournalDir)
+	}
+	j, err := newSyncJournal(dir)
 	if err != nil {
 		log(LogWarn, "Sync sequence unavailable", zap.Error(err))
 	}

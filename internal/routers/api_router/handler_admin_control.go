@@ -1248,7 +1248,9 @@ func (h *AdminControlHandler) Upgrade(c *gin.Context) {
 		// Example: fast-note-sync-service-2.0.10-linux-amd64.tar.gz
 		fileName := fmt.Sprintf("fast-note-sync-service-%s-%s-%s.tar.gz", versionRaw, goos, goarch)
 		var downloadURL string
-		if useGitHub {
+		if pullSource == "altered" {
+			downloadURL = fmt.Sprintf("https://github.com/SliverWind-GinNoKaze/fast-note-sync-service/releases/download/%s/%s", versionRaw, fileName)
+		} else if useGitHub {
 			downloadURL = fmt.Sprintf("https://github.com/haierkeys/fast-note-sync-service/releases/download/%s/%s", versionRaw, fileName)
 		} else {
 			downloadURL = fmt.Sprintf("https://cnb.cool/haierkeys/fast-note-sync-service/-/releases/download/%s/%s", versionRaw, fileName)

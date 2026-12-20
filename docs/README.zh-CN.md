@@ -1,11 +1,13 @@
-[简体中文](https://github.com/haierkeys/fast-note-sync-service/blob/master/docs/README.zh-CN.md) / [English](https://github.com/haierkeys/fast-note-sync-service/blob/master/README.md) / [日本語](https://github.com/haierkeys/fast-note-sync-service/blob/master/docs/README.ja.md) / [한국어](https://github.com/haierkeys/fast-note-sync-service/blob/master/docs/README.ko.md) / [繁體中文](https://github.com/haierkeys/fast-note-sync-service/blob/master/docs/README.zh-TW.md)
+[简体中文](README.zh-CN.md) / [English](../README.md) / [日本語](README.ja.md) / [한국어](README.ko.md) / [繁體中文](README.zh-TW.md)
 
-有问题请新建 [issue](https://github.com/haierkeys/fast-note-sync-service/issues/new) , 或加入电报交流群寻求帮助: [https://t.me/obsidian_users](https://t.me/obsidian_users)
+> **Fast Note Sync Service — Altered 分支（`v3.9.0`）**
+> - **新用户**：直接部署本 fork 服务端，搭配配套插件（[`SliverWind-GinNoKaze/obsidian-fast-note-sync`](https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync)）即可开箱使用。
+> - **原 Fast Note Sync 老用户**：可直接从 `3.7.x` 原地升级到 `v3.9.0`，原有数据库、笔记、附件和设备令牌全部保留，持久化变更序号（`sync_journal`）自动启用。
+> - **支持双向版本过渡**：不排除原作者后续恢复更新；如果你觉得原作者版本更合适，无论是升级还是回退到原作者版本，数据结构均保持兼容。
+> - **开放社区贡献**：本 GitHub 仓库完全开放贡献，欢迎提交 Issue 和 PR；更新源支持在配置中设置 `pull-source: "altered"`（本仓库）或切换回上游 `github` / `cnb`。
+> - **设计与实测文档**：[机制设计报告](MECHANISM_DESIGN.md) · [公开测试报告](PUBLIC_TEST_REPORT.md) · [Excalidraw 架构图](architecture/fns-sync-architecture.excalidraw)
 
-中国大陆地区，推荐使用腾讯 `cnb.cool` 镜像库: [https://cnb.cool/haierkeys/fast-note-sync-service](https://cnb.cool/haierkeys/fast-note-sync-service)
-
-
-<h1 align="center">Fast Note Sync Service</h1>
+<h1 align="center">Fast Note Sync Service（Altered v3.9.0）</h1>
 
 <p align="center">
     <a href="https://github.com/haierkeys/fast-note-sync-service/releases"><img src="https://img.shields.io/github/release/haierkeys/fast-note-sync-service?style=flat-square" alt="release"></a>

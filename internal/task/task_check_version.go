@@ -16,12 +16,14 @@ import (
 )
 
 const (
-	GitHubServiceReleaseURL = "https://api.github.com/repos/haierkeys/fast-note-sync-service/releases"
-	GitHubPluginReleaseURL  = "https://api.github.com/repos/haierkeys/obsidian-fast-note-sync/releases"
-	ServiceRepoPath         = "haierkeys/fast-note-sync-service"
-	ServiceRepoURL          = "https://github.com/" + ServiceRepoPath
-	PluginRepoPath          = "haierkeys/obsidian-fast-note-sync"
-	PluginRepoURL           = "https://github.com/" + PluginRepoPath
+	AlteredServiceReleaseURL = "https://api.github.com/repos/SliverWind-GinNoKaze/fast-note-sync-service/releases"
+	AlteredPluginReleaseURL  = "https://api.github.com/repos/SliverWind-GinNoKaze/obsidian-fast-note-sync/releases"
+	GitHubServiceReleaseURL  = "https://api.github.com/repos/haierkeys/fast-note-sync-service/releases"
+	GitHubPluginReleaseURL   = "https://api.github.com/repos/haierkeys/obsidian-fast-note-sync/releases"
+	ServiceRepoPath          = "haierkeys/fast-note-sync-service"
+	ServiceRepoURL           = "https://github.com/" + ServiceRepoPath
+	PluginRepoPath           = "haierkeys/obsidian-fast-note-sync"
+	PluginRepoURL            = "https://github.com/" + PluginRepoPath
 
 	CNBServiceReleaseURL = "https://api.cnb.cool/" + ServiceRepoPath + "/-/releases"
 	CNBPluginReleaseURL  = "https://api.cnb.cool/" + PluginRepoPath + "/-/releases"
@@ -92,12 +94,20 @@ func (t *CheckVersionTask) Run(ctx context.Context) error {
 	// is retried once before giving up.
 	// 主源由 SourceSelector 决定（auto 模式探测真实 release 接口 + 延迟感知切换）。
 	// 下方 task 层 fallback 保证即使探测选错源，也会回退另一源重试一次。
+	pullSource := strings.ToLower(strings.TrimSpace(t.app.Config().App.PullSource))
 	githubFirst := t.app.IsPullFromGitHub()
+	serviceGitHubURL := GitHubServiceReleaseURL
+	pluginGitHubURL := GitHubPluginReleaseURL
+	if pullSource == "altered" {
+		serviceGitHubURL = AlteredServiceReleaseURL
+		pluginGitHubURL = AlteredPluginReleaseURL
+		githubFirst = true
+	}
 
 	// Service releases (with fallback)
 	// 服务端版本（带回退）
 	serviceUsedGitHub, serviceReleases, serviceLink, serviceChangelog, serviceChangelogContent, err :=
-		t.fetchReleasesWithFallback(ctx, GitHubServiceReleaseURL, CNBServiceReleaseURL, CNBServiceToken, true, githubFirst)
+		t.fetchReleasesWithFallback(ctx, serviceGitHubURL, CNBServiceReleaseURL, CNBServiceToken, true, githubFirst)
 	if err != nil {
 		return fmt.Errorf("fetch service releases: %w", err)
 	}
@@ -106,7 +116,7 @@ func (t *CheckVersionTask) Run(ctx context.Context) error {
 	// so service & plugin versions come from the same mirror)
 	// 插件版本（优先用服务端实际命中的源，保证服务端与插件版本来自同一镜像）
 	pluginReleases, pluginLink, pluginChangelog, pluginChangelogContent, perr :=
-		t.fetchReleasesWithFallbackLinksOnly(ctx, GitHubPluginReleaseURL, CNBPluginReleaseURL, CNBPluginToken, false, serviceUsedGitHub)
+		t.fetchReleasesWithFallbackLinksOnly(ctx, pluginGitHubURL, CNBPluginReleaseURL, CNBPluginToken, false, serviceUsedGitHub)
 	if perr != nil {
 		// Plugin version is best-effort; don't fail the whole task if only plugin fetch errors.
 		// 插件版本尽力而为：仅插件抓取失败不应导致整个任务失败。
