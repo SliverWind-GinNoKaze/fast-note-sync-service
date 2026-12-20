@@ -4,10 +4,12 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -16,6 +18,14 @@ func progressID() string {
 	var b [16]byte
 	rand.Read(b[:])
 	return hex.EncodeToString(b[:])
+}
+
+func validEpoch(s string) bool {
+	if len(s) != 32 {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
 }
 
 // Revision metadata only. Replay asks the existing conflict-aware delta queries
@@ -35,14 +45,27 @@ type syncHead struct {
 	Seq       uint64         `json:"seq"`
 }
 
+type persistedHistory struct {
+	Epoch   string         `json:"epoch"`
+	Seq     uint64         `json:"seq"`
+	Changes []syncRevision `json:"changes"`
+}
+
+type vaultJournalState struct {
+	mu      sync.Mutex
+	loaded  bool
+	seq     uint64
+	history []syncRevision
+}
+
 // One writer per directory. Reserve counters in blocks so a burst of small writes
-// doesn't require an fsync per edit. Epoch changes after restart force inventory.
+// doesn't require an fsync per edit. Epoch and bounded history snapshots survive
+// clean restarts; missing or corrupt history falls back safely to inventory.
 // This is a hint over the existing sync cursors, never a commit or a deletion log.
 type syncJournal struct {
 	dir, epoch string
 	mu         sync.Mutex
-	history    map[[32]byte][]syncRevision
-	counters   map[[32]byte]uint64
+	vaults     map[[32]byte]*vaultJournalState
 }
 
 func newSyncJournal(dir string) (*syncJournal, error) {
@@ -52,59 +75,43 @@ func newSyncJournal(dir string) (*syncJournal, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
-	return &syncJournal{dir: dir, epoch: progressID(), history: make(map[[32]byte][]syncRevision), counters: make(map[[32]byte]uint64)}, nil
+	epoch, err := loadOrCreateEpoch(dir)
+	if err != nil {
+		return nil, err
+	}
+	return &syncJournal{
+		dir:    dir,
+		epoch:  epoch,
+		vaults: make(map[[32]byte]*vaultJournalState),
+	}, nil
 }
 
-func (j *syncJournal) head(uid, vault string, advance bool, changes ...syncRevision) (syncHead, error) {
-	key := sha256.Sum256([]byte(uid + "\x00" + vault))
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	n, ok := j.counters[key]
-	if !ok {
-		name := filepath.Join(j.dir, hex.EncodeToString(key[:])+".seq")
-		b, err := os.ReadFile(name)
-		if err == nil {
-			n, err = strconv.ParseUint(string(b), 10, 53)
-			if err != nil || n%256 != 0 {
-				return syncHead{}, fmt.Errorf("invalid sync counter")
-			}
-		} else if !os.IsNotExist(err) {
-			return syncHead{}, err
+func loadOrCreateEpoch(dir string) (string, error) {
+	epochPath := filepath.Join(dir, "epoch")
+	b, err := os.ReadFile(epochPath)
+	if err == nil {
+		if candidate := strings.TrimSpace(string(b)); validEpoch(candidate) {
+			return candidate, nil
 		}
+	} else if !os.IsNotExist(err) {
+		return "", err
 	}
-	if advance {
-		if n%256 == 0 {
-			if n+256 >= 1<<53 {
-				return syncHead{}, fmt.Errorf("sync counter exhausted")
-			}
-			if err := j.reserve(key, n+256); err != nil {
-				return syncHead{}, err
-			}
-		}
-		n++
-		j.counters[key] = n
-		var r syncRevision
-		if len(changes) > 0 {
-			r = changes[0]
-		}
-		r.Seq = n
-		list := j.history[key]
-		if len(list) == replayLimit {
-			list = list[1:]
-		}
-		j.history[key] = append(list, r)
+	epoch := progressID()
+	if err := writeFileAtomic(dir, epochPath, ".epoch-*", []byte(epoch), true); err != nil {
+		return "", err
 	}
-	return syncHead{Epoch: j.epoch, Seq: n}, nil
+	return epoch, nil
 }
 
-func (j *syncJournal) reserve(key [32]byte, n uint64) error {
-	f, err := os.CreateTemp(j.dir, ".reserve-*")
+func writeFileAtomic(dir, targetPath, tempPattern string, data []byte, syncFile bool) error {
+	f, err := os.CreateTemp(dir, tempPattern)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
-	_, err = f.WriteString(strconv.FormatUint(n, 10))
-	if err == nil {
+	tmpName := f.Name()
+	defer os.Remove(tmpName)
+	_, err = f.Write(data)
+	if err == nil && syncFile {
 		err = f.Sync()
 	}
 	closeErr := f.Close()
@@ -114,25 +121,168 @@ func (j *syncJournal) reserve(key [32]byte, n uint64) error {
 	if closeErr != nil {
 		return closeErr
 	}
-	return os.Rename(f.Name(), filepath.Join(j.dir, hex.EncodeToString(key[:])+".seq"))
+	return os.Rename(tmpName, targetPath)
+}
+
+func (j *syncJournal) vaultState(key [32]byte) *vaultJournalState {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	st := j.vaults[key]
+	if st == nil {
+		st = &vaultJournalState{}
+		j.vaults[key] = st
+	}
+	return st
+}
+
+func (j *syncJournal) seqPath(key [32]byte) string {
+	return filepath.Join(j.dir, hex.EncodeToString(key[:])+".seq")
+}
+
+func (j *syncJournal) histPath(key [32]byte) string {
+	return filepath.Join(j.dir, hex.EncodeToString(key[:])+".hist.json")
+}
+
+// loadLocked populates st from disk if not already loaded. Must be called with st.mu held.
+// Untouched vaults without a .seq file allocate no disk storage.
+func (j *syncJournal) loadLocked(key [32]byte, st *vaultJournalState) error {
+	if st.loaded {
+		return nil
+	}
+	b, err := os.ReadFile(j.seqPath(key))
+	if err != nil {
+		if os.IsNotExist(err) {
+			st.seq = 0
+			st.history = nil
+			return nil
+		}
+		return err
+	}
+	reserved, err := strconv.ParseUint(strings.TrimSpace(string(b)), 10, 53)
+	if err != nil || reserved%256 != 0 {
+		return fmt.Errorf("invalid sync counter")
+	}
+	st.seq = reserved
+	st.history = nil
+	if reserved > 0 {
+		if seq, hist, ok := j.loadHistory(key, reserved); ok {
+			st.seq = seq
+			st.history = hist
+		}
+	}
+	st.loaded = true
+	return nil
+}
+
+func (j *syncJournal) loadHistory(key [32]byte, reserved uint64) (uint64, []syncRevision, bool) {
+	b, err := os.ReadFile(j.histPath(key))
+	if err != nil {
+		return 0, nil, false
+	}
+	var ph persistedHistory
+	if err := json.Unmarshal(b, &ph); err != nil {
+		return 0, nil, false
+	}
+	if ph.Epoch != j.epoch {
+		return 0, nil, false
+	}
+	// reserved is always a positive multiple of 256; valid in-block seq is in (reserved-256, reserved].
+	if ph.Seq == 0 || ph.Seq > reserved || reserved-ph.Seq >= 256 {
+		return 0, nil, false
+	}
+	if len(ph.Changes) == 0 || len(ph.Changes) > replayLimit {
+		return 0, nil, false
+	}
+	if ph.Changes[len(ph.Changes)-1].Seq != ph.Seq || ph.Changes[0].Seq == 0 {
+		return 0, nil, false
+	}
+	for i := 1; i < len(ph.Changes); i++ {
+		if ph.Changes[i].Seq != ph.Changes[i-1].Seq+1 {
+			return 0, nil, false
+		}
+	}
+	return ph.Seq, ph.Changes, true
+}
+
+func (j *syncJournal) saveHistory(key [32]byte, seq uint64, history []syncRevision) error {
+	payload, err := json.Marshal(persistedHistory{
+		Epoch:   j.epoch,
+		Seq:     seq,
+		Changes: history,
+	})
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(j.dir, j.histPath(key), ".hist-*", payload, false)
+}
+
+func (j *syncJournal) head(uid, vault string, advance bool, changes ...syncRevision) (syncHead, error) {
+	key := sha256.Sum256([]byte(uid + "\x00" + vault))
+	st := j.vaultState(key)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if err := j.loadLocked(key, st); err != nil {
+		return syncHead{}, err
+	}
+	if advance {
+		if st.seq%256 == 0 {
+			if st.seq+256 >= 1<<53 {
+				return syncHead{}, fmt.Errorf("sync counter exhausted")
+			}
+			if err := j.reserve(key, st.seq+256); err != nil {
+				return syncHead{}, err
+			}
+		}
+		st.seq++
+		st.loaded = true
+		var r syncRevision
+		if len(changes) > 0 {
+			r = changes[0]
+		}
+		r.Seq = st.seq
+		if len(st.history) == replayLimit {
+			copy(st.history, st.history[1:])
+			st.history[replayLimit-1] = r
+		} else {
+			st.history = append(st.history, r)
+		}
+		if err := j.saveHistory(key, st.seq, st.history); err != nil {
+			// Remove any stale history file so a future restart safely falls back to inventory.
+			_ = os.Remove(j.histPath(key))
+		}
+	}
+	return syncHead{Epoch: j.epoch, Seq: st.seq}, nil
+}
+
+func (j *syncJournal) reserve(key [32]byte, n uint64) error {
+	return writeFileAtomic(j.dir, j.seqPath(key), ".reserve-*", []byte(strconv.FormatUint(n, 10)), true)
 }
 
 type pendingReceipt struct {
-	origin, path string
-	until        time.Time
+	origin, path, perm string
+	until              time.Time
 }
 
 type receiptBook struct {
-	mu         sync.Mutex
-	uid, vault string
-	pending    map[string]pendingReceipt
+	mu              sync.Mutex
+	uid, vault      string
+	receiptsEnabled bool
+	pending         map[string]pendingReceipt
 }
 
 func (b *receiptBook) watch(uid, vault string) {
+	b.watchWithReceipts(uid, vault, true)
+}
+
+func (b *receiptBook) watchWithReceipts(uid, vault string, enableReceipts bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.uid != uid || b.vault != vault {
 		b.uid, b.vault = uid, vault
+		b.pending = make(map[string]pendingReceipt)
+	}
+	b.receiptsEnabled = enableReceipts
+	if !enableReceipts && len(b.pending) > 0 {
 		b.pending = make(map[string]pendingReceipt)
 	}
 }
@@ -143,10 +293,20 @@ func (b *receiptBook) watching(uid, vault string) bool {
 	return vault != "" && b.uid == uid && b.vault == vault
 }
 
-func (b *receiptBook) issue(uid, vault, origin, path string, now time.Time) string {
+func (b *receiptBook) receiptsWatching(uid, vault string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.uid != uid || b.vault != vault || vault == "" || path == "" || origin == "" {
+	return vault != "" && b.receiptsEnabled && b.uid == uid && b.vault == vault
+}
+
+func (b *receiptBook) issue(uid, vault, origin, path string, now time.Time) string {
+	return b.issueWithPerm(uid, vault, origin, path, "", now)
+}
+
+func (b *receiptBook) issueWithPerm(uid, vault, origin, path, perm string, now time.Time) string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.receiptsEnabled || b.uid != uid || b.vault != vault || vault == "" || path == "" || origin == "" {
 		return ""
 	}
 	if len(b.pending) >= 1024 {
@@ -160,14 +320,14 @@ func (b *receiptBook) issue(uid, vault, origin, path string, now time.Time) stri
 		}
 	}
 	token := progressID()
-	b.pending[token] = pendingReceipt{origin, path, now.Add(30 * time.Minute)}
+	b.pending[token] = pendingReceipt{origin: origin, path: path, perm: perm, until: now.Add(30 * time.Minute)}
 	return token
 }
 
 func (b *receiptBook) consume(uid, vault, token string, now time.Time) (pendingReceipt, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.uid != uid || b.vault != vault {
+	if !b.receiptsEnabled || b.uid != uid || b.vault != vault {
 		return pendingReceipt{}, false
 	}
 	r, ok := b.pending[token]
@@ -175,13 +335,17 @@ func (b *receiptBook) consume(uid, vault, token string, now time.Time) (pendingR
 	return r, ok && now.Before(r.until)
 }
 
-// Snapshot up to h. A writer racing this read can evict a revision, in which
-// case inventory is the only safe answer. Never acknowledge a partial prefix.
+// Snapshot up to current head under the vault lock. Missing or incomplete history
+// falls back safely to inventory. Never acknowledge a partial prefix.
 func (j *syncJournal) replay(uid, vault, epoch string, after uint64) (syncHead, error) {
-	h, err := j.head(uid, vault, false)
-	if err != nil {
-		return h, err
+	key := sha256.Sum256([]byte(uid + "\x00" + vault))
+	st := j.vaultState(key)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if err := j.loadLocked(key, st); err != nil {
+		return syncHead{}, err
 	}
+	h := syncHead{Epoch: j.epoch, Seq: st.seq}
 	if epoch != h.Epoch || after > h.Seq || h.Seq-after > replayLimit {
 		h.Inventory = true
 		return h, nil
@@ -189,10 +353,7 @@ func (j *syncJournal) replay(uid, vault, epoch string, after uint64) (syncHead, 
 	if after == h.Seq {
 		return h, nil
 	}
-	key := sha256.Sum256([]byte(uid + "\x00" + vault))
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	for _, r := range j.history[key] {
+	for _, r := range st.history {
 		if r.Seq <= after || r.Seq > h.Seq {
 			continue
 		}

@@ -7,8 +7,16 @@ import (
 	"strings"
 	"time"
 
+	"github.com/haierkeys/fast-note-sync-service/pkg/util"
 	"go.uber.org/zap"
 )
+
+// maxProtobufJSONReceiptBytes caps the payload size eligible for a JSON text receipt
+// envelope on a Protobuf-enabled socket. Because v1.WSResponse has no receipt field
+// and 3.2.x clients parse receipts from text frames, small live updates (including all
+// FileSyncUpdate metadata frames and typical live edits) keep 3.2.x PeerApplied receipts
+// working while large NoteSyncModify/SettingSyncModify payloads stay on binary Protobuf.
+const maxProtobufJSONReceiptBytes = 16 * 1024
 
 func (w *WebsocketServer) registerProgress() {
 	j, err := newSyncJournal(os.Getenv("FNS_SYNC_JOURNAL_DIR"))
@@ -21,18 +29,73 @@ func (w *WebsocketServer) registerProgress() {
 	w.Use("SyncApplied", w.syncApplied)
 }
 
-// A single counter covers all resource kinds. Do not expose aggregate activity
-// to restricted clients. Legacy clients remain on their normal protocol.
-func (c *WebsocketClient) progressAllowed() bool {
-	if c.getUser() == nil || c.GetVaults() != "" {
+func (c *WebsocketClient) effectiveClientType() string {
+	if ct := c.ClientType(); ct != "" {
+		return ct
+	}
+	return c.handshakeClientType
+}
+
+func (c *WebsocketClient) hasWSPerm(perm string) bool {
+	if c.getUser() == nil {
 		return false
 	}
-	for _, perm := range []string{"note_r", "file_r", "config_r"} {
-		if !VerifyPermissions(c.GetScope(), "ws", c.ClientType(), perm) {
-			return false
-		}
+	return VerifyPermissions(c.GetScope(), "ws", c.effectiveClientType(), perm)
+}
+
+// vaultAllowed enforces fail-closed vault scope validation.
+func (c *WebsocketClient) vaultAllowed(vault string) bool {
+	if vault == "" {
+		return false
 	}
-	return true
+	allowed := c.GetVaults()
+	if allowed == "" {
+		return true
+	}
+	return util.VerifyVaultAccess(allowed, vault)
+}
+
+// windowAllowed reports whether the connection can use parallel chunk download/upload windows.
+// Vault restrictions are enforced per-request via vaultAllowed.
+func (c *WebsocketClient) windowAllowed() bool {
+	return c.hasWSPerm("file_r")
+}
+
+func (c *WebsocketClient) windowAllowedForVault(vault string) bool {
+	return c.windowAllowed() && c.vaultAllowed(vault)
+}
+
+// receiptCapability reports whether the connection holds at least one resource read permission
+// and may negotiate live write receipts (per-vault and per-action permissions are checked on use).
+func (c *WebsocketClient) receiptCapability() bool {
+	return c.hasWSPerm("note_r") || c.hasWSPerm("file_r") || c.hasWSPerm("config_r")
+}
+
+func (c *WebsocketClient) receiptAllowed(vault string) bool {
+	return c.receiptCapability() && c.vaultAllowed(vault)
+}
+
+// sequenceCapability reports whether the connection can observe the per-vault aggregate
+// revision counter (which spans notes, files, and settings in that vault).
+func (c *WebsocketClient) sequenceCapability() bool {
+	return c.hasWSPerm("note_r") && c.hasWSPerm("file_r") && c.hasWSPerm("config_r")
+}
+
+func (c *WebsocketClient) sequenceAllowed(vault string) bool {
+	return c.sequenceCapability() && c.vaultAllowed(vault)
+}
+
+func receiptActionPerm(action string) string {
+	switch action {
+	case "NoteSyncModify":
+		return "note_r"
+	case "FileSyncUpdate":
+		return "file_r"
+	case "SettingSyncModify":
+		return "config_r"
+	default:
+		return ""
+	}
 }
 
 type progressRequest struct {
@@ -42,12 +105,13 @@ type progressRequest struct {
 	After    uint64 `json:"after"`
 	Vault    string `json:"vault"`
 	Sequence bool   `json:"sequence"`
+	Receipts *bool  `json:"receipts,omitempty"`
 	Receipt  string `json:"receipt"`
 }
 
-func (c *WebsocketClient) progressRequest(msg *WebSocketMessage) (progressRequest, bool) {
+func (c *WebsocketClient) parseProgressRequest(msg *WebSocketMessage) (progressRequest, bool) {
 	var p progressRequest
-	if len(msg.Data) > 4096 || !c.progressAllowed() || json.Unmarshal(msg.Data, &p) != nil || p.Vault == "" {
+	if len(msg.Data) > 4096 || c.getUser() == nil || json.Unmarshal(msg.Data, &p) != nil || !c.vaultAllowed(p.Vault) {
 		return p, false
 	}
 	return p, true
@@ -61,16 +125,23 @@ func (c *WebsocketClient) sendProgress(action, vault string, data any) {
 }
 
 func (w *WebsocketServer) syncWatch(c *WebsocketClient, msg *WebSocketMessage) {
-	p, ok := c.progressRequest(msg)
+	p, ok := c.parseProgressRequest(msg)
 	if !ok {
 		return
 	}
+	canWindow := c.windowAllowedForVault(p.Vault)
+	canReceipt := c.receiptAllowed(p.Vault)
+	canSequence := c.sequenceAllowed(p.Vault)
+	if !canWindow && !canReceipt && !canSequence {
+		return
+	}
 	uid := c.UserID()
-	c.receipts.watch(uid, p.Vault)
-	if p.Window {
+	enableReceipts := canReceipt && (p.Receipts == nil || *p.Receipts)
+	c.receipts.watchWithReceipts(uid, p.Vault, enableReceipts)
+	if p.Window && canWindow {
 		c.windows.enable()
 	}
-	if !p.Sequence || w.journal == nil {
+	if !p.Sequence || w.journal == nil || !canSequence {
 		return
 	}
 	var head syncHead
@@ -88,8 +159,8 @@ func (w *WebsocketServer) syncWatch(c *WebsocketClient, msg *WebSocketMessage) {
 }
 
 func (w *WebsocketServer) syncApplied(c *WebsocketClient, msg *WebSocketMessage) {
-	p, ok := c.progressRequest(msg)
-	if !ok {
+	p, ok := c.parseProgressRequest(msg)
+	if !ok || !c.receiptAllowed(p.Vault) {
 		return
 	}
 	uid := c.UserID()
@@ -97,8 +168,14 @@ func (w *WebsocketServer) syncApplied(c *WebsocketClient, msg *WebSocketMessage)
 	if !ok {
 		return
 	}
+	if r.perm != "" && !c.hasWSPerm(r.perm) {
+		return
+	}
 	for _, origin := range w.snapshotUserClients(uid, c.conn) {
-		if origin.TraceID == r.origin && origin.UserID() == uid && origin.receipts.watching(uid, p.Vault) && origin.progressAllowed() {
+		if origin.TraceID == r.origin && origin.UserID() == uid &&
+			origin.receipts.receiptsWatching(uid, p.Vault) &&
+			origin.receiptAllowed(p.Vault) &&
+			(r.perm == "" || origin.hasWSPerm(r.perm)) {
 			origin.sendProgress("SyncApplied", p.Vault, map[string]string{"path": r.path, "clientName": c.ClientName()})
 			return
 		}
@@ -129,14 +206,18 @@ func (w *WebsocketServer) advanceProgress(uid string, vault any, action string, 
 
 // Only negotiated live writes get a recipient-specific envelope. Never accept
 // a path, origin, or device name supplied in an acknowledgement.
-func (c *WebsocketClient) receiptFrame(target *WebsocketClient, uid, action string, content *Res, frame []byte) []byte {
-	if target == c || (action != "NoteSyncModify" && action != "FileSyncUpdate" && action != "SettingSyncModify") ||
-		len(frame) == 0 || frame[len(frame)-1] != '}' {
+func (c *WebsocketClient) receiptFrame(target *WebsocketClient, uid, action string, content *Res, getJSON func() []byte) []byte {
+	if target == c || getJSON == nil {
+		return nil
+	}
+	perm := receiptActionPerm(action)
+	if perm == "" {
 		return nil
 	}
 	vault, ok := any(content.Vault).(string)
-	if !ok || !c.receipts.watching(uid, vault) || !target.receipts.watching(uid, vault) ||
-		!c.progressAllowed() || !target.progressAllowed() {
+	if !ok || !c.vaultAllowed(vault) || !target.vaultAllowed(vault) ||
+		!c.receipts.receiptsWatching(uid, vault) || !target.receipts.receiptsWatching(uid, vault) ||
+		!c.hasWSPerm(perm) || !target.hasWSPerm(perm) {
 		return nil
 	}
 	// DTOs live in the application layer above pkg/app. Avoid re-parsing note contents.
@@ -148,7 +229,20 @@ func (c *WebsocketClient) receiptFrame(target *WebsocketClient, uid, action stri
 	if !path.IsValid() || path.Kind() != reflect.String {
 		return nil
 	}
-	token := target.receipts.issue(uid, vault, c.TraceID, path.String(), time.Now())
+	targetUsesPB := target.UseProtobuf() && target.Server != nil && target.Server.ProtobufEncoder != nil
+	if targetUsesPB {
+		if body := data.FieldByName("Content"); body.IsValid() && body.Kind() == reflect.String && len(body.String()) > maxProtobufJSONReceiptBytes {
+			return nil
+		}
+	}
+	frame := getJSON()
+	if len(frame) == 0 || frame[len(frame)-1] != '}' {
+		return nil
+	}
+	if targetUsesPB && len(frame) > maxProtobufJSONReceiptBytes {
+		return nil
+	}
+	token := target.receipts.issueWithPerm(uid, vault, c.TraceID, path.String(), perm, time.Now())
 	if token == "" {
 		return nil
 	}

@@ -926,12 +926,20 @@ func (c *WebsocketClient) sendBroadcast(content *Res, actionType string, isExclu
 		return
 	}
 
-	var jsonBytes []byte
-	if actionType != "" {
-		mBytes, _ := json.Marshal(content)
-		jsonBytes = []byte(fmt.Sprintf(`%s|%s`, actionType, string(mBytes)))
-	} else {
-		jsonBytes, _ = json.Marshal(content)
+	var (
+		jsonOnce  sync.Once
+		jsonBytes []byte
+	)
+	getJSON := func() []byte {
+		jsonOnce.Do(func() {
+			if actionType != "" {
+				mBytes, _ := json.Marshal(content)
+				jsonBytes = []byte(fmt.Sprintf(`%s|%s`, actionType, string(mBytes)))
+			} else {
+				jsonBytes, _ = json.Marshal(content)
+			}
+		})
+		return jsonBytes
 	}
 
 	var wg sync.WaitGroup
@@ -942,7 +950,7 @@ func (c *WebsocketClient) sendBroadcast(content *Res, actionType string, isExclu
 
 			var err error
 			sent := false
-			if frame := c.receiptFrame(uc, user.ID, actionType, content, jsonBytes); frame != nil {
+			if frame := c.receiptFrame(uc, user.ID, actionType, content, getJSON); frame != nil {
 				err = uc.writeMessage(gws.OpcodeText, frame)
 				sent = true
 			} else if uc.UseProtobuf() && uc.Server != nil && uc.Server.ProtobufEncoder != nil && actionType != "" {
@@ -958,7 +966,7 @@ func (c *WebsocketClient) sendBroadcast(content *Res, actionType string, isExclu
 				}
 			}
 			if !sent {
-				err = uc.writeMessage(gws.OpcodeText, jsonBytes)
+				err = uc.writeMessage(gws.OpcodeText, getJSON())
 			}
 
 			if err != nil {
@@ -1451,10 +1459,10 @@ func (w *WebsocketServer) Authorization(c *WebsocketClient, msg *WebSocketMessag
 
 		// Only pv>=2 connections get the negotiation block. 仅 pv>=2 的连接接收协商字段。
 		authData := map[string]interface{}{
-			"syncWindow":   c.progressAllowed(),
-			"syncReceipts": c.progressAllowed(),
-			"syncReplay":   w.journal != nil && c.progressAllowed(),
-			"syncSequence": w.journal != nil && c.progressAllowed(),
+			"syncWindow":   c.windowAllowed(),
+			"syncReceipts": c.receiptCapability(),
+			"syncReplay":   w.journal != nil && c.sequenceCapability(),
+			"syncSequence": w.journal != nil && c.sequenceCapability(),
 			"version":      versionInfo.Version,
 			"gitTag":       versionInfo.GitTag,
 			"buildTime":    versionInfo.BuildTime,

@@ -8,7 +8,7 @@ import (
 
 // The legacy handler has already validated the vault and resolved its file.
 func (c *WebsocketClient) NewDownloadWindow(vault, id string, size, chunk int64) *DownloadWindow {
-	if !c.progressAllowed() || !c.receipts.watching(c.UserID(), vault) {
+	if !c.windowAllowedForVault(vault) || !c.receipts.watching(c.UserID(), vault) {
 		return nil
 	}
 	return c.windows.open(vault, id, size, chunk)
@@ -23,7 +23,8 @@ func (w *WebsocketServer) chunkRequest(c *WebsocketClient, msg *WebSocketMessage
 		Vault string `json:"vault"`
 		chunkCredit
 	}
-	if len(msg.Data) > 4096 || !c.progressAllowed() || json.Unmarshal(msg.Data, &q) != nil ||
+	if len(msg.Data) > 4096 || json.Unmarshal(msg.Data, &q) != nil ||
+		!c.windowAllowedForVault(q.Vault) ||
 		!c.receipts.watching(c.UserID(), q.Vault) {
 		return
 	}
@@ -34,7 +35,7 @@ func (c *WebsocketClient) CloseDownloadWindow(w *DownloadWindow) {
 }
 func (c *WebsocketClient) ServeDownloadWindow(ctx context.Context, w *DownloadWindow, file io.ReaderAt, prefix string) error {
 	return c.windows.run(ctx, w, file, func(packet []byte) error {
-		if !c.progressAllowed() || !c.receipts.watching(c.UserID(), w.vault) {
+		if !c.windowAllowedForVault(w.vault) || !c.receipts.watching(c.UserID(), w.vault) {
 			return context.Canceled
 		}
 		return c.SendBinary(prefix, packet)
@@ -48,7 +49,7 @@ func (c *WebsocketClient) ConfirmUploadPrefix(vault, session, path, pathHash str
 	c.windows.mu.Lock()
 	enabled := c.windows.enabled
 	c.windows.mu.Unlock()
-	if enabled && c.progressAllowed() && c.receipts.watching(c.UserID(), vault) {
+	if enabled && c.windowAllowedForVault(vault) && c.receipts.watching(c.UserID(), vault) {
 		c.sendProgress("SyncUploadPrefix", vault, map[string]any{"session": session, "path": path, "pathHash": pathHash, "next": next, "chunk": chunk})
 	}
 }
