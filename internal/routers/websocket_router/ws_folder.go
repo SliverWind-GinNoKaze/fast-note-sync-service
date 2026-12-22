@@ -29,6 +29,10 @@ func (h *FolderWSHandler) FolderSync(c *pkgapp.WebsocketClient, msg *pkgapp.WebS
 		h.respondErrorWithData(c, code.ErrorInvalidParams.WithDetails(errs.ErrorsToString()), errs, errs.MapsToString(), "websocket_router.folder.FolderSync.BindAndValid", msg)
 		return
 	}
+	if cfg := h.App.Config(); cfg != nil && cfg.Server.RequireResourceCommit && params.Direction != syncPull {
+		c.ToResponse(code.ErrorInvalidParams.WithDetails("STRICT_SYNC_READ_ONLY").WithContext(params.Context).WithVault(params.Vault), msg.Type)
+		return
+	}
 
 	// 分批协议：totalBatches > 1 时归集到缓存，集齐后统一执行差量同步
 	// Batch protocol: accumulate into cache when totalBatches > 1, then run diff sync when all collected

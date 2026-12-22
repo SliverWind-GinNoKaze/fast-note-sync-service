@@ -13,10 +13,12 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/haierkeys/fast-note-sync-service/internal/app"
+	"github.com/haierkeys/fast-note-sync-service/internal/domain"
 	"github.com/haierkeys/fast-note-sync-service/internal/dto"
 	"github.com/haierkeys/fast-note-sync-service/internal/synccursor"
 	pkgapp "github.com/haierkeys/fast-note-sync-service/pkg/app"
 	"github.com/haierkeys/fast-note-sync-service/pkg/code"
+	"github.com/haierkeys/fast-note-sync-service/pkg/keyedmutex"
 	"github.com/haierkeys/fast-note-sync-service/pkg/logger"
 	"github.com/haierkeys/fast-note-sync-service/pkg/safego"
 	"github.com/haierkeys/fast-note-sync-service/pkg/timex"
@@ -43,6 +45,7 @@ func NewFileWSHandler(a *app.App) *FileWSHandler {
 }
 
 type FileUploadBinaryChunkSession struct {
+	commit          *dto.NoteModifyOrCreateRequest
 	confirmedPrefix int64
 	ID              string              // Session ID // 会话 ID
 	Vault           string              // Vault Name // 仓库名称
@@ -457,6 +460,7 @@ func (h *FileWSHandler) FileUploadChunkBinary(c *pkgapp.WebsocketClient, data []
 	var uploadedPath, uploadedPathHash string
 	var uploadedBytes, uploadedChunksCount, totalSize int64
 	if shouldComplete {
+		sessionCtx = session.Context
 		session.completing = true
 		cancelFunc = session.CancelFunc
 		session.CancelFunc = nil
@@ -511,6 +515,13 @@ func (h *FileWSHandler) FileUploadChunkBinary(c *pkgapp.WebsocketClient, data []
 
 	ctx := c.Context()
 
+	if session.commit != nil {
+		defer session.abortCompletion(c)
+		p := *session.commit
+		p.Context = sessionCtx
+		h.finishFileCommit(c, &p, svcParams.SavePath)
+		return
+	}
 	// Check and create vault, internally uses SF to merge concurrent requests, avoiding duplicate creation issues
 	h.App.VaultService.GetOrCreate(ctx, c.User.UID, sessionVault)
 
@@ -697,7 +708,7 @@ func (h *FileWSHandler) FileRename(c *pkgapp.WebsocketClient, msg *pkgapp.WebSoc
 	if activeSession != nil {
 		if sess, ok := activeSession.(*FileUploadBinaryChunkSession); ok {
 			sess.mu.Lock()
-			if !sess.isCompleted {
+			if !sess.isCompleted && sess.commit == nil {
 				sess.Path = params.Path
 				sess.PathHash = params.PathHash
 				redirectedSession = true
@@ -845,6 +856,10 @@ func (h *FileWSHandler) FileSync(c *pkgapp.WebsocketClient, msg *pkgapp.WebSocke
 	valid, errs := c.BindAndValidWithAction(msg.Type, msg.Data, params)
 	if !valid {
 		h.respondErrorWithData(c, code.ErrorInvalidParams.WithDetails(errs.ErrorsToString()), errs, errs.MapsToString(), "websocket_router.file.FileSync.BindAndValid", msg)
+		return
+	}
+	if cfg := h.App.Config(); cfg != nil && cfg.Server.RequireResourceCommit && params.Direction != syncPull {
+		c.ToResponse(code.ErrorInvalidParams.WithDetails("STRICT_SYNC_READ_ONLY").WithContext(params.Context).WithVault(params.Vault), msg.Type)
 		return
 	}
 
@@ -1371,14 +1386,38 @@ func (h *FileWSHandler) handleFileUploadSessionTimeout(c *pkgapp.WebsocketClient
 	return cancel
 }
 
+var uploadSessionLocks = keyedmutex.New()
+
 // handleFileUploadSessionCreate initializes a file upload session and returns it.
-func (h *FileWSHandler) handleFileUploadSessionCreate(c *pkgapp.WebsocketClient, vault, path, pathHash, contentHash string, size, ctime, mtime int64, context string, clientOpID string) (*FileUploadBinaryChunkSession, error) {
+func (h *FileWSHandler) handleFileUploadSessionCreate(c *pkgapp.WebsocketClient, vault, path, pathHash, contentHash string, size, ctime, mtime int64, context string, clientOpID string, strict ...*dto.NoteModifyOrCreateRequest) (*FileUploadBinaryChunkSession, error) {
+	var cmd *dto.NoteModifyOrCreateRequest
+	if len(strict) > 0 {
+		cmd = strict[0]
+	}
+	if cfg := h.App.Config(); cfg != nil && cfg.Server.RequireResourceCommit && cmd == nil {
+		return nil, code.ErrorInvalidParams.WithDetails("FILE_COMMIT_REQUIRED")
+	}
 	uidStr := c.UserID()
+	// Serialize lookup, cleanup and registration. The chunk stream itself runs unlocked.
+	defer uploadSessionLocks.Lock(uidStr + "\x00" + vault + "\x00" + pathHash)()
 	// Check if there is an active session for the same (vault, pathHash), reuse it if attributes match and not completing/completed (#395)
 	if existingSession := c.Server.GetSessionByVaultAndPathHash(uidStr, vault, pathHash); existingSession != nil {
 		if session, ok := existingSession.(*FileUploadBinaryChunkSession); ok {
 			session.mu.Lock()
-			canReuse := !session.isCompleted && !session.completing &&
+			sameCommand := cmd == nil && session.commit == nil
+			if cmd != nil && session.commit != nil {
+				a, b := *cmd, *session.commit
+				a.Context, b.Context = "", ""
+				sameCommand = a == b
+				if !session.isCompleted && (!sameCommand || session.completing) {
+					session.mu.Unlock()
+					if !sameCommand && a.ClientOpID == b.ClientOpID {
+						return nil, domain.ErrOperationReused
+					}
+					return nil, code.ErrorFileUploadCheckFailed.WithDetails("UPLOAD_IN_PROGRESS")
+				}
+			}
+			canReuse := sameCommand && !session.isCompleted && !session.completing &&
 				session.ContentHash == contentHash && session.Vault == vault && session.Size == size
 			if canReuse {
 				session.Context = context
@@ -1445,6 +1484,7 @@ func (h *FileWSHandler) handleFileUploadSessionCreate(c *pkgapp.WebsocketClient,
 
 	// Initialize chunk upload session
 	session := &FileUploadBinaryChunkSession{
+		commit:         cmd,
 		ID:             sessionID,
 		Vault:          vault,
 		Path:           path,

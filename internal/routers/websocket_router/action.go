@@ -272,3 +272,29 @@ const (
 	// FolderSyncPageAck 文件夹同步分页确认接收
 	FolderSyncPageAck WebSocketReceiveAction = "FolderSyncPageAck"
 )
+
+const (
+	NoteReceiveCommitDelete = "NoteCommitDelete"
+	NoteCommitDeleteAck     = "NoteCommitDeleteAck"
+	NoteReceiveCommitRename = "NoteCommitRename"
+	NoteCommitRenameAck     = "NoteCommitRenameAck"
+	SettingReceiveCommit    = "SettingCommit"
+	SettingCommitAck        = "SettingCommitAck"
+	FileReceiveCommit       = "FileCommit"
+	FileCommitAck           = "FileCommitAck"
+	FolderReceiveCommit     = "FolderCommit"
+	FolderCommitAck         = "FolderCommitAck"
+)
+
+const (
+	FileReceiveCommitDelete    = "FileCommitDelete"
+	FileCommitDeleteAck        = "FileCommitDeleteAck"
+	FileReceiveCommitRename    = "FileCommitRename"
+	FileCommitRenameAck        = "FileCommitRenameAck"
+	FolderReceiveCommitDelete  = "FolderCommitDelete"
+	FolderCommitDeleteAck      = "FolderCommitDeleteAck"
+	FolderReceiveCommitRename  = "FolderCommitRename"
+	FolderCommitRenameAck      = "FolderCommitRenameAck"
+	SettingReceiveCommitDelete = "SettingCommitDelete"
+	SettingCommitDeleteAck     = "SettingCommitDeleteAck"
+)

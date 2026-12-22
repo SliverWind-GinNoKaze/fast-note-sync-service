@@ -73,7 +73,7 @@ func ExtractMsgMeta(useProtobuf bool, action string, data []byte) (vault, path, 
 			return "", "", "", "", "", "", err
 		}
 		return pbMsg.Vault, "", "", "", "", pbMsg.Context, nil
-	case NoteReceiveModify, NoteReceiveCommit:
+	case NoteReceiveModify, NoteReceiveCommit, SettingReceiveCommit, FolderReceiveCommit, FileReceiveCommit:
 		var pbMsg v1.NoteModifyOrCreateRequest
 		if err = proto.Unmarshal(data, &pbMsg); err != nil {
 			return "", "", "", "", "", "", err
@@ -85,6 +85,10 @@ func ExtractMsgMeta(useProtobuf bool, action string, data []byte) (vault, path, 
 			return "", "", "", "", "", "", err
 		}
 		return pbMsg.Vault, pbMsg.Path, pbMsg.PathHash, "", "", "", nil
+	case FileReceiveCommitDelete, FileReceiveCommitRename, FolderReceiveCommitDelete, FolderReceiveCommitRename, SettingReceiveCommitDelete, NoteReceiveCommitDelete, NoteReceiveCommitRename:
+		var p v1.StructureCommitRequest
+		err = proto.Unmarshal(data, &p)
+		return p.Vault, p.Path, "", p.OldPath, "", p.Context, err
 	case NoteReceiveDelete:
 		var pbMsg v1.NoteDeleteRequest
 		if err = proto.Unmarshal(data, &pbMsg); err != nil {
@@ -252,10 +256,15 @@ func ExtractClientOpID(useProtobuf bool, action string, data []byte) string {
 		return meta.ClientOpID
 	}
 	switch action {
-	case NoteReceiveModify, NoteReceiveCommit:
+	case NoteReceiveModify, NoteReceiveCommit, SettingReceiveCommit, FolderReceiveCommit, FileReceiveCommit:
 		var pbMsg v1.NoteModifyOrCreateRequest
 		if err := proto.Unmarshal(data, &pbMsg); err == nil {
 			return pbMsg.GetClientOpId()
+		}
+	case FileReceiveCommitDelete, FileReceiveCommitRename, FolderReceiveCommitDelete, FolderReceiveCommitRename, SettingReceiveCommitDelete, NoteReceiveCommitDelete, NoteReceiveCommitRename:
+		var p v1.StructureCommitRequest
+		if proto.Unmarshal(data, &p) == nil {
+			return p.ClientOpId
 		}
 	case NoteReceiveDelete:
 		var pbMsg v1.NoteDeleteRequest
@@ -380,7 +389,7 @@ func DeReceiveProtobufToDTO(action WebSocketReceiveAction, data []byte, obj any)
 		}
 		return false, fmt.Errorf("unexpected target type %T for action %s", obj, action)
 	// "NoteModify"
-	case NoteReceiveModify, NoteReceiveCommit:
+	case NoteReceiveModify, NoteReceiveCommit, SettingReceiveCommit, FolderReceiveCommit, FileReceiveCommit:
 		var pbMsg v1.NoteModifyOrCreateRequest
 		if err := proto.Unmarshal(data, &pbMsg); err != nil {
 			return false, err
@@ -419,6 +428,17 @@ func DeReceiveProtobufToDTO(action WebSocketReceiveAction, data []byte, obj any)
 		}
 		return false, fmt.Errorf("unexpected target type %T for action %s", obj, action)
 	// "NoteDelete"
+	case FileReceiveCommitDelete, FileReceiveCommitRename, FolderReceiveCommitDelete, FolderReceiveCommitRename, SettingReceiveCommitDelete, NoteReceiveCommitDelete, NoteReceiveCommitRename:
+		var p v1.StructureCommitRequest
+		if err := proto.Unmarshal(data, &p); err != nil {
+			return false, err
+		}
+		dest, ok := obj.(*dto.StructureCommitRequest)
+		if !ok {
+			return false, fmt.Errorf("invalid structure request type %T", obj)
+		}
+		*dest = dto.StructureCommitRequest{Vault: p.Vault, Path: p.Path, OldPath: p.OldPath, BaseHash: p.BaseHash, ClientOpID: p.ClientOpId, Context: p.Context}
+		return true, nil
 	case NoteReceiveDelete:
 		var pbMsg v1.NoteDeleteRequest
 		if err := proto.Unmarshal(data, &pbMsg); err != nil {
@@ -856,25 +876,25 @@ func encodeErrorMetadata(action WebSocketSendAction, data map[string]string) ([]
 		switch action {
 		case NoteModifyAck, NoteCommitAck:
 			return proto.Marshal(&v1.NoteModifyAckMessage{Path: path, ClientOpId: clientOpID})
-		case NoteDeleteAck:
+		case NoteDeleteAck, NoteCommitDeleteAck:
 			return proto.Marshal(&v1.NoteDeleteAckMessage{Path: path, ClientOpId: clientOpID})
-		case NoteRenameAck:
+		case NoteRenameAck, NoteCommitRenameAck:
 			return proto.Marshal(&v1.NoteRenameAckMessage{Path: path, ClientOpId: clientOpID})
-		case FileUploadAck:
+		case FileUploadAck, FileCommitAck:
 			return proto.Marshal(&v1.FileUploadAckMessage{Path: path, ClientOpId: clientOpID})
-		case FileDeleteAck:
+		case FileDeleteAck, FileCommitDeleteAck:
 			return proto.Marshal(&v1.FileDeleteAckMessage{Path: path, ClientOpId: clientOpID})
-		case FileRenameAck:
+		case FileRenameAck, FileCommitRenameAck:
 			return proto.Marshal(&v1.FileRenameAckMessage{Path: path, ClientOpId: clientOpID})
-		case FolderModifyAck:
+		case FolderModifyAck, FolderCommitAck:
 			return proto.Marshal(&v1.FolderModifyAckMessage{Path: path, ClientOpId: clientOpID})
-		case FolderDeleteAck:
+		case FolderDeleteAck, FolderCommitDeleteAck:
 			return proto.Marshal(&v1.FolderDeleteAckMessage{Path: path, ClientOpId: clientOpID})
-		case FolderRenameAck:
+		case FolderRenameAck, FolderCommitRenameAck:
 			return proto.Marshal(&v1.FolderRenameAckMessage{Path: path, ClientOpId: clientOpID})
-		case SettingModifyAck:
+		case SettingModifyAck, SettingCommitAck:
 			return proto.Marshal(&v1.SettingModifyAckMessage{Path: path, ClientOpId: clientOpID})
-		case SettingDeleteAck:
+		case SettingDeleteAck, SettingCommitDeleteAck:
 			return proto.Marshal(&v1.SettingDeleteAckMessage{Path: path, ClientOpId: clientOpID})
 		}
 	}
@@ -1161,7 +1181,7 @@ func enSendDataPayload(action WebSocketSendAction, data any) ([]byte, error) {
 			ClientOpId: sanitizeUTF8(src.ClientOpID),
 		}
 		return proto.Marshal(pbMsg)
-	case NoteRenameAck:
+	case NoteRenameAck, NoteCommitRenameAck:
 		src, ok := asValueOrPtr[dto.NoteRenameAckMessage](data)
 		if !ok {
 			return nil, payloadTypeMismatchErr(action, data)
@@ -1173,7 +1193,7 @@ func enSendDataPayload(action WebSocketSendAction, data any) ([]byte, error) {
 			ClientOpId: sanitizeUTF8(src.ClientOpID),
 		}
 		return proto.Marshal(pbMsg)
-	case NoteDeleteAck:
+	case NoteDeleteAck, NoteCommitDeleteAck:
 		src, ok := asValueOrPtr[dto.NoteDeleteAckMessage](data)
 		if !ok {
 			return nil, payloadTypeMismatchErr(action, data)
@@ -1294,7 +1314,7 @@ func enSendDataPayload(action WebSocketSendAction, data any) ([]byte, error) {
 			Size:        src.Size,
 		}
 		return proto.Marshal(pbMsg)
-	case FileRenameAck:
+	case FileRenameAck, FileCommitRenameAck:
 		src, ok := asValueOrPtr[dto.FileRenameAckMessage](data)
 		if !ok {
 			return nil, payloadTypeMismatchErr(action, data)
@@ -1306,7 +1326,7 @@ func enSendDataPayload(action WebSocketSendAction, data any) ([]byte, error) {
 			ClientOpId: sanitizeUTF8(src.ClientOpID),
 		}
 		return proto.Marshal(pbMsg)
-	case FileUploadAck:
+	case FileUploadAck, FileCommitAck:
 		src, ok := asValueOrPtr[dto.FileUploadAckMessage](data)
 		if !ok {
 			return nil, payloadTypeMismatchErr(action, data)
@@ -1318,7 +1338,7 @@ func enSendDataPayload(action WebSocketSendAction, data any) ([]byte, error) {
 			ClientOpId: sanitizeUTF8(src.ClientOpID),
 		}
 		return proto.Marshal(pbMsg)
-	case FileDeleteAck:
+	case FileDeleteAck, FileCommitDeleteAck:
 		src, ok := asValueOrPtr[dto.FileDeleteAckMessage](data)
 		if !ok {
 			return nil, payloadTypeMismatchErr(action, data)
@@ -1397,7 +1417,7 @@ func enSendDataPayload(action WebSocketSendAction, data any) ([]byte, error) {
 		return proto.Marshal(pbMsg)
 	case SettingSyncClear:
 		return []byte{}, nil
-	case SettingModifyAck:
+	case SettingModifyAck, SettingCommitAck:
 		src, ok := asValueOrPtr[dto.SettingModifyAckMessage](data)
 		if !ok {
 			return nil, payloadTypeMismatchErr(action, data)
@@ -1409,7 +1429,7 @@ func enSendDataPayload(action WebSocketSendAction, data any) ([]byte, error) {
 			ClientOpId: sanitizeUTF8(src.ClientOpID),
 		}
 		return proto.Marshal(pbMsg)
-	case SettingDeleteAck:
+	case SettingDeleteAck, SettingCommitDeleteAck:
 		src, ok := asValueOrPtr[dto.SettingDeleteAckMessage](data)
 		if !ok {
 			return nil, payloadTypeMismatchErr(action, data)
@@ -1483,7 +1503,7 @@ func enSendDataPayload(action WebSocketSendAction, data any) ([]byte, error) {
 			NeedDeleteCount: src.NeedDeleteCount,
 		}
 		return proto.Marshal(pbMsg)
-	case FolderModifyAck:
+	case FolderModifyAck, FolderCommitAck:
 		src, ok := asValueOrPtr[dto.FolderModifyAckMessage](data)
 		if !ok {
 			return nil, payloadTypeMismatchErr(action, data)
@@ -1495,7 +1515,7 @@ func enSendDataPayload(action WebSocketSendAction, data any) ([]byte, error) {
 			ClientOpId: sanitizeUTF8(src.ClientOpID),
 		}
 		return proto.Marshal(pbMsg)
-	case FolderDeleteAck:
+	case FolderDeleteAck, FolderCommitDeleteAck:
 		src, ok := asValueOrPtr[dto.FolderDeleteAckMessage](data)
 		if !ok {
 			return nil, payloadTypeMismatchErr(action, data)
@@ -1507,7 +1527,7 @@ func enSendDataPayload(action WebSocketSendAction, data any) ([]byte, error) {
 			ClientOpId: sanitizeUTF8(src.ClientOpID),
 		}
 		return proto.Marshal(pbMsg)
-	case FolderRenameAck:
+	case FolderRenameAck, FolderCommitRenameAck:
 		src, ok := asValueOrPtr[dto.FolderRenameAckMessage](data)
 		if !ok {
 			return nil, payloadTypeMismatchErr(action, data)

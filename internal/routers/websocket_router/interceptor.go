@@ -33,7 +33,7 @@ func NewMessageInterceptor(appContainer *app.App) func(*pkgapp.WebsocketClient, 
 		if !checkRBAC(appContainer, c, msg, logger) {
 			return false
 		}
-		return true
+		return allowLegacyAction(appContainer, c, msg)
 	}
 }
 
@@ -41,7 +41,7 @@ func NewMessageInterceptor(appContainer *app.App) func(*pkgapp.WebsocketClient, 
 // and must therefore pass strict fail-closed vault access validation when the token is vault-restricted.
 func isVaultScopedAction(msgType string) bool {
 	switch msgType {
-	case NoteReceiveSync, NoteReceiveModify, NoteReceiveCommit, NoteReceiveDelete, NoteReceiveRename, NoteReceiveRePush, NoteReceiveCheck, NoteSyncPageAck,
+	case NoteReceiveSync, NoteReceiveCommitDelete, NoteReceiveCommitRename, SettingReceiveCommitDelete, SettingReceiveCommit, FileReceiveCommitDelete, FileReceiveCommitRename, FileReceiveCommit, FolderReceiveCommitDelete, FolderReceiveCommitRename, FolderReceiveCommit, NoteReceiveModify, NoteReceiveCommit, NoteReceiveDelete, NoteReceiveRename, NoteReceiveRePush, NoteReceiveCheck, NoteSyncPageAck,
 		FolderReceiveSync, FolderReceiveModify, FolderReceiveDelete, FolderReceiveRename, FolderSyncPageAck,
 		FileReceiveSync, FileReceiveUploadCheck, FileReceiveDelete, FileReceiveRename, FileReceiveChunkDownload, FileReceiveRePush, FileSyncPageAck,
 		SettingReceiveSync, SettingReceiveModify, SettingReceiveDelete, SettingReceiveCheck, SettingReceiveClear, SettingReceiveRePush, SettingSyncPageAck:
@@ -54,6 +54,26 @@ func isVaultScopedAction(msgType string) bool {
 // resolveAckAction 按 msg.Type 查表映射准确的 Ack 动作名。
 func resolveAckAction(msgType string) string {
 	switch msgType {
+	case FileReceiveCommitDelete:
+		return FileCommitDeleteAck
+	case FileReceiveCommitRename:
+		return FileCommitRenameAck
+	case FolderReceiveCommitDelete:
+		return FolderCommitDeleteAck
+	case FolderReceiveCommitRename:
+		return FolderCommitRenameAck
+	case SettingReceiveCommitDelete:
+		return SettingCommitDeleteAck
+	case NoteReceiveCommitDelete:
+		return NoteCommitDeleteAck
+	case NoteReceiveCommitRename:
+		return NoteCommitRenameAck
+	case SettingReceiveCommit:
+		return SettingCommitAck
+	case FileReceiveCommit:
+		return FileCommitAck
+	case FolderReceiveCommit:
+		return FolderCommitAck
 	case NoteReceiveCommit:
 		return NoteCommitAck
 	case NoteReceiveModify:
@@ -100,8 +120,8 @@ func checkAuth(c *pkgapp.WebsocketClient, msg *pkgapp.WebSocketMessage, logger i
 		if clientOpID := ExtractClientOpID(c.UseProtobuf(), msg.Type, msg.Data); clientOpID != "" {
 			resp = resp.WithClientOpID(clientOpID)
 		}
-		if msg.Type == NoteReceiveCommit {
-			c.ToResponse(resp, NoteCommitAck)
+		if isCommitAction(msg.Type) {
+			c.ToResponse(resp, resolveAckAction(msg.Type))
 		} else {
 			c.ToResponse(resp)
 		}
@@ -185,15 +205,15 @@ func resolveRBACFunction(msgType string) string {
 	switch msgType {
 	case NoteReceiveSync, NoteReceiveCheck, NoteReceiveRePush, NoteSyncPageAck, FolderReceiveSync, FolderSyncPageAck:
 		return "note_r"
-	case NoteReceiveModify, NoteReceiveCommit, NoteReceiveDelete, NoteReceiveRename, FolderReceiveModify, FolderReceiveDelete, FolderReceiveRename:
+	case NoteReceiveCommitDelete, NoteReceiveCommitRename, FolderReceiveCommitDelete, FolderReceiveCommitRename, FolderReceiveCommit, NoteReceiveModify, NoteReceiveCommit, NoteReceiveDelete, NoteReceiveRename, FolderReceiveModify, FolderReceiveDelete, FolderReceiveRename:
 		return "note_w"
 	case FileReceiveChunkDownload, FileReceiveRePush, FileReceiveSync, FileSyncPageAck:
 		return "file_r"
-	case FileReceiveUploadCheck, FileReceiveDelete, FileReceiveRename:
+	case FileReceiveCommitDelete, FileReceiveCommitRename, FileReceiveCommit, FileReceiveUploadCheck, FileReceiveDelete, FileReceiveRename:
 		return "file_w"
 	case SettingReceiveSync, SettingReceiveCheck, SettingReceiveRePush, SettingSyncPageAck:
 		return "config_r"
-	case SettingReceiveModify, SettingReceiveDelete, SettingReceiveClear:
+	case SettingReceiveCommitDelete, SettingReceiveCommit, SettingReceiveModify, SettingReceiveDelete, SettingReceiveClear:
 		return "config_w"
 	}
 	return ""
@@ -224,7 +244,7 @@ func handlePermissionDenied(appContainer *app.App, c *pkgapp.WebsocketClient, ms
 	}
 	c.ToResponse(resp, resolveAckAction(msg.Type))
 
-	if msg.Type == NoteReceiveCommit || !strings.HasSuffix(function, "_w") {
+	if isCommitAction(msg.Type) || !strings.HasSuffix(function, "_w") {
 		return false
 	}
 
@@ -458,4 +478,34 @@ func triggerRePush(appContainer *app.App, c *pkgapp.WebsocketClient, msg *pkgapp
 			})), SettingSyncDelete)
 		}
 	}
+}
+
+func isCommitAction(action string) bool {
+	switch action {
+	case NoteReceiveCommit, NoteReceiveCommitDelete, NoteReceiveCommitRename, FileReceiveCommitDelete, FileReceiveCommitRename, FileReceiveCommit, SettingReceiveCommitDelete, SettingReceiveCommit, FolderReceiveCommitDelete, FolderReceiveCommitRename, FolderReceiveCommit:
+		return true
+	}
+	return false
+}
+
+func allowLegacyAction(a *app.App, c *pkgapp.WebsocketClient, msg *pkgapp.WebSocketMessage) bool {
+	if a == nil || a.Config() == nil {
+		return true
+	}
+	cfg := a.Config().Server
+	switch msg.Type {
+	case NoteReceiveDelete, NoteReceiveRename:
+		if !cfg.RequireNoteCommit {
+			return true
+		}
+	case FileReceiveUploadCheck, SettingReceiveModify, FolderReceiveModify, FileReceiveDelete, FileReceiveRename, FolderReceiveDelete, FolderReceiveRename, SettingReceiveDelete, SettingReceiveClear:
+		if !cfg.RequireResourceCommit {
+			return true
+		}
+	default:
+		return true
+	}
+	vault, path, _, _, _, ctx, _ := ExtractMsgMeta(c.UseProtobuf(), msg.Type, msg.Data)
+	c.ToResponse(code.ErrorInvalidParams.WithVault(vault).WithPath(path).WithContext(ctx).WithClientOpID(ExtractClientOpID(c.UseProtobuf(), msg.Type, msg.Data)).WithDetails("COMMIT_REQUIRED"), resolveAckAction(msg.Type))
+	return false
 }

@@ -15,7 +15,7 @@ func initWebSocketRoutes(wss *pkgapp.WebsocketServer, appContainer *app.App) {
 	// Register Protobuf Hooks
 	// 注册 Protobuf 编解码钩子
 	websocket_router.RegisterProtobufHooks(wss)
-	if cfg := appContainer.Config(); cfg != nil && cfg.Server.RequireNoteCommit && appContainer.Infra != nil && appContainer.Dao != nil {
+	if cfg := appContainer.Config(); cfg != nil && (cfg.Server.RequireNoteCommit || cfg.Server.RequireResourceCommit) && appContainer.Infra != nil && appContainer.Dao != nil {
 		wss.SetSyncOutbox(appContainer.Dao)
 	}
 
@@ -25,6 +25,17 @@ func initWebSocketRoutes(wss *pkgapp.WebsocketServer, appContainer *app.App) {
 	folderWSHandler := websocket_router.NewFolderWSHandler(appContainer)
 	fileWSHandler := websocket_router.NewFileWSHandler(appContainer)
 	settingWSHandler := websocket_router.NewSettingWSHandler(appContainer)
+
+	wss.Use(websocket_router.FileReceiveCommitDelete, fileWSHandler.ResourceStructureCommit)
+	wss.Use(websocket_router.FileReceiveCommitRename, fileWSHandler.ResourceStructureCommit)
+	wss.Use(websocket_router.FolderReceiveCommitDelete, folderWSHandler.ResourceStructureCommit)
+	wss.Use(websocket_router.FolderReceiveCommitRename, folderWSHandler.ResourceStructureCommit)
+	wss.Use(websocket_router.SettingReceiveCommitDelete, settingWSHandler.ResourceStructureCommit)
+	wss.Use(websocket_router.NoteReceiveCommitDelete, noteWSHandler.NoteStructureCommit)
+	wss.Use(websocket_router.NoteReceiveCommitRename, noteWSHandler.NoteStructureCommit)
+	wss.Use(websocket_router.SettingReceiveCommit, settingWSHandler.SettingCommit)
+	wss.Use(websocket_router.FileReceiveCommit, fileWSHandler.FileCommit)
+	wss.Use(websocket_router.FolderReceiveCommit, folderWSHandler.FolderCommit)
 
 	// Note
 	wss.Use(websocket_router.NoteReceiveModify, noteWSHandler.NoteModify)

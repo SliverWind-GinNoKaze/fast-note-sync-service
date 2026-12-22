@@ -1,9 +1,6 @@
 package websocket_router
 
 import (
-	"errors"
-
-	"github.com/haierkeys/fast-note-sync-service/internal/domain"
 	"github.com/haierkeys/fast-note-sync-service/internal/dto"
 	"github.com/haierkeys/fast-note-sync-service/internal/service"
 	pkgapp "github.com/haierkeys/fast-note-sync-service/pkg/app"
@@ -32,18 +29,7 @@ func (h *NoteWSHandler) NoteCommit(c *pkgapp.WebsocketClient, msg *pkgapp.WebSoc
 	}
 	n, replay, err := svc.CommitNote(c.Context(), c.User.UID, &p)
 	if err != nil {
-		var business *code.Code
-		switch {
-		case errors.Is(err, domain.ErrOperationReused):
-			fail(code.ErrorInvalidParams.WithDetails("OP_ID_REUSED"))
-		case errors.Is(err, domain.ErrPrecondition):
-			fail(code.ErrorNoteConflict.WithDetails("REVISION_CHANGED"))
-		case errors.As(err, &business):
-			fail(business)
-		default:
-			h.logError(c, "NoteCommit", err)
-			fail(code.ErrorNoteModifyOrCreateFailed)
-		}
+		h.resourceFailure(c, &p, NoteCommitAck, err)
 		return
 	}
 	c.FlushSyncJournal(p.Vault)

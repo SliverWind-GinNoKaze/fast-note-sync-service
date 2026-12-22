@@ -5,6 +5,8 @@ package config
 type ServerConfig struct {
 	// RequireNoteCommit rejects legacy WS NoteModify requests on isolated next servers.
 	RequireNoteCommit bool `yaml:"require-note-commit"`
+	// RequireResourceCommit activates conditional file, folder and setting writes.
+	RequireResourceCommit bool `yaml:"require-resource-commit"`
 	// RunMode run mode
 	// RunMode 运行模式
 	RunMode string `yaml:"run-mode" default:"release"`

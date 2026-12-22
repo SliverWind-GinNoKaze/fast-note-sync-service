@@ -12,6 +12,7 @@ import (
 	"github.com/haierkeys/fast-note-sync-service/internal/dto"
 	"github.com/haierkeys/fast-note-sync-service/pkg/app"
 	"github.com/haierkeys/fast-note-sync-service/pkg/code"
+	"github.com/haierkeys/fast-note-sync-service/pkg/keyedmutex"
 	"github.com/haierkeys/fast-note-sync-service/pkg/timex"
 	"github.com/haierkeys/fast-note-sync-service/pkg/util"
 	"github.com/haierkeys/fast-note-sync-service/pkg/workerpool"
@@ -40,6 +41,7 @@ type FolderService interface {
 }
 
 type folderService struct {
+	kmu            *keyedmutex.KeyedMutex
 	folderRepo     domain.FolderRepository
 	noteRepo       domain.NoteRepository
 	fileRepo       domain.FileRepository
@@ -61,6 +63,7 @@ func NewFolderService(folderRepo domain.FolderRepository, noteRepo domain.NoteRe
 		linkRepo = noteLinkRepo[0]
 	}
 	return &folderService{
+		kmu:            keyedmutex.New(),
 		folderRepo:     folderRepo,
 		noteRepo:       noteRepo,
 		fileRepo:       fileRepo,
@@ -635,6 +638,9 @@ func (s *folderService) ListFiles(ctx context.Context, uid int64, params *dto.Fo
 // ensurePathFIDSingle performs the underlying lookup or creation of a folder.
 // ensurePathFIDSingle 执行底层的文件夹查询或创建。
 func (s *folderService) ensurePathFIDSingle(ctx context.Context, uid int64, vaultID int64, pathHash string, currentPath string, currentFID int64, level int) (any, error) {
+	if s.kmu != nil {
+		defer s.kmu.Lock(fmt.Sprintf("ensure_folder_%d_%d_%s", uid, vaultID, pathHash))()
+	}
 	f, err := s.folderRepo.GetByPathHash(ctx, pathHash, vaultID, uid)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {

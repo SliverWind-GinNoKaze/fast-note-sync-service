@@ -575,47 +575,7 @@ func (s *noteService) Delete(ctx context.Context, uid int64, params *dto.NoteDel
 		return nil, code.ErrorDBQuery.WithDetails(err.Error())
 	}
 
-	// If note has active share, automatically revoke (to prevent count residue) // 若笔记有 active 分享，自动撤销（防止计数残留）
-	if s.shareRepo != nil {
-		if err := s.shareRepo.UpdateStatusByRes(ctx, uid, "note", note.ID, domain.UserShareStatusRevoked); err != nil {
-			zap.L().Warn("Failed to revoke share on note deletion",
-				zap.Int64("uid", uid),
-				zap.Int64("noteId", note.ID),
-				zap.String("pathHash", params.PathHash),
-				zap.Error(err),
-			)
-		}
-	}
-
-	// Clean up outlinks for the deleted note // 清理已删除笔记的出链记录
-	if s.noteLinkRepo != nil {
-		if err := s.noteLinkRepo.DeleteBySourceNoteID(ctx, note.ID, uid); err != nil {
-			zap.L().Warn("Failed to delete note links on note deletion",
-				zap.Int64("uid", uid),
-				zap.Int64("noteId", note.ID),
-				zap.String("pathHash", params.PathHash),
-				zap.Error(err),
-			)
-		}
-	}
-
-	// Log soft delete // 记录软删除日志
-	if s.syncLogService != nil {
-		s.syncLogService.Log(uid, vaultID, domain.SyncLogTypeNote, domain.SyncLogActionSoftDelete, "", note.Path, note.PathHash, s.clientType, s.clientName, s.clientVer, note.Size)
-	}
-
-	// note 已经是 UpdateDelete 写入后的准确状态（UpdateDelete 会把实际写入的
-	// UpdatedTimestamp 回写到 note 上），无需重新查库
-	// note already reflects the post-write state (UpdateDelete writes the persisted
-	// UpdatedTimestamp back onto it), no re-query needed
-	NoteHistoryDelayPush(note.ID, uid)
-	if s.backupService != nil {
-		go s.backupService.NotifyUpdated(uid)
-	}
-	if s.gitSyncService != nil {
-		go s.gitSyncService.NotifyUpdated(uid, vaultID)
-	}
-
+	s.afterNoteDelete(ctx, uid, note)
 	return s.domainToDTO(note), nil
 }
 
@@ -777,45 +737,8 @@ func (s *noteService) Rename(ctx context.Context, uid int64, params *dto.NoteRen
 		return nil, nil, code.ErrorDBQuery.WithDetails(err.Error())
 	}
 
-	// Log rename // 记录重命名日志
-	if s.syncLogService != nil {
-		s.syncLogService.Log(uid, vaultID, domain.SyncLogTypeNote, domain.SyncLogActionRename, "path", newNoteCreated.Path, newNoteCreated.PathHash, s.clientType, s.clientName, s.clientVer, newNoteCreated.Size)
-	}
-
-	// Migrate ownership before releasing either path. A recreate can reuse the old row ID.
-	// 旧路径重建会复用旧 ID。释放两把路径锁前先完成出链清理和记录归属迁移。
-	migrateCtx := context.WithoutCancel(ctx)
-	if s.noteLinkRepo != nil {
-		if err := s.noteLinkRepo.DeleteBySourceNoteID(migrateCtx, n.ID, uid); err != nil {
-			zap.L().Warn("Rename: failed to clear old note links", zap.Int64("noteID", n.ID), zap.Error(err))
-		}
-	}
-	if err := s.migrateRenamedNote(migrateCtx, n, newNoteCreated, uid); err != nil {
-		zap.L().Warn("Rename: failed to migrate note records", zap.Int64("noteID", n.ID), zap.Error(err))
-	}
-
-	oldDTO := s.domainToDTO(n)
-	newDTO := s.domainToDTO(newNoteCreated)
-
-	if s.folderService != nil {
-		go s.folderService.SyncResourceFID(context.Background(), uid, vaultID, []int64{newNoteCreated.ID}, nil)
-		if err := s.folderService.CleanupEmptyAncestors(ctx, uid, vaultID, oldPath); err != nil {
-			zap.L().Warn("noteService.Rename: cleanup empty ancestor folders failed",
-				zap.Int64("uid", uid),
-				zap.Int64("vaultID", vaultID),
-				zap.String("oldPath", oldPath),
-				zap.Error(err),
-			)
-		}
-	}
-	if s.backupService != nil {
-		go s.backupService.NotifyUpdated(uid)
-	}
-	if s.gitSyncService != nil {
-		go s.gitSyncService.NotifyUpdated(uid, vaultID)
-	}
-
-	return oldDTO, newDTO, nil
+	s.afterNoteRename(ctx, uid, n, newNoteCreated)
+	return s.domainToDTO(n), s.domainToDTO(newNoteCreated), nil
 }
 
 // List retrieves note list
@@ -1506,3 +1429,85 @@ func (s *noteService) CleanDuplicateNotesAll(ctx context.Context) error {
 // Ensure noteService implements NoteService interface
 // 确保 noteService 实现了 NoteService interface
 var _ NoteService = (*noteService)(nil)
+
+func (s *noteService) afterNoteDelete(ctx context.Context, uid int64, note *domain.Note) {
+	vaultID := note.VaultID
+	// If note has active share, automatically revoke (to prevent count residue) // 若笔记有 active 分享，自动撤销（防止计数残留）
+	if s.shareRepo != nil {
+		if err := s.shareRepo.UpdateStatusByRes(ctx, uid, "note", note.ID, domain.UserShareStatusRevoked); err != nil {
+			zap.L().Warn("Failed to revoke share on note deletion",
+				zap.Int64("uid", uid),
+				zap.Int64("noteId", note.ID),
+				zap.String("pathHash", note.PathHash),
+				zap.Error(err),
+			)
+		}
+	}
+
+	// Clean up outlinks for the deleted note // 清理已删除笔记的出链记录
+	if s.noteLinkRepo != nil {
+		if err := s.noteLinkRepo.DeleteBySourceNoteID(ctx, note.ID, uid); err != nil {
+			zap.L().Warn("Failed to delete note links on note deletion",
+				zap.Int64("uid", uid),
+				zap.Int64("noteId", note.ID),
+				zap.String("pathHash", note.PathHash),
+				zap.Error(err),
+			)
+		}
+	}
+
+	// Log soft delete // 记录软删除日志
+	if s.syncLogService != nil {
+		s.syncLogService.Log(uid, vaultID, domain.SyncLogTypeNote, domain.SyncLogActionSoftDelete, "", note.Path, note.PathHash, s.clientType, s.clientName, s.clientVer, note.Size)
+	}
+
+	// note 已经是 UpdateDelete 写入后的准确状态（UpdateDelete 会把实际写入的
+	// UpdatedTimestamp 回写到 note 上），无需重新查库
+	// note already reflects the post-write state (UpdateDelete writes the persisted
+	// UpdatedTimestamp back onto it), no re-query needed
+	NoteHistoryDelayPush(note.ID, uid)
+	if s.backupService != nil {
+		go s.backupService.NotifyUpdated(uid)
+	}
+	if s.gitSyncService != nil {
+		go s.gitSyncService.NotifyUpdated(uid, vaultID)
+	}
+}
+
+func (s *noteService) afterNoteRename(ctx context.Context, uid int64, n, newNoteCreated *domain.Note) {
+	vaultID, oldPath := n.VaultID, n.Path
+	// Log rename // 记录重命名日志
+	if s.syncLogService != nil {
+		s.syncLogService.Log(uid, vaultID, domain.SyncLogTypeNote, domain.SyncLogActionRename, "path", newNoteCreated.Path, newNoteCreated.PathHash, s.clientType, s.clientName, s.clientVer, newNoteCreated.Size)
+	}
+
+	// Migrate ownership before releasing either path. A recreate can reuse the old row ID.
+	// 旧路径重建会复用旧 ID。释放两把路径锁前先完成出链清理和记录归属迁移。
+	migrateCtx := context.WithoutCancel(ctx)
+	if s.noteLinkRepo != nil {
+		if err := s.noteLinkRepo.DeleteBySourceNoteID(migrateCtx, n.ID, uid); err != nil {
+			zap.L().Warn("Rename: failed to clear old note links", zap.Int64("noteID", n.ID), zap.Error(err))
+		}
+	}
+	if err := s.migrateRenamedNote(migrateCtx, n, newNoteCreated, uid); err != nil {
+		zap.L().Warn("Rename: failed to migrate note records", zap.Int64("noteID", n.ID), zap.Error(err))
+	}
+
+	if s.folderService != nil {
+		go s.folderService.SyncResourceFID(context.Background(), uid, vaultID, []int64{newNoteCreated.ID}, nil)
+		if err := s.folderService.CleanupEmptyAncestors(ctx, uid, vaultID, oldPath); err != nil {
+			zap.L().Warn("noteService.Rename: cleanup empty ancestor folders failed",
+				zap.Int64("uid", uid),
+				zap.Int64("vaultID", vaultID),
+				zap.String("oldPath", oldPath),
+				zap.Error(err),
+			)
+		}
+	}
+	if s.backupService != nil {
+		go s.backupService.NotifyUpdated(uid)
+	}
+	if s.gitSyncService != nil {
+		go s.gitSyncService.NotifyUpdated(uid, vaultID)
+	}
+}
