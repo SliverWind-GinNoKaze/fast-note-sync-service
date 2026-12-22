@@ -830,6 +830,16 @@ func (c *WebsocketClient) ToResponse(code *code.Code, action ...string) {
 //	  - options[1] (string): optional, identification of action type (ActionType), used for clients to distinguish message types
 //	  - options[1] (string): 选填，动作类型标识 (ActionType)，用于客户端区分消息类型
 func (c *WebsocketClient) BroadcastResponse(code *code.Code, options ...any) {
+	c.broadcastResponse(code, true, options...)
+}
+
+// BroadcastCommitted sends the original live update without advancing a second
+// journal revision. Strict commands already published via their outbox.
+func (c *WebsocketClient) BroadcastCommitted(code *code.Code, excludeSelf bool, action string) {
+	c.broadcastResponse(code, false, excludeSelf, action)
+}
+
+func (c *WebsocketClient) broadcastResponse(code *code.Code, advance bool, options ...any) {
 	isExcludeSelf := false
 	if len(options) > 0 {
 		if b, ok := options[0].(bool); ok {
@@ -867,7 +877,7 @@ func (c *WebsocketClient) BroadcastResponse(code *code.Code, options ...any) {
 		content.Context = code.Context()
 	}
 
-	c.sendBroadcast(&content, actionType, isExcludeSelf)
+	c.sendBroadcast(&content, actionType, isExcludeSelf, advance)
 }
 
 func (c *WebsocketClient) send(responseBytes []byte, isBroadcast bool, isExcludeSelf bool) {
@@ -934,7 +944,7 @@ func (c *WebsocketClient) writePong() error {
 	return err
 }
 
-func (c *WebsocketClient) sendBroadcast(content *Res, actionType string, isExcludeSelf bool) {
+func (c *WebsocketClient) sendBroadcast(content *Res, actionType string, isExcludeSelf, advance bool) {
 	user := c.getUser()
 	if user == nil || c.Server == nil {
 		return
@@ -946,7 +956,9 @@ func (c *WebsocketClient) sendBroadcast(content *Res, actionType string, isExclu
 	if isExcludeSelf {
 		excludeConn = c.conn
 	}
-	c.Server.advanceProgress(user.ID, content.Vault, actionType, content.Data)
+	if advance {
+		c.Server.advanceProgress(user.ID, content.Vault, actionType, content.Data)
+	}
 	targets := c.Server.snapshotUserClients(user.ID, excludeConn)
 	if len(targets) == 0 {
 		return
@@ -1085,6 +1097,7 @@ type ValidatorInterface interface {
 
 type WebsocketServer struct {
 	journal            *syncJournal
+	outbox             SyncOutbox
 	app                AppContainer // App Container (Required) // App Container（必须）
 	handlers           map[string]func(*WebsocketClient, *WebSocketMessage)
 	noAuthHandlers     map[string]func(*WebsocketClient, *WebSocketMessage) // Handlers that do not require user authentication // 免登录鉴权消息处理器集合

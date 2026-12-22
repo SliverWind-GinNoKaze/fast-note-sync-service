@@ -150,6 +150,10 @@ func (w *WebsocketServer) syncWatch(c *WebsocketClient, msg *WebSocketMessage) {
 	if !p.Sequence || w.journal == nil || !canSequence {
 		return
 	}
+	if err := w.flushSyncJournal(uid, p.Vault); err != nil {
+		log(LogWarn, "Withholding SyncHead until pending changes are durable", zap.Error(err))
+		return
+	}
 	var head syncHead
 	var err error
 	if p.Replay {

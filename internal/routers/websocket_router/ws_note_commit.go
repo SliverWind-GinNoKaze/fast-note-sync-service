@@ -46,11 +46,12 @@ func (h *NoteWSHandler) NoteCommit(c *pkgapp.WebsocketClient, msg *pkgapp.WebSoc
 		}
 		return
 	}
+	c.FlushSyncJournal(p.Vault)
 	c.ToResponse(code.Success.WithData(dto.NoteModifyAckMessage{LastTime: n.UpdatedTimestamp, Path: n.Path, PathHash: n.PathHash, ClientOpID: p.ClientOpID}).WithVault(p.Vault).WithContext(p.Context), NoteCommitAck)
 	if replay {
 		return
 	}
-	c.BroadcastResponse(code.Success.WithData(dto.NoteSyncModifyMessage{
+	c.BroadcastCommitted(code.Success.WithData(dto.NoteSyncModifyMessage{
 		Path: n.Path, PathHash: n.PathHash, Content: n.Content, ContentHash: n.ContentHash,
 		Ctime: n.Ctime, Mtime: n.Mtime, UpdatedTimestamp: n.UpdatedTimestamp,
 	}).WithVault(p.Vault), true, NoteSyncModify)

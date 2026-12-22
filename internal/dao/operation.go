@@ -41,7 +41,7 @@ func (d *Dao) ensureReceiptSchema(key string, db *gorm.DB) error {
 	m.once.Do(func() {
 		cfg := d.resolveConfig(key)
 		if cfg.AutoMigrate == nil || *cfg.AutoMigrate {
-			m.err = db.AutoMigrate(&model.OperationReceipt{})
+			m.err = db.AutoMigrate(&model.OperationReceipt{}, &model.SyncOutbox{})
 		}
 	})
 	if m.err != nil {
@@ -83,7 +83,10 @@ func (d *Dao) commitOperation(db *gorm.DB, key string, receipt *model.OperationR
 		if err := write(tx, w); err != nil {
 			return err
 		}
-		return tx.Create(receipt).Error
+		if err := tx.Create(receipt).Error; err != nil {
+			return err
+		}
+		return enqueueSyncEvent(tx, receipt, receipt.Kind)
 	})
 	return replay, err
 }

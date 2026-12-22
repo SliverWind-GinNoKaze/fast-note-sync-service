@@ -15,6 +15,9 @@ func initWebSocketRoutes(wss *pkgapp.WebsocketServer, appContainer *app.App) {
 	// Register Protobuf Hooks
 	// 注册 Protobuf 编解码钩子
 	websocket_router.RegisterProtobufHooks(wss)
+	if cfg := appContainer.Config(); cfg != nil && cfg.Server.RequireNoteCommit && appContainer.Infra != nil && appContainer.Dao != nil {
+		wss.SetSyncOutbox(appContainer.Dao)
+	}
 
 	// Create WebSocket Handlers (injected App Container)
 	// 创建 WebSocket Handlers（注入 App Container）
