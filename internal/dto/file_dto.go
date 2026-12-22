@@ -15,6 +15,9 @@ type FileUpdateCheckRequest struct {
 	Ctime       int64  `json:"ctime" form:"ctime" binding:"required" example:"1700000000"`     // Creation timestamp // 创建时间戳
 	Mtime       int64  `json:"mtime" form:"mtime" binding:"required" example:"1700000000"`     // Modification timestamp // 修改时间戳
 	Context     string `json:"context" form:"context" example:"ctx123"`                        // Context // 同步上下文
+	// ClientOpID opaque client operation identifier echoed back in matching ACK; optional
+	// ClientOpID 客户端操作 ID，在对应 ACK 中原样回显；可选字段
+	ClientOpID string `json:"clientOpId,omitempty"`
 }
 
 // FileUploadRequest Request parameters for direct file upload (Internal/Public isolation)
@@ -49,6 +52,9 @@ type FileDeleteRequest struct {
 	Context  string `json:"context" form:"context" example:"ctx123"`                        // Context // 同步上下文
 	// Validated HTTP mirror precondition. Never bind this from the request body.
 	MirrorTarget *FileDTO `json:"-" form:"-" swaggerignore:"true"`
+	// ClientOpID opaque client operation identifier echoed back in matching ACK; optional
+	// ClientOpID 客户端操作 ID，在对应 ACK 中原样回显；可选字段
+	ClientOpID string `json:"clientOpId,omitempty"`
 }
 
 // FileRestoreRequest parameters for restoring a file
@@ -134,6 +140,9 @@ type FileRenameRequest struct {
 	OldPath     string `json:"oldPath" form:"oldPath" binding:"required" example:"OldImage.png"` // Old path // 旧路径
 	OldPathHash string `json:"oldPathHash" form:"oldPathHash" example:"ofhash456"`               // Old path hash // 旧路径哈希
 	Context     string `json:"context" form:"context" example:"ctx123"`                          // Context // 同步上下文
+	// ClientOpID opaque client operation identifier echoed back in matching ACK; optional
+	// ClientOpID 客户端操作 ID，在对应 ACK 中原样回显；可选字段
+	ClientOpID string `json:"clientOpId,omitempty"`
 }
 
 // ---------------- DTO / Response ----------------

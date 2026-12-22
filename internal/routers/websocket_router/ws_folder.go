@@ -421,9 +421,10 @@ func (h *FolderWSHandler) FolderModify(c *pkgapp.WebsocketClient, msg *pkgapp.We
 	}
 
 	c.ToResponse(code.Success.WithData(dto.FolderModifyAckMessage{
-		LastTime: folder.UpdatedTimestamp,
-		Path:     folder.Path,
-		PathHash: folder.PathHash,
+		LastTime:   folder.UpdatedTimestamp,
+		Path:       folder.Path,
+		PathHash:   folder.PathHash,
+		ClientOpID: params.ClientOpID,
 	}).WithVault(params.Vault).WithContext(params.Context), string(FolderModifyAck))
 	c.BroadcastResponse(code.Success.WithData(
 		dto.FolderSyncModifyMessage{
@@ -455,9 +456,10 @@ func (h *FolderWSHandler) FolderDelete(c *pkgapp.WebsocketClient, msg *pkgapp.We
 	}
 
 	c.ToResponse(code.Success.WithData(dto.FolderDeleteAckMessage{
-		LastTime: folder.UpdatedTimestamp,
-		Path:     folder.Path,
-		PathHash: folder.PathHash,
+		LastTime:   folder.UpdatedTimestamp,
+		Path:       folder.Path,
+		PathHash:   folder.PathHash,
+		ClientOpID: params.ClientOpID,
 	}).WithVault(params.Vault).WithContext(params.Context), string(FolderDeleteAck))
 	c.BroadcastResponse(code.Success.WithData(
 		dto.FolderSyncDeleteMessage{
@@ -491,9 +493,10 @@ func (h *FolderWSHandler) FolderRename(c *pkgapp.WebsocketClient, msg *pkgapp.We
 	}
 
 	c.ToResponse(code.Success.WithData(dto.FolderRenameAckMessage{
-		LastTime: newFolder.UpdatedTimestamp,
-		Path:     newFolder.Path,
-		PathHash: newFolder.PathHash,
+		LastTime:   newFolder.UpdatedTimestamp,
+		Path:       newFolder.Path,
+		PathHash:   newFolder.PathHash,
+		ClientOpID: params.ClientOpID,
 	}).WithVault(params.Vault).WithContext(params.Context), string(FolderRenameAck))
 
 	// 如果 oldFolder 为空，说明是新增文件夹

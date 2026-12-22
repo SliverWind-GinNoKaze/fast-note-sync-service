@@ -79,19 +79,19 @@ func (h *NoteWSHandler) NoteModify(c *pkgapp.WebsocketClient, msg *pkgapp.WebSoc
 	}
 	params.Path, params.PathHash = normalizePathAndHash(params.Path, params.PathHash)
 	if params.PathHash == "" {
-		c.ToResponse(code.ErrorInvalidParams.WithDetails("pathHash is required").WithVault(params.Vault).WithContext(params.Context), msg.Type)
+		c.ToResponse(code.ErrorInvalidParams.WithDetails("pathHash is required").WithVault(params.Vault).WithContext(params.Context).WithClientOpID(params.ClientOpID), msg.Type)
 		return
 	}
 	if params.ContentHash == "" {
-		c.ToResponse(code.ErrorInvalidParams.WithDetails("contentHash is required").WithVault(params.Vault).WithContext(params.Context), msg.Type)
+		c.ToResponse(code.ErrorInvalidParams.WithDetails("contentHash is required").WithVault(params.Vault).WithContext(params.Context).WithClientOpID(params.ClientOpID), msg.Type)
 		return
 	}
 	if params.Mtime == 0 {
-		c.ToResponse(code.ErrorInvalidParams.WithDetails("mtime is required").WithVault(params.Vault).WithContext(params.Context), msg.Type)
+		c.ToResponse(code.ErrorInvalidParams.WithDetails("mtime is required").WithVault(params.Vault).WithContext(params.Context).WithClientOpID(params.ClientOpID), msg.Type)
 		return
 	}
 	if params.Ctime == 0 {
-		c.ToResponse(code.ErrorInvalidParams.WithDetails("ctime is required").WithVault(params.Vault).WithContext(params.Context), msg.Type)
+		c.ToResponse(code.ErrorInvalidParams.WithDetails("ctime is required").WithVault(params.Vault).WithContext(params.Context).WithClientOpID(params.ClientOpID), msg.Type)
 		return
 	}
 
@@ -118,12 +118,12 @@ func (h *NoteWSHandler) NoteModify(c *pkgapp.WebsocketClient, msg *pkgapp.WebSoc
 	if params.IsConflictResolved && (nodeCheck == nil || nodeCheck.Action == "delete" ||
 		(nodeCheck.ContentHash != params.BaseHash && nodeCheck.ContentHash != params.ContentHash)) {
 		if nodeCheck == nil || nodeCheck.Action == "delete" {
-			c.ToResponse(code.ErrorNoteConflict.WithPath(params.Path).WithVault(params.Vault).WithContext(params.Context), NoteReceiveModify)
+			c.ToResponse(code.ErrorNoteConflict.WithPath(params.Path).WithVault(params.Vault).WithContext(params.Context).WithClientOpID(params.ClientOpID), NoteReceiveModify)
 		} else {
 			c.ToResponse(code.ErrorSyncConflict.WithData(map[string]any{
 				"path": params.Path, "pathHash": params.PathHash, "serverContent": nodeCheck.Content,
 				"serverHash": nodeCheck.ContentHash,
-			}).WithVault(params.Vault).WithContext(params.Context), NoteSyncNeedPush)
+			}).WithVault(params.Vault).WithContext(params.Context).WithClientOpID(params.ClientOpID), NoteSyncNeedPush)
 		}
 		return
 	}
@@ -154,9 +154,10 @@ func (h *NoteWSHandler) NoteModify(c *pkgapp.WebsocketClient, msg *pkgapp.WebSoc
 				// 内容已存在，仍需发 NoteModifyAck 以便客户端消费 pendingNoteModifies，避免无限重传
 				// Content already exists; still send NoteModifyAck so client can consume pendingNoteModifies and avoid infinite re-upload
 				c.ToResponse(code.Success.WithData(dto.NoteModifyAckMessage{
-					LastTime: nodeCheck.UpdatedTimestamp,
-					Path:     params.Path,
-					PathHash: params.PathHash,
+					LastTime:   nodeCheck.UpdatedTimestamp,
+					Path:       params.Path,
+					PathHash:   params.PathHash,
+					ClientOpID: params.ClientOpID,
 				}).WithVault(params.Vault).WithContext(params.Context), string(NoteModifyAck))
 				return
 			}
@@ -188,7 +189,7 @@ func (h *NoteWSHandler) NoteModify(c *pkgapp.WebsocketClient, msg *pkgapp.WebSoc
 					"serverContent": nodeCheck.Content,
 					"baseContent":   baseContent,
 					"serverHash":    serverHash,
-				}).WithVault(params.Vault).WithContext(params.Context), string(NoteSyncNeedPush))
+				}).WithVault(params.Vault).WithContext(params.Context).WithClientOpID(params.ClientOpID), string(NoteSyncNeedPush))
 
 				h.App.Logger().Info("manual merge conflict intercepted on direct NoteModify, blocked and sent 530",
 					zap.String(logger.FieldTraceID, c.TraceID),
@@ -327,7 +328,7 @@ func (h *NoteWSHandler) NoteModify(c *pkgapp.WebsocketClient, msg *pkgapp.WebSoc
 							"serverContent": serverContent,
 							"baseContent":   baseContent,
 							"serverHash":    serverHash,
-						}).WithVault(params.Vault).WithContext(params.Context), string(NoteSyncNeedPush))
+						}).WithVault(params.Vault).WithContext(params.Context).WithClientOpID(params.ClientOpID), string(NoteSyncNeedPush))
 
 						h.App.Logger().Info("manual merge strategy: merge blocked, sent conflict contents to client",
 							zap.String(logger.FieldTraceID, c.TraceID),
@@ -421,7 +422,7 @@ func (h *NoteWSHandler) NoteModify(c *pkgapp.WebsocketClient, msg *pkgapp.WebSoc
 						c.ToResponse(code.ErrorSyncConflict.WithData(dto.NoteSyncNeedPushMessage{
 							Path:     params.Path,
 							PathHash: params.PathHash,
-						}).WithVault(params.Vault).WithContext(params.Context), string(NoteSyncNeedPush))
+						}).WithVault(params.Vault).WithContext(params.Context).WithClientOpID(params.ClientOpID), string(NoteSyncNeedPush))
 					}
 
 					params.Content = mergeResult.Content
@@ -461,9 +462,10 @@ func (h *NoteWSHandler) NoteModify(c *pkgapp.WebsocketClient, msg *pkgapp.WebSoc
 				zap.String("vault", params.Vault),
 				zap.String("path", ackPath))
 			c.ToResponse(code.Success.WithData(dto.NoteModifyAckMessage{
-				LastTime: ackLastTime,
-				Path:     ackPath,
-				PathHash: ackPathHash,
+				LastTime:   ackLastTime,
+				Path:       ackPath,
+				PathHash:   ackPathHash,
+				ClientOpID: params.ClientOpID,
 			}).WithVault(params.Vault).WithContext(params.Context), string(NoteModifyAck))
 			return
 		}
@@ -471,9 +473,10 @@ func (h *NoteWSHandler) NoteModify(c *pkgapp.WebsocketClient, msg *pkgapp.WebSoc
 			// Tombstone rejected stale upload resurrection (PR #480):
 			// send NoteModifyAck to release sender slot + NoteSyncDelete to converge sender residue; do not broadcast modify.
 			c.ToResponse(code.Success.WithData(dto.NoteModifyAckMessage{
-				LastTime: note.UpdatedTimestamp,
-				Path:     note.Path,
-				PathHash: note.PathHash,
+				LastTime:   note.UpdatedTimestamp,
+				Path:       note.Path,
+				PathHash:   note.PathHash,
+				ClientOpID: params.ClientOpID,
 			}).WithVault(params.Vault).WithContext(params.Context), string(NoteModifyAck))
 			c.ToResponse(code.Success.WithData(dto.NoteSyncDeleteMessage{
 				Path:             note.Path,
@@ -489,9 +492,10 @@ func (h *NoteWSHandler) NoteModify(c *pkgapp.WebsocketClient, msg *pkgapp.WebSoc
 		// 通知发送方上传已确认，携带 lastTime 和 path 供客户端更新 hashManager
 		// Notify sender of successful write with lastTime and path for client hashManager update
 		c.ToResponse(code.Success.WithData(dto.NoteModifyAckMessage{
-			LastTime: note.UpdatedTimestamp,
-			Path:     note.Path,
-			PathHash: note.PathHash,
+			LastTime:   note.UpdatedTimestamp,
+			Path:       note.Path,
+			PathHash:   note.PathHash,
+			ClientOpID: params.ClientOpID,
 		}).WithVault(params.Vault).WithContext(params.Context), string(NoteModifyAck))
 		c.BroadcastResponse(code.Success.WithData(
 			dto.NoteSyncModifyMessage{
@@ -527,9 +531,10 @@ func (h *NoteWSHandler) NoteModify(c *pkgapp.WebsocketClient, msg *pkgapp.WebSoc
 		// SuccessNoUpdate also needs NoteModifyAck to prevent client pendingNoteModifies leak causing infinite re-upload
 		if nodeCheck != nil {
 			c.ToResponse(code.Success.WithData(dto.NoteModifyAckMessage{
-				LastTime: nodeCheck.UpdatedTimestamp,
-				Path:     params.Path,
-				PathHash: params.PathHash,
+				LastTime:   nodeCheck.UpdatedTimestamp,
+				Path:       params.Path,
+				PathHash:   params.PathHash,
+				ClientOpID: params.ClientOpID,
 			}).WithVault(params.Vault).WithContext(params.Context), string(NoteModifyAck))
 		} else {
 			c.ToResponse(code.SuccessNoUpdate.WithVault(params.Vault).WithContext(params.Context))
@@ -676,9 +681,10 @@ func (h *NoteWSHandler) NoteDelete(c *pkgapp.WebsocketClient, msg *pkgapp.WebSoc
 	}
 
 	c.ToResponse(code.Success.WithData(dto.NoteDeleteAckMessage{
-		LastTime: note.UpdatedTimestamp,
-		Path:     note.Path,
-		PathHash: note.PathHash,
+		LastTime:   note.UpdatedTimestamp,
+		Path:       note.Path,
+		PathHash:   note.PathHash,
+		ClientOpID: params.ClientOpID,
 	}).WithVault(params.Vault).WithContext(params.Context), string(NoteDeleteAck))
 	c.BroadcastResponse(code.Success.WithData(
 		dto.NoteSyncDeleteMessage{
@@ -734,9 +740,10 @@ func (h *NoteWSHandler) NoteRename(c *pkgapp.WebsocketClient, msg *pkgapp.WebSoc
 	// 通知发送方重命名已确认，携带 lastTime 供客户端 FIFO 队列更新 hashManager
 	// Notify sender of successful rename with lastTime for client FIFO queue hashManager update
 	c.ToResponse(code.Success.WithData(dto.NoteRenameAckMessage{
-		LastTime: newNote.UpdatedTimestamp,
-		Path:     newNote.Path,
-		PathHash: newNote.PathHash,
+		LastTime:   newNote.UpdatedTimestamp,
+		Path:       newNote.Path,
+		PathHash:   newNote.PathHash,
+		ClientOpID: params.ClientOpID,
 	}).WithVault(params.Vault).WithContext(params.Context), string(NoteRenameAck))
 	c.BroadcastResponse(code.Success.WithData(
 		dto.NoteSyncRenameMessage{

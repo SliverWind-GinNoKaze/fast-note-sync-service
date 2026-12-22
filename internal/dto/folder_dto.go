@@ -25,6 +25,9 @@ type FolderCreateRequest struct {
 	Path     string `json:"path" form:"path" binding:"required" example:"NewFolder"` // Folder path // 文件夹路径
 	PathHash string `json:"pathHash" form:"pathHash" example:"fhash456"`             // Path hash // 路径哈希
 	Context  string `json:"context" form:"context" example:"ctx123"`                 // Context // 同步上下文
+	// ClientOpID opaque client operation identifier echoed back in matching ACK; optional
+	// ClientOpID 客户端操作 ID，在对应 ACK 中原样回显；可选字段
+	ClientOpID string `json:"clientOpId,omitempty"`
 }
 
 // FolderDeleteRequest Request parameters for deleting a folder
@@ -36,6 +39,9 @@ type FolderDeleteRequest struct {
 	Context  string `json:"context" form:"context" example:"ctx123"`                 // Context // 同步上下文
 	// Validated HTTP mirror precondition. Never bind this from the request body.
 	MirrorTarget *FolderDTO `json:"-" form:"-" swaggerignore:"true"`
+	// ClientOpID opaque client operation identifier echoed back in matching ACK; optional
+	// ClientOpID 客户端操作 ID，在对应 ACK 中原样回显；可选字段
+	ClientOpID string `json:"clientOpId,omitempty"`
 }
 
 // FolderSyncCheckRequest Parameters for single record check during synchronization
@@ -76,6 +82,9 @@ type FolderRenameRequest struct {
 	OldPath     string `json:"oldPath" form:"oldPath" binding:"required" example:"OldFolder"`         // Old path // 旧路径
 	OldPathHash string `json:"oldPathHash" form:"oldPathHash" binding:"required" example:"ofhash456"` // Old path hash // 旧路径哈希
 	Context     string `json:"context" form:"context" example:"ctx123"`                               // Context // 同步上下文
+	// ClientOpID opaque client operation identifier echoed back in matching ACK; optional
+	// ClientOpID 客户端操作 ID，在对应 ACK 中原样回显；可选字段
+	ClientOpID string `json:"clientOpId,omitempty"`
 }
 
 // FolderContentRequest Request parameters for retrieving folder contents

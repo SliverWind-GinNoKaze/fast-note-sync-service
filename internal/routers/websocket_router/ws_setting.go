@@ -65,9 +65,10 @@ func (h *SettingWSHandler) SettingModify(c *pkgapp.WebsocketClient, msg *pkgapp.
 		}
 
 		c.ToResponse(code.Success.WithData(dto.SettingModifyAckMessage{
-			LastTime: setting.UpdatedTimestamp,
-			Path:     setting.Path,
-			PathHash: setting.PathHash,
+			LastTime:   setting.UpdatedTimestamp,
+			Path:       setting.Path,
+			PathHash:   setting.PathHash,
+			ClientOpID: params.ClientOpID,
 		}).WithVault(params.Vault).WithContext(params.Context), string(SettingModifyAck))
 		c.BroadcastResponse(code.Success.WithData(
 			dto.SettingSyncModifyMessage{
@@ -86,16 +87,18 @@ func (h *SettingWSHandler) SettingModify(c *pkgapp.WebsocketClient, msg *pkgapp.
 	case "UpdateMtime":
 		if settingCheck == nil {
 			c.ToResponse(code.SuccessNoUpdate.WithData(dto.SettingModifyAckMessage{
-				LastTime: params.Mtime,
-				Path:     params.Path,
-				PathHash: params.PathHash,
+				LastTime:   params.Mtime,
+				Path:       params.Path,
+				PathHash:   params.PathHash,
+				ClientOpID: params.ClientOpID,
 			}).WithVault(params.Vault).WithContext(params.Context), string(SettingModifyAck))
 			return
 		}
 		c.ToResponse(code.Success.WithData(dto.SettingModifyAckMessage{
-			LastTime: settingCheck.UpdatedTimestamp,
-			Path:     settingCheck.Path,
-			PathHash: settingCheck.PathHash,
+			LastTime:   settingCheck.UpdatedTimestamp,
+			Path:       settingCheck.Path,
+			PathHash:   settingCheck.PathHash,
+			ClientOpID: params.ClientOpID,
 		}).WithVault(params.Vault).WithContext(params.Context), string(SettingModifyAck))
 		return
 	default:
@@ -105,9 +108,10 @@ func (h *SettingWSHandler) SettingModify(c *pkgapp.WebsocketClient, msg *pkgapp.
 			lastTime = settingCheck.UpdatedTimestamp
 		}
 		c.ToResponse(code.SuccessNoUpdate.WithData(dto.SettingModifyAckMessage{
-			LastTime: lastTime,
-			Path:     params.Path,
-			PathHash: params.PathHash,
+			LastTime:   lastTime,
+			Path:       params.Path,
+			PathHash:   params.PathHash,
+			ClientOpID: params.ClientOpID,
 		}).WithVault(params.Vault).WithContext(params.Context), string(SettingModifyAck))
 		return
 	}
@@ -201,9 +205,10 @@ func (h *SettingWSHandler) SettingDelete(c *pkgapp.WebsocketClient, msg *pkgapp.
 	}
 
 	c.ToResponse(code.Success.WithData(dto.SettingDeleteAckMessage{
-		LastTime: setting.UpdatedTimestamp,
-		Path:     setting.Path,
-		PathHash: setting.PathHash,
+		LastTime:   setting.UpdatedTimestamp,
+		Path:       setting.Path,
+		PathHash:   setting.PathHash,
+		ClientOpID: params.ClientOpID,
 	}).WithVault(params.Vault).WithContext(params.Context), string(SettingDeleteAck))
 	c.BroadcastResponse(code.Success.WithData(
 		dto.SettingSyncDeleteMessage{

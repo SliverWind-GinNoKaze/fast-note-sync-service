@@ -33,6 +33,9 @@ type NoteModifyOrCreateRequest struct {
 	CreateOnly         bool   `json:"createOnly" form:"createOnly" example:"false"`                 // If true, fail if note already exists // 如果为 true，笔记已存在则失败
 	Context            string `json:"context" form:"context" example:"ctx123"`                      // Context // 同步上下文
 	IsConflictResolved bool   `json:"isConflictResolved" form:"isConflictResolved" example:"false"` // Marks if conflict is resolved manually // 标记是否为手动解决冲突
+	// ClientOpID opaque client operation identifier echoed back in matching ACK; optional
+	// ClientOpID 客户端操作 ID，在对应 ACK 中原样回显；可选字段
+	ClientOpID string `json:"clientOpId,omitempty"`
 }
 
 // ContentModifyRequest Request parameters for modifying content only
@@ -56,6 +59,9 @@ type NoteDeleteRequest struct {
 	Context  string `json:"context" form:"context" example:"ctx123"`                 // Context // 同步上下文
 	// Validated HTTP mirror precondition. Never bind this from the request body.
 	MirrorTarget *NoteDTO `json:"-" form:"-" swaggerignore:"true"`
+	// ClientOpID opaque client operation identifier echoed back in matching ACK; optional
+	// ClientOpID 客户端操作 ID，在对应 ACK 中原样回显；可选字段
+	ClientOpID string `json:"clientOpId,omitempty"`
 }
 
 // NoteRestoreRequest parameters for restoring a note
@@ -189,6 +195,9 @@ type NoteRenameRequest struct {
 	OldPath     string `json:"oldPath" form:"oldPath" binding:"required" example:"OldName.md"` // Old path // 旧路径
 	OldPathHash string `json:"oldPathHash" form:"oldPathHash" example:"ohash456"`              // Old path hash // 旧路径哈希
 	Context     string `json:"context" form:"context" example:"ctx123"`                        // Context // 同步上下文
+	// ClientOpID opaque client operation identifier echoed back in matching ACK; optional
+	// ClientOpID 客户端操作 ID，在对应 ACK 中原样回显；可选字段
+	ClientOpID string `json:"clientOpId,omitempty"`
 }
 
 // NoteListRequest Pagination parameters for retrieving the note list

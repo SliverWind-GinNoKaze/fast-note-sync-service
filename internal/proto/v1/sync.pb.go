@@ -786,6 +786,7 @@ type NoteModifyOrCreateRequest struct {
 	CreateOnly         bool                   `protobuf:"varint,10,opt,name=createOnly,proto3" json:"createOnly,omitempty"`
 	Context            string                 `protobuf:"bytes,11,opt,name=context,proto3" json:"context,omitempty"`
 	IsConflictResolved bool                   `protobuf:"varint,12,opt,name=isConflictResolved,proto3" json:"isConflictResolved,omitempty"`
+	ClientOpId         string                 `protobuf:"bytes,13,opt,name=clientOpId,proto3" json:"clientOpId,omitempty"` // Opaque client operation ID echoed verbatim in the matching ACK; empty for legacy clients // 客户端操作 ID，在对应 ACK 中原样回显；旧客户端为空
 	unknownFields      protoimpl.UnknownFields
 	sizeCache          protoimpl.SizeCache
 }
@@ -904,6 +905,13 @@ func (x *NoteModifyOrCreateRequest) GetIsConflictResolved() bool {
 	return false
 }
 
+func (x *NoteModifyOrCreateRequest) GetClientOpId() string {
+	if x != nil {
+		return x.ClientOpId
+	}
+	return ""
+}
+
 type NoteUpdateCheckRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Vault         string                 `protobuf:"bytes,1,opt,name=vault,proto3" json:"vault,omitempty"`
@@ -994,6 +1002,7 @@ type NoteDeleteRequest struct {
 	Path          string                 `protobuf:"bytes,2,opt,name=path,proto3" json:"path,omitempty"`
 	PathHash      string                 `protobuf:"bytes,3,opt,name=pathHash,proto3" json:"pathHash,omitempty"`
 	Context       string                 `protobuf:"bytes,4,opt,name=context,proto3" json:"context,omitempty"`
+	ClientOpId    string                 `protobuf:"bytes,5,opt,name=clientOpId,proto3" json:"clientOpId,omitempty"` // Opaque client operation ID echoed verbatim in the matching ACK; empty for legacy clients // 客户端操作 ID，在对应 ACK 中原样回显；旧客户端为空
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1056,6 +1065,13 @@ func (x *NoteDeleteRequest) GetContext() string {
 	return ""
 }
 
+func (x *NoteDeleteRequest) GetClientOpId() string {
+	if x != nil {
+		return x.ClientOpId
+	}
+	return ""
+}
+
 type NoteRenameRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Vault         string                 `protobuf:"bytes,1,opt,name=vault,proto3" json:"vault,omitempty"`
@@ -1064,6 +1080,7 @@ type NoteRenameRequest struct {
 	OldPath       string                 `protobuf:"bytes,4,opt,name=oldPath,proto3" json:"oldPath,omitempty"`
 	OldPathHash   string                 `protobuf:"bytes,5,opt,name=oldPathHash,proto3" json:"oldPathHash,omitempty"`
 	Context       string                 `protobuf:"bytes,6,opt,name=context,proto3" json:"context,omitempty"`
+	ClientOpId    string                 `protobuf:"bytes,7,opt,name=clientOpId,proto3" json:"clientOpId,omitempty"` // Opaque client operation ID echoed verbatim in the matching ACK; empty for legacy clients // 客户端操作 ID，在对应 ACK 中原样回显；旧客户端为空
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1136,6 +1153,13 @@ func (x *NoteRenameRequest) GetOldPathHash() string {
 func (x *NoteRenameRequest) GetContext() string {
 	if x != nil {
 		return x.Context
+	}
+	return ""
+}
+
+func (x *NoteRenameRequest) GetClientOpId() string {
+	if x != nil {
+		return x.ClientOpId
 	}
 	return ""
 }
@@ -1717,6 +1741,7 @@ type NoteModifyAckMessage struct {
 	LastTime      int64                  `protobuf:"varint,1,opt,name=lastTime,proto3" json:"lastTime,omitempty"`
 	Path          string                 `protobuf:"bytes,2,opt,name=path,proto3" json:"path,omitempty"`
 	PathHash      string                 `protobuf:"bytes,3,opt,name=pathHash,proto3" json:"pathHash,omitempty"`
+	ClientOpId    string                 `protobuf:"bytes,4,opt,name=clientOpId,proto3" json:"clientOpId,omitempty"` // Opaque client operation ID echoed verbatim in the matching ACK; empty for legacy clients // 客户端操作 ID，在对应 ACK 中原样回显；旧客户端为空
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1772,11 +1797,19 @@ func (x *NoteModifyAckMessage) GetPathHash() string {
 	return ""
 }
 
+func (x *NoteModifyAckMessage) GetClientOpId() string {
+	if x != nil {
+		return x.ClientOpId
+	}
+	return ""
+}
+
 type NoteRenameAckMessage struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	LastTime      int64                  `protobuf:"varint,1,opt,name=lastTime,proto3" json:"lastTime,omitempty"`
 	Path          string                 `protobuf:"bytes,2,opt,name=path,proto3" json:"path,omitempty"`
 	PathHash      string                 `protobuf:"bytes,3,opt,name=pathHash,proto3" json:"pathHash,omitempty"`
+	ClientOpId    string                 `protobuf:"bytes,4,opt,name=clientOpId,proto3" json:"clientOpId,omitempty"` // Opaque client operation ID echoed verbatim in the matching ACK; empty for legacy clients // 客户端操作 ID，在对应 ACK 中原样回显；旧客户端为空
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1832,11 +1865,19 @@ func (x *NoteRenameAckMessage) GetPathHash() string {
 	return ""
 }
 
+func (x *NoteRenameAckMessage) GetClientOpId() string {
+	if x != nil {
+		return x.ClientOpId
+	}
+	return ""
+}
+
 type NoteDeleteAckMessage struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	LastTime      int64                  `protobuf:"varint,1,opt,name=lastTime,proto3" json:"lastTime,omitempty"`
 	Path          string                 `protobuf:"bytes,2,opt,name=path,proto3" json:"path,omitempty"`
 	PathHash      string                 `protobuf:"bytes,3,opt,name=pathHash,proto3" json:"pathHash,omitempty"`
+	ClientOpId    string                 `protobuf:"bytes,4,opt,name=clientOpId,proto3" json:"clientOpId,omitempty"` // Opaque client operation ID echoed verbatim in the matching ACK; empty for legacy clients // 客户端操作 ID，在对应 ACK 中原样回显；旧客户端为空
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1888,6 +1929,13 @@ func (x *NoteDeleteAckMessage) GetPath() string {
 func (x *NoteDeleteAckMessage) GetPathHash() string {
 	if x != nil {
 		return x.PathHash
+	}
+	return ""
+}
+
+func (x *NoteDeleteAckMessage) GetClientOpId() string {
+	if x != nil {
+		return x.ClientOpId
 	}
 	return ""
 }
@@ -2146,6 +2194,7 @@ type FileUploadCheckRequest struct {
 	Ctime         int64                  `protobuf:"varint,6,opt,name=ctime,proto3" json:"ctime,omitempty"`
 	Mtime         int64                  `protobuf:"varint,7,opt,name=mtime,proto3" json:"mtime,omitempty"`
 	Context       string                 `protobuf:"bytes,8,opt,name=context,proto3" json:"context,omitempty"`
+	ClientOpId    string                 `protobuf:"bytes,9,opt,name=clientOpId,proto3" json:"clientOpId,omitempty"` // Opaque client operation ID echoed verbatim in the matching ACK; empty for legacy clients // 客户端操作 ID，在对应 ACK 中原样回显；旧客户端为空
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2236,12 +2285,20 @@ func (x *FileUploadCheckRequest) GetContext() string {
 	return ""
 }
 
+func (x *FileUploadCheckRequest) GetClientOpId() string {
+	if x != nil {
+		return x.ClientOpId
+	}
+	return ""
+}
+
 type FileDeleteRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Vault         string                 `protobuf:"bytes,1,opt,name=vault,proto3" json:"vault,omitempty"`
 	Path          string                 `protobuf:"bytes,2,opt,name=path,proto3" json:"path,omitempty"`
 	PathHash      string                 `protobuf:"bytes,3,opt,name=pathHash,proto3" json:"pathHash,omitempty"`
 	Context       string                 `protobuf:"bytes,4,opt,name=context,proto3" json:"context,omitempty"`
+	ClientOpId    string                 `protobuf:"bytes,5,opt,name=clientOpId,proto3" json:"clientOpId,omitempty"` // Opaque client operation ID echoed verbatim in the matching ACK; empty for legacy clients // 客户端操作 ID，在对应 ACK 中原样回显；旧客户端为空
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2304,6 +2361,13 @@ func (x *FileDeleteRequest) GetContext() string {
 	return ""
 }
 
+func (x *FileDeleteRequest) GetClientOpId() string {
+	if x != nil {
+		return x.ClientOpId
+	}
+	return ""
+}
+
 type FileRenameRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Vault         string                 `protobuf:"bytes,1,opt,name=vault,proto3" json:"vault,omitempty"`
@@ -2312,6 +2376,7 @@ type FileRenameRequest struct {
 	OldPath       string                 `protobuf:"bytes,4,opt,name=oldPath,proto3" json:"oldPath,omitempty"`
 	OldPathHash   string                 `protobuf:"bytes,5,opt,name=oldPathHash,proto3" json:"oldPathHash,omitempty"`
 	Context       string                 `protobuf:"bytes,6,opt,name=context,proto3" json:"context,omitempty"`
+	ClientOpId    string                 `protobuf:"bytes,7,opt,name=clientOpId,proto3" json:"clientOpId,omitempty"` // Opaque client operation ID echoed verbatim in the matching ACK; empty for legacy clients // 客户端操作 ID，在对应 ACK 中原样回显；旧客户端为空
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2384,6 +2449,13 @@ func (x *FileRenameRequest) GetOldPathHash() string {
 func (x *FileRenameRequest) GetContext() string {
 	if x != nil {
 		return x.Context
+	}
+	return ""
+}
+
+func (x *FileRenameRequest) GetClientOpId() string {
+	if x != nil {
+		return x.ClientOpId
 	}
 	return ""
 }
@@ -3149,6 +3221,7 @@ type FileRenameAckMessage struct {
 	LastTime      int64                  `protobuf:"varint,1,opt,name=lastTime,proto3" json:"lastTime,omitempty"`
 	Path          string                 `protobuf:"bytes,2,opt,name=path,proto3" json:"path,omitempty"`
 	PathHash      string                 `protobuf:"bytes,3,opt,name=pathHash,proto3" json:"pathHash,omitempty"`
+	ClientOpId    string                 `protobuf:"bytes,4,opt,name=clientOpId,proto3" json:"clientOpId,omitempty"` // Opaque client operation ID echoed verbatim in the matching ACK; empty for legacy clients // 客户端操作 ID，在对应 ACK 中原样回显；旧客户端为空
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3204,11 +3277,19 @@ func (x *FileRenameAckMessage) GetPathHash() string {
 	return ""
 }
 
+func (x *FileRenameAckMessage) GetClientOpId() string {
+	if x != nil {
+		return x.ClientOpId
+	}
+	return ""
+}
+
 type FileUploadAckMessage struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	LastTime      int64                  `protobuf:"varint,1,opt,name=lastTime,proto3" json:"lastTime,omitempty"`
 	Path          string                 `protobuf:"bytes,2,opt,name=path,proto3" json:"path,omitempty"`
 	PathHash      string                 `protobuf:"bytes,3,opt,name=pathHash,proto3" json:"pathHash,omitempty"`
+	ClientOpId    string                 `protobuf:"bytes,4,opt,name=clientOpId,proto3" json:"clientOpId,omitempty"` // Opaque client operation ID echoed verbatim in the matching ACK; empty for legacy clients // 客户端操作 ID，在对应 ACK 中原样回显；旧客户端为空
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3264,11 +3345,19 @@ func (x *FileUploadAckMessage) GetPathHash() string {
 	return ""
 }
 
+func (x *FileUploadAckMessage) GetClientOpId() string {
+	if x != nil {
+		return x.ClientOpId
+	}
+	return ""
+}
+
 type FileDeleteAckMessage struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	LastTime      int64                  `protobuf:"varint,1,opt,name=lastTime,proto3" json:"lastTime,omitempty"`
 	Path          string                 `protobuf:"bytes,2,opt,name=path,proto3" json:"path,omitempty"`
 	PathHash      string                 `protobuf:"bytes,3,opt,name=pathHash,proto3" json:"pathHash,omitempty"`
+	ClientOpId    string                 `protobuf:"bytes,4,opt,name=clientOpId,proto3" json:"clientOpId,omitempty"` // Opaque client operation ID echoed verbatim in the matching ACK; empty for legacy clients // 客户端操作 ID，在对应 ACK 中原样回显；旧客户端为空
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3320,6 +3409,13 @@ func (x *FileDeleteAckMessage) GetPath() string {
 func (x *FileDeleteAckMessage) GetPathHash() string {
 	if x != nil {
 		return x.PathHash
+	}
+	return ""
+}
+
+func (x *FileDeleteAckMessage) GetClientOpId() string {
+	if x != nil {
+		return x.ClientOpId
 	}
 	return ""
 }
@@ -3562,6 +3658,7 @@ type SettingModifyOrCreateRequest struct {
 	Ctime         int64                  `protobuf:"varint,6,opt,name=ctime,proto3" json:"ctime,omitempty"`
 	Mtime         int64                  `protobuf:"varint,7,opt,name=mtime,proto3" json:"mtime,omitempty"`
 	Context       string                 `protobuf:"bytes,8,opt,name=context,proto3" json:"context,omitempty"`
+	ClientOpId    string                 `protobuf:"bytes,9,opt,name=clientOpId,proto3" json:"clientOpId,omitempty"` // Opaque client operation ID echoed verbatim in the matching ACK; empty for legacy clients // 客户端操作 ID，在对应 ACK 中原样回显；旧客户端为空
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3648,6 +3745,13 @@ func (x *SettingModifyOrCreateRequest) GetMtime() int64 {
 func (x *SettingModifyOrCreateRequest) GetContext() string {
 	if x != nil {
 		return x.Context
+	}
+	return ""
+}
+
+func (x *SettingModifyOrCreateRequest) GetClientOpId() string {
+	if x != nil {
+		return x.ClientOpId
 	}
 	return ""
 }
@@ -3742,6 +3846,7 @@ type SettingDeleteRequest struct {
 	Path          string                 `protobuf:"bytes,2,opt,name=path,proto3" json:"path,omitempty"`
 	PathHash      string                 `protobuf:"bytes,3,opt,name=pathHash,proto3" json:"pathHash,omitempty"`
 	Context       string                 `protobuf:"bytes,4,opt,name=context,proto3" json:"context,omitempty"`
+	ClientOpId    string                 `protobuf:"bytes,5,opt,name=clientOpId,proto3" json:"clientOpId,omitempty"` // Opaque client operation ID echoed verbatim in the matching ACK; empty for legacy clients // 客户端操作 ID，在对应 ACK 中原样回显；旧客户端为空
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3800,6 +3905,13 @@ func (x *SettingDeleteRequest) GetPathHash() string {
 func (x *SettingDeleteRequest) GetContext() string {
 	if x != nil {
 		return x.Context
+	}
+	return ""
+}
+
+func (x *SettingDeleteRequest) GetClientOpId() string {
+	if x != nil {
+		return x.ClientOpId
 	}
 	return ""
 }
@@ -4277,6 +4389,7 @@ type SettingModifyAckMessage struct {
 	LastTime      int64                  `protobuf:"varint,1,opt,name=lastTime,proto3" json:"lastTime,omitempty"`
 	Path          string                 `protobuf:"bytes,2,opt,name=path,proto3" json:"path,omitempty"`
 	PathHash      string                 `protobuf:"bytes,3,opt,name=pathHash,proto3" json:"pathHash,omitempty"`
+	ClientOpId    string                 `protobuf:"bytes,4,opt,name=clientOpId,proto3" json:"clientOpId,omitempty"` // Opaque client operation ID echoed verbatim in the matching ACK; empty for legacy clients // 客户端操作 ID，在对应 ACK 中原样回显；旧客户端为空
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -4332,11 +4445,19 @@ func (x *SettingModifyAckMessage) GetPathHash() string {
 	return ""
 }
 
+func (x *SettingModifyAckMessage) GetClientOpId() string {
+	if x != nil {
+		return x.ClientOpId
+	}
+	return ""
+}
+
 type SettingDeleteAckMessage struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	LastTime      int64                  `protobuf:"varint,1,opt,name=lastTime,proto3" json:"lastTime,omitempty"`
 	Path          string                 `protobuf:"bytes,2,opt,name=path,proto3" json:"path,omitempty"`
 	PathHash      string                 `protobuf:"bytes,3,opt,name=pathHash,proto3" json:"pathHash,omitempty"`
+	ClientOpId    string                 `protobuf:"bytes,4,opt,name=clientOpId,proto3" json:"clientOpId,omitempty"` // Opaque client operation ID echoed verbatim in the matching ACK; empty for legacy clients // 客户端操作 ID，在对应 ACK 中原样回显；旧客户端为空
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -4388,6 +4509,13 @@ func (x *SettingDeleteAckMessage) GetPath() string {
 func (x *SettingDeleteAckMessage) GetPathHash() string {
 	if x != nil {
 		return x.PathHash
+	}
+	return ""
+}
+
+func (x *SettingDeleteAckMessage) GetClientOpId() string {
+	if x != nil {
+		return x.ClientOpId
 	}
 	return ""
 }
@@ -4618,6 +4746,7 @@ type FolderCreateRequest struct {
 	Path          string                 `protobuf:"bytes,2,opt,name=path,proto3" json:"path,omitempty"`
 	PathHash      string                 `protobuf:"bytes,3,opt,name=pathHash,proto3" json:"pathHash,omitempty"`
 	Context       string                 `protobuf:"bytes,4,opt,name=context,proto3" json:"context,omitempty"`
+	ClientOpId    string                 `protobuf:"bytes,5,opt,name=clientOpId,proto3" json:"clientOpId,omitempty"` // Opaque client operation ID echoed verbatim in the matching ACK; empty for legacy clients // 客户端操作 ID，在对应 ACK 中原样回显；旧客户端为空
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -4680,12 +4809,20 @@ func (x *FolderCreateRequest) GetContext() string {
 	return ""
 }
 
+func (x *FolderCreateRequest) GetClientOpId() string {
+	if x != nil {
+		return x.ClientOpId
+	}
+	return ""
+}
+
 type FolderDeleteRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Vault         string                 `protobuf:"bytes,1,opt,name=vault,proto3" json:"vault,omitempty"`
 	Path          string                 `protobuf:"bytes,2,opt,name=path,proto3" json:"path,omitempty"`
 	PathHash      string                 `protobuf:"bytes,3,opt,name=pathHash,proto3" json:"pathHash,omitempty"`
 	Context       string                 `protobuf:"bytes,4,opt,name=context,proto3" json:"context,omitempty"`
+	ClientOpId    string                 `protobuf:"bytes,5,opt,name=clientOpId,proto3" json:"clientOpId,omitempty"` // Opaque client operation ID echoed verbatim in the matching ACK; empty for legacy clients // 客户端操作 ID，在对应 ACK 中原样回显；旧客户端为空
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -4748,6 +4885,13 @@ func (x *FolderDeleteRequest) GetContext() string {
 	return ""
 }
 
+func (x *FolderDeleteRequest) GetClientOpId() string {
+	if x != nil {
+		return x.ClientOpId
+	}
+	return ""
+}
+
 type FolderRenameRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Vault         string                 `protobuf:"bytes,1,opt,name=vault,proto3" json:"vault,omitempty"`
@@ -4756,6 +4900,7 @@ type FolderRenameRequest struct {
 	OldPath       string                 `protobuf:"bytes,4,opt,name=oldPath,proto3" json:"oldPath,omitempty"`
 	OldPathHash   string                 `protobuf:"bytes,5,opt,name=oldPathHash,proto3" json:"oldPathHash,omitempty"`
 	Context       string                 `protobuf:"bytes,6,opt,name=context,proto3" json:"context,omitempty"`
+	ClientOpId    string                 `protobuf:"bytes,7,opt,name=clientOpId,proto3" json:"clientOpId,omitempty"` // Opaque client operation ID echoed verbatim in the matching ACK; empty for legacy clients // 客户端操作 ID，在对应 ACK 中原样回显；旧客户端为空
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -4828,6 +4973,13 @@ func (x *FolderRenameRequest) GetOldPathHash() string {
 func (x *FolderRenameRequest) GetContext() string {
 	if x != nil {
 		return x.Context
+	}
+	return ""
+}
+
+func (x *FolderRenameRequest) GetClientOpId() string {
+	if x != nil {
+		return x.ClientOpId
 	}
 	return ""
 }
@@ -5141,6 +5293,7 @@ type FolderModifyAckMessage struct {
 	LastTime      int64                  `protobuf:"varint,1,opt,name=lastTime,proto3" json:"lastTime,omitempty"`
 	Path          string                 `protobuf:"bytes,2,opt,name=path,proto3" json:"path,omitempty"`
 	PathHash      string                 `protobuf:"bytes,3,opt,name=pathHash,proto3" json:"pathHash,omitempty"`
+	ClientOpId    string                 `protobuf:"bytes,4,opt,name=clientOpId,proto3" json:"clientOpId,omitempty"` // Opaque client operation ID echoed verbatim in the matching ACK; empty for legacy clients // 客户端操作 ID，在对应 ACK 中原样回显；旧客户端为空
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -5196,11 +5349,19 @@ func (x *FolderModifyAckMessage) GetPathHash() string {
 	return ""
 }
 
+func (x *FolderModifyAckMessage) GetClientOpId() string {
+	if x != nil {
+		return x.ClientOpId
+	}
+	return ""
+}
+
 type FolderRenameAckMessage struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	LastTime      int64                  `protobuf:"varint,1,opt,name=lastTime,proto3" json:"lastTime,omitempty"`
 	Path          string                 `protobuf:"bytes,2,opt,name=path,proto3" json:"path,omitempty"`
 	PathHash      string                 `protobuf:"bytes,3,opt,name=pathHash,proto3" json:"pathHash,omitempty"`
+	ClientOpId    string                 `protobuf:"bytes,4,opt,name=clientOpId,proto3" json:"clientOpId,omitempty"` // Opaque client operation ID echoed verbatim in the matching ACK; empty for legacy clients // 客户端操作 ID，在对应 ACK 中原样回显；旧客户端为空
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -5256,11 +5417,19 @@ func (x *FolderRenameAckMessage) GetPathHash() string {
 	return ""
 }
 
+func (x *FolderRenameAckMessage) GetClientOpId() string {
+	if x != nil {
+		return x.ClientOpId
+	}
+	return ""
+}
+
 type FolderDeleteAckMessage struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	LastTime      int64                  `protobuf:"varint,1,opt,name=lastTime,proto3" json:"lastTime,omitempty"`
 	Path          string                 `protobuf:"bytes,2,opt,name=path,proto3" json:"path,omitempty"`
 	PathHash      string                 `protobuf:"bytes,3,opt,name=pathHash,proto3" json:"pathHash,omitempty"`
+	ClientOpId    string                 `protobuf:"bytes,4,opt,name=clientOpId,proto3" json:"clientOpId,omitempty"` // Opaque client operation ID echoed verbatim in the matching ACK; empty for legacy clients // 客户端操作 ID，在对应 ACK 中原样回显；旧客户端为空
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -5312,6 +5481,13 @@ func (x *FolderDeleteAckMessage) GetPath() string {
 func (x *FolderDeleteAckMessage) GetPathHash() string {
 	if x != nil {
 		return x.PathHash
+	}
+	return ""
+}
+
+func (x *FolderDeleteAckMessage) GetClientOpId() string {
+	if x != nil {
+		return x.ClientOpId
 	}
 	return ""
 }
@@ -5902,7 +6078,7 @@ const file_internal_proto_v1_sync_proto_rawDesc = "" +
 	"batchIndex\x18\a \x01(\x05R\n" +
 	"batchIndex\x12\"\n" +
 	"\ftotalBatches\x18\b \x01(\x05R\ftotalBatches\x12\x1c\n" +
-	"\tdirection\x18\t \x01(\tR\tdirection\"\xf9\x02\n" +
+	"\tdirection\x18\t \x01(\tR\tdirection\"\x99\x03\n" +
 	"\x19NoteModifyOrCreateRequest\x12\x14\n" +
 	"\x05vault\x18\x01 \x01(\tR\x05vault\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x1a\n" +
@@ -5918,26 +6094,35 @@ const file_internal_proto_v1_sync_proto_rawDesc = "" +
 	" \x01(\bR\n" +
 	"createOnly\x12\x18\n" +
 	"\acontext\x18\v \x01(\tR\acontext\x12.\n" +
-	"\x12isConflictResolved\x18\f \x01(\bR\x12isConflictResolved\"\xac\x01\n" +
+	"\x12isConflictResolved\x18\f \x01(\bR\x12isConflictResolved\x12\x1e\n" +
+	"\n" +
+	"clientOpId\x18\r \x01(\tR\n" +
+	"clientOpId\"\xac\x01\n" +
 	"\x16NoteUpdateCheckRequest\x12\x14\n" +
 	"\x05vault\x18\x01 \x01(\tR\x05vault\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x1a\n" +
 	"\bpathHash\x18\x03 \x01(\tR\bpathHash\x12 \n" +
 	"\vcontentHash\x18\x04 \x01(\tR\vcontentHash\x12\x14\n" +
 	"\x05ctime\x18\x05 \x01(\x03R\x05ctime\x12\x14\n" +
-	"\x05mtime\x18\x06 \x01(\x03R\x05mtime\"s\n" +
+	"\x05mtime\x18\x06 \x01(\x03R\x05mtime\"\x93\x01\n" +
 	"\x11NoteDeleteRequest\x12\x14\n" +
 	"\x05vault\x18\x01 \x01(\tR\x05vault\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x1a\n" +
 	"\bpathHash\x18\x03 \x01(\tR\bpathHash\x12\x18\n" +
-	"\acontext\x18\x04 \x01(\tR\acontext\"\xaf\x01\n" +
+	"\acontext\x18\x04 \x01(\tR\acontext\x12\x1e\n" +
+	"\n" +
+	"clientOpId\x18\x05 \x01(\tR\n" +
+	"clientOpId\"\xcf\x01\n" +
 	"\x11NoteRenameRequest\x12\x14\n" +
 	"\x05vault\x18\x01 \x01(\tR\x05vault\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x1a\n" +
 	"\bpathHash\x18\x03 \x01(\tR\bpathHash\x12\x18\n" +
 	"\aoldPath\x18\x04 \x01(\tR\aoldPath\x12 \n" +
 	"\voldPathHash\x18\x05 \x01(\tR\voldPathHash\x12\x18\n" +
-	"\acontext\x18\x06 \x01(\tR\acontext\"t\n" +
+	"\acontext\x18\x06 \x01(\tR\acontext\x12\x1e\n" +
+	"\n" +
+	"clientOpId\x18\a \x01(\tR\n" +
+	"clientOpId\"t\n" +
 	"\x0eNoteGetRequest\x12\x14\n" +
 	"\x05vault\x18\x01 \x01(\tR\x05vault\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x1a\n" +
@@ -5986,19 +6171,28 @@ const file_internal_proto_v1_sync_proto_rawDesc = "" +
 	"\vbaseContent\x18\x04 \x01(\tR\vbaseContent\x12\x1e\n" +
 	"\n" +
 	"serverHash\x18\x05 \x01(\tR\n" +
-	"serverHash\"b\n" +
+	"serverHash\"\x82\x01\n" +
 	"\x14NoteModifyAckMessage\x12\x1a\n" +
 	"\blastTime\x18\x01 \x01(\x03R\blastTime\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x1a\n" +
-	"\bpathHash\x18\x03 \x01(\tR\bpathHash\"b\n" +
+	"\bpathHash\x18\x03 \x01(\tR\bpathHash\x12\x1e\n" +
+	"\n" +
+	"clientOpId\x18\x04 \x01(\tR\n" +
+	"clientOpId\"\x82\x01\n" +
 	"\x14NoteRenameAckMessage\x12\x1a\n" +
 	"\blastTime\x18\x01 \x01(\x03R\blastTime\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x1a\n" +
-	"\bpathHash\x18\x03 \x01(\tR\bpathHash\"b\n" +
+	"\bpathHash\x18\x03 \x01(\tR\bpathHash\x12\x1e\n" +
+	"\n" +
+	"clientOpId\x18\x04 \x01(\tR\n" +
+	"clientOpId\"\x82\x01\n" +
 	"\x14NoteDeleteAckMessage\x12\x1a\n" +
 	"\blastTime\x18\x01 \x01(\x03R\blastTime\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x1a\n" +
-	"\bpathHash\x18\x03 \x01(\tR\bpathHash\"\xeb\x02\n" +
+	"\bpathHash\x18\x03 \x01(\tR\bpathHash\x12\x1e\n" +
+	"\n" +
+	"clientOpId\x18\x04 \x01(\tR\n" +
+	"clientOpId\"\xeb\x02\n" +
 	"\x0fFileSyncRequest\x12\x18\n" +
 	"\acontext\x18\x01 \x01(\tR\acontext\x12\x14\n" +
 	"\x05vault\x18\x02 \x01(\tR\x05vault\x12\x1a\n" +
@@ -6020,7 +6214,7 @@ const file_internal_proto_v1_sync_proto_rawDesc = "" +
 	"\x05ctime\x18\x06 \x01(\x03R\x05ctime\"A\n" +
 	"\x0fFileSyncDelFile\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x1a\n" +
-	"\bpathHash\x18\x02 \x01(\tR\bpathHash\"\xda\x01\n" +
+	"\bpathHash\x18\x02 \x01(\tR\bpathHash\"\xfa\x01\n" +
 	"\x16FileUploadCheckRequest\x12\x14\n" +
 	"\x05vault\x18\x01 \x01(\tR\x05vault\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x1a\n" +
@@ -6029,19 +6223,28 @@ const file_internal_proto_v1_sync_proto_rawDesc = "" +
 	"\x04size\x18\x05 \x01(\x03R\x04size\x12\x14\n" +
 	"\x05ctime\x18\x06 \x01(\x03R\x05ctime\x12\x14\n" +
 	"\x05mtime\x18\a \x01(\x03R\x05mtime\x12\x18\n" +
-	"\acontext\x18\b \x01(\tR\acontext\"s\n" +
+	"\acontext\x18\b \x01(\tR\acontext\x12\x1e\n" +
+	"\n" +
+	"clientOpId\x18\t \x01(\tR\n" +
+	"clientOpId\"\x93\x01\n" +
 	"\x11FileDeleteRequest\x12\x14\n" +
 	"\x05vault\x18\x01 \x01(\tR\x05vault\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x1a\n" +
 	"\bpathHash\x18\x03 \x01(\tR\bpathHash\x12\x18\n" +
-	"\acontext\x18\x04 \x01(\tR\acontext\"\xaf\x01\n" +
+	"\acontext\x18\x04 \x01(\tR\acontext\x12\x1e\n" +
+	"\n" +
+	"clientOpId\x18\x05 \x01(\tR\n" +
+	"clientOpId\"\xcf\x01\n" +
 	"\x11FileRenameRequest\x12\x14\n" +
 	"\x05vault\x18\x01 \x01(\tR\x05vault\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x1a\n" +
 	"\bpathHash\x18\x03 \x01(\tR\bpathHash\x12\x18\n" +
 	"\aoldPath\x18\x04 \x01(\tR\aoldPath\x12 \n" +
 	"\voldPathHash\x18\x05 \x01(\tR\voldPathHash\x12\x18\n" +
-	"\acontext\x18\x06 \x01(\tR\acontext\"\xb8\x01\n" +
+	"\acontext\x18\x06 \x01(\tR\acontext\x12\x1e\n" +
+	"\n" +
+	"clientOpId\x18\a \x01(\tR\n" +
+	"clientOpId\"\xb8\x01\n" +
 	"\x18FileChunkDownloadRequest\x12\x14\n" +
 	"\x05vault\x18\x01 \x01(\tR\x05vault\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x1a\n" +
@@ -6106,19 +6309,28 @@ const file_internal_proto_v1_sync_proto_rawDesc = "" +
 	"\tsessionId\x18\x05 \x01(\tR\tsessionId\x12\x1c\n" +
 	"\tchunkSize\x18\x06 \x01(\x03R\tchunkSize\x12 \n" +
 	"\vtotalChunks\x18\a \x01(\x03R\vtotalChunks\x12\x12\n" +
-	"\x04size\x18\b \x01(\x03R\x04size\"b\n" +
+	"\x04size\x18\b \x01(\x03R\x04size\"\x82\x01\n" +
 	"\x14FileRenameAckMessage\x12\x1a\n" +
 	"\blastTime\x18\x01 \x01(\x03R\blastTime\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x1a\n" +
-	"\bpathHash\x18\x03 \x01(\tR\bpathHash\"b\n" +
+	"\bpathHash\x18\x03 \x01(\tR\bpathHash\x12\x1e\n" +
+	"\n" +
+	"clientOpId\x18\x04 \x01(\tR\n" +
+	"clientOpId\"\x82\x01\n" +
 	"\x14FileUploadAckMessage\x12\x1a\n" +
 	"\blastTime\x18\x01 \x01(\x03R\blastTime\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x1a\n" +
-	"\bpathHash\x18\x03 \x01(\tR\bpathHash\"b\n" +
+	"\bpathHash\x18\x03 \x01(\tR\bpathHash\x12\x1e\n" +
+	"\n" +
+	"clientOpId\x18\x04 \x01(\tR\n" +
+	"clientOpId\"\x82\x01\n" +
 	"\x14FileDeleteAckMessage\x12\x1a\n" +
 	"\blastTime\x18\x01 \x01(\x03R\blastTime\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x1a\n" +
-	"\bpathHash\x18\x03 \x01(\tR\bpathHash\"\xf1\x02\n" +
+	"\bpathHash\x18\x03 \x01(\tR\bpathHash\x12\x1e\n" +
+	"\n" +
+	"clientOpId\x18\x04 \x01(\tR\n" +
+	"clientOpId\"\xf1\x02\n" +
 	"\x12SettingSyncRequest\x12\x18\n" +
 	"\acontext\x18\x01 \x01(\tR\acontext\x12\x14\n" +
 	"\x05vault\x18\x02 \x01(\tR\x05vault\x12\x1a\n" +
@@ -6138,7 +6350,7 @@ const file_internal_proto_v1_sync_proto_rawDesc = "" +
 	"\x05ctime\x18\x05 \x01(\x03R\x05ctime\"G\n" +
 	"\x15SettingSyncDelSetting\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x1a\n" +
-	"\bpathHash\x18\x02 \x01(\tR\bpathHash\"\xe6\x01\n" +
+	"\bpathHash\x18\x02 \x01(\tR\bpathHash\"\x86\x02\n" +
 	"\x1cSettingModifyOrCreateRequest\x12\x14\n" +
 	"\x05vault\x18\x01 \x01(\tR\x05vault\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x1a\n" +
@@ -6147,19 +6359,25 @@ const file_internal_proto_v1_sync_proto_rawDesc = "" +
 	"\vcontentHash\x18\x05 \x01(\tR\vcontentHash\x12\x14\n" +
 	"\x05ctime\x18\x06 \x01(\x03R\x05ctime\x12\x14\n" +
 	"\x05mtime\x18\a \x01(\x03R\x05mtime\x12\x18\n" +
-	"\acontext\x18\b \x01(\tR\acontext\"\xaf\x01\n" +
+	"\acontext\x18\b \x01(\tR\acontext\x12\x1e\n" +
+	"\n" +
+	"clientOpId\x18\t \x01(\tR\n" +
+	"clientOpId\"\xaf\x01\n" +
 	"\x19SettingUpdateCheckRequest\x12\x14\n" +
 	"\x05vault\x18\x01 \x01(\tR\x05vault\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x1a\n" +
 	"\bpathHash\x18\x03 \x01(\tR\bpathHash\x12 \n" +
 	"\vcontentHash\x18\x04 \x01(\tR\vcontentHash\x12\x14\n" +
 	"\x05ctime\x18\x05 \x01(\x03R\x05ctime\x12\x14\n" +
-	"\x05mtime\x18\x06 \x01(\x03R\x05mtime\"v\n" +
+	"\x05mtime\x18\x06 \x01(\x03R\x05mtime\"\x96\x01\n" +
 	"\x14SettingDeleteRequest\x12\x14\n" +
 	"\x05vault\x18\x01 \x01(\tR\x05vault\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x1a\n" +
 	"\bpathHash\x18\x03 \x01(\tR\bpathHash\x12\x18\n" +
-	"\acontext\x18\x04 \x01(\tR\acontext\"Y\n" +
+	"\acontext\x18\x04 \x01(\tR\acontext\x12\x1e\n" +
+	"\n" +
+	"clientOpId\x18\x05 \x01(\tR\n" +
+	"clientOpId\"Y\n" +
 	"\x11SettingGetRequest\x12\x14\n" +
 	"\x05vault\x18\x01 \x01(\tR\x05vault\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x1a\n" +
@@ -6193,15 +6411,21 @@ const file_internal_proto_v1_sync_proto_rawDesc = "" +
 	"\x12needSyncMtimeCount\x18\x04 \x01(\x03R\x12needSyncMtimeCount\x12(\n" +
 	"\x0fneedDeleteCount\x18\x05 \x01(\x03R\x0fneedDeleteCount\"2\n" +
 	"\x1cSettingSyncNeedUploadMessage\x12\x12\n" +
-	"\x04path\x18\x01 \x01(\tR\x04path\"e\n" +
+	"\x04path\x18\x01 \x01(\tR\x04path\"\x85\x01\n" +
 	"\x17SettingModifyAckMessage\x12\x1a\n" +
 	"\blastTime\x18\x01 \x01(\x03R\blastTime\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x1a\n" +
-	"\bpathHash\x18\x03 \x01(\tR\bpathHash\"e\n" +
+	"\bpathHash\x18\x03 \x01(\tR\bpathHash\x12\x1e\n" +
+	"\n" +
+	"clientOpId\x18\x04 \x01(\tR\n" +
+	"clientOpId\"\x85\x01\n" +
 	"\x17SettingDeleteAckMessage\x12\x1a\n" +
 	"\blastTime\x18\x01 \x01(\x03R\blastTime\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x1a\n" +
-	"\bpathHash\x18\x03 \x01(\tR\bpathHash\"^\n" +
+	"\bpathHash\x18\x03 \x01(\tR\bpathHash\x12\x1e\n" +
+	"\n" +
+	"clientOpId\x18\x04 \x01(\tR\n" +
+	"clientOpId\"^\n" +
 	"\x16FolderSyncCheckRequest\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x1a\n" +
 	"\bpathHash\x18\x02 \x01(\tR\bpathHash\x12\x14\n" +
@@ -6222,24 +6446,33 @@ const file_internal_proto_v1_sync_proto_rawDesc = "" +
 	"batchIndex\x18\a \x01(\x05R\n" +
 	"batchIndex\x12\"\n" +
 	"\ftotalBatches\x18\b \x01(\x05R\ftotalBatches\x12\x1c\n" +
-	"\tdirection\x18\t \x01(\tR\tdirection\"u\n" +
+	"\tdirection\x18\t \x01(\tR\tdirection\"\x95\x01\n" +
 	"\x13FolderCreateRequest\x12\x14\n" +
 	"\x05vault\x18\x01 \x01(\tR\x05vault\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x1a\n" +
 	"\bpathHash\x18\x03 \x01(\tR\bpathHash\x12\x18\n" +
-	"\acontext\x18\x04 \x01(\tR\acontext\"u\n" +
+	"\acontext\x18\x04 \x01(\tR\acontext\x12\x1e\n" +
+	"\n" +
+	"clientOpId\x18\x05 \x01(\tR\n" +
+	"clientOpId\"\x95\x01\n" +
 	"\x13FolderDeleteRequest\x12\x14\n" +
 	"\x05vault\x18\x01 \x01(\tR\x05vault\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x1a\n" +
 	"\bpathHash\x18\x03 \x01(\tR\bpathHash\x12\x18\n" +
-	"\acontext\x18\x04 \x01(\tR\acontext\"\xb1\x01\n" +
+	"\acontext\x18\x04 \x01(\tR\acontext\x12\x1e\n" +
+	"\n" +
+	"clientOpId\x18\x05 \x01(\tR\n" +
+	"clientOpId\"\xd1\x01\n" +
 	"\x13FolderRenameRequest\x12\x14\n" +
 	"\x05vault\x18\x01 \x01(\tR\x05vault\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x1a\n" +
 	"\bpathHash\x18\x03 \x01(\tR\bpathHash\x12\x18\n" +
 	"\aoldPath\x18\x04 \x01(\tR\aoldPath\x12 \n" +
 	"\voldPathHash\x18\x05 \x01(\tR\voldPathHash\x12\x18\n" +
-	"\acontext\x18\x06 \x01(\tR\acontext\"\x91\x01\n" +
+	"\acontext\x18\x06 \x01(\tR\acontext\x12\x1e\n" +
+	"\n" +
+	"clientOpId\x18\a \x01(\tR\n" +
+	"clientOpId\"\x91\x01\n" +
 	"\x17FolderSyncModifyMessage\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x1a\n" +
 	"\bpathHash\x18\x02 \x01(\tR\bpathHash\x12\x14\n" +
@@ -6263,19 +6496,28 @@ const file_internal_proto_v1_sync_proto_rawDesc = "" +
 	"\x14FolderSyncEndMessage\x12\x1a\n" +
 	"\blastTime\x18\x01 \x01(\x03R\blastTime\x12(\n" +
 	"\x0fneedModifyCount\x18\x02 \x01(\x03R\x0fneedModifyCount\x12(\n" +
-	"\x0fneedDeleteCount\x18\x03 \x01(\x03R\x0fneedDeleteCount\"d\n" +
+	"\x0fneedDeleteCount\x18\x03 \x01(\x03R\x0fneedDeleteCount\"\x84\x01\n" +
 	"\x16FolderModifyAckMessage\x12\x1a\n" +
 	"\blastTime\x18\x01 \x01(\x03R\blastTime\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x1a\n" +
-	"\bpathHash\x18\x03 \x01(\tR\bpathHash\"d\n" +
+	"\bpathHash\x18\x03 \x01(\tR\bpathHash\x12\x1e\n" +
+	"\n" +
+	"clientOpId\x18\x04 \x01(\tR\n" +
+	"clientOpId\"\x84\x01\n" +
 	"\x16FolderRenameAckMessage\x12\x1a\n" +
 	"\blastTime\x18\x01 \x01(\x03R\blastTime\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x1a\n" +
-	"\bpathHash\x18\x03 \x01(\tR\bpathHash\"d\n" +
+	"\bpathHash\x18\x03 \x01(\tR\bpathHash\x12\x1e\n" +
+	"\n" +
+	"clientOpId\x18\x04 \x01(\tR\n" +
+	"clientOpId\"\x84\x01\n" +
 	"\x16FolderDeleteAckMessage\x12\x1a\n" +
 	"\blastTime\x18\x01 \x01(\x03R\blastTime\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x1a\n" +
-	"\bpathHash\x18\x03 \x01(\tR\bpathHash\"\x87\x01\n" +
+	"\bpathHash\x18\x03 \x01(\tR\bpathHash\x12\x1e\n" +
+	"\n" +
+	"clientOpId\x18\x04 \x01(\tR\n" +
+	"clientOpId\"\x87\x01\n" +
 	"\x13NoteSyncPageMessage\x12\x1c\n" +
 	"\tpageIndex\x18\x02 \x01(\x05R\tpageIndex\x12\x1a\n" +
 	"\bpageSize\x18\x03 \x01(\x05R\bpageSize\x12\x1e\n" +

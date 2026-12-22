@@ -123,6 +123,7 @@ func (h *WSHandler) respondError(c *pkgapp.WebsocketClient, codeErr *code.Code, 
 		m := msg[0]
 		usePB := c != nil && c.UseProtobuf()
 		msgCtx, vault, path := extractMsgMeta(usePB, m.Type, m.Data)
+		clientOpID := ExtractClientOpID(usePB, m.Type, m.Data)
 		if cErr, ok := err.(*code.Code); ok {
 			enriched := cErr
 			if msgCtx != "" {
@@ -133,6 +134,9 @@ func (h *WSHandler) respondError(c *pkgapp.WebsocketClient, codeErr *code.Code, 
 			}
 			if path != "" {
 				enriched = enriched.WithPath(path)
+			}
+			if clientOpID != "" {
+				enriched = enriched.WithClientOpID(clientOpID)
 			}
 			c.ToResponse(enriched, m.Type)
 			return
@@ -146,6 +150,9 @@ func (h *WSHandler) respondError(c *pkgapp.WebsocketClient, codeErr *code.Code, 
 		}
 		if path != "" {
 			enriched = enriched.WithPath(path)
+		}
+		if clientOpID != "" {
+			enriched = enriched.WithClientOpID(clientOpID)
 		}
 		c.ToResponse(enriched, m.Type)
 		return
@@ -198,6 +205,7 @@ func (h *WSHandler) respondErrorWithData(c *pkgapp.WebsocketClient, codeErr *cod
 		m := msg[0]
 		usePB := c != nil && c.UseProtobuf()
 		msgCtx, vault, path := extractMsgMeta(usePB, m.Type, m.Data)
+		clientOpID := ExtractClientOpID(usePB, m.Type, m.Data)
 		enriched := codeErr.WithData(data)
 		if !enriched.HaveDetails() && err != nil {
 			enriched = enriched.WithDetails(err.Error())
@@ -210,6 +218,9 @@ func (h *WSHandler) respondErrorWithData(c *pkgapp.WebsocketClient, codeErr *cod
 		}
 		if path != "" {
 			enriched = enriched.WithPath(path)
+		}
+		if clientOpID != "" {
+			enriched = enriched.WithClientOpID(clientOpID)
 		}
 		c.ToResponse(enriched, m.Type)
 		return

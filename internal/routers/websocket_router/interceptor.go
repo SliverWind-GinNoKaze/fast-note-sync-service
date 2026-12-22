@@ -95,6 +95,9 @@ func checkAuth(c *pkgapp.WebsocketClient, msg *pkgapp.WebSocketMessage, logger i
 		if path != "" {
 			resp = resp.WithPath(path)
 		}
+		if clientOpID := ExtractClientOpID(c.UseProtobuf(), msg.Type, msg.Data); clientOpID != "" {
+			resp = resp.WithClientOpID(clientOpID)
+		}
 		c.ToResponse(resp)
 		return false
 	}
@@ -125,6 +128,9 @@ func checkVaultAccess(c *pkgapp.WebsocketClient, msg *pkgapp.WebSocketMessage, l
 	}
 	if msgCtx != "" {
 		resp = resp.WithContext(msgCtx)
+	}
+	if clientOpID := ExtractClientOpID(c.UseProtobuf(), msg.Type, msg.Data); clientOpID != "" {
+		resp = resp.WithClientOpID(clientOpID)
 	}
 	if err != nil || vault == "" {
 		logger.Warn("WS OnMessage Vault Missing or Parse Failed",
@@ -206,6 +212,9 @@ func handlePermissionDenied(appContainer *app.App, c *pkgapp.WebsocketClient, ms
 	}
 	if path != "" {
 		resp = resp.WithPath(path)
+	}
+	if clientOpID := ExtractClientOpID(c.UseProtobuf(), msg.Type, msg.Data); clientOpID != "" {
+		resp = resp.WithClientOpID(clientOpID)
 	}
 	c.ToResponse(resp, resolveAckAction(msg.Type))
 
