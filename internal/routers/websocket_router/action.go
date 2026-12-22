@@ -45,6 +45,8 @@ const (
 
 	// ---------------- Note ----------------
 
+	NoteReceiveCommit WebSocketReceiveAction = "NoteCommit"
+
 	// NoteReceiveSync note synchronization request
 	// NoteReceiveSync 笔记同步请求
 	NoteReceiveSync WebSocketReceiveAction = "NoteSync"
@@ -136,6 +138,8 @@ const (
 	FolderSyncBatchAck WebSocketSendAction = "FolderSyncBatchAck"
 
 	// ---------------- Note ----------------
+
+	NoteCommitAck WebSocketSendAction = "NoteCommitAck"
 
 	// NoteSyncModify note synchronization modification
 	// NoteSyncModify 笔记同步修改
@@ -268,5 +272,3 @@ const (
 	// FolderSyncPageAck 文件夹同步分页确认接收
 	FolderSyncPageAck WebSocketReceiveAction = "FolderSyncPageAck"
 )
-
-

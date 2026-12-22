@@ -435,11 +435,7 @@ func (r *noteRepository) save(ctx context.Context, source, note *domain.Note, ui
 					return err
 				}
 			}
-			if err := saveResourceRow(tx, m, create, source != nil, "content_last_snapshot", "content_last_snapshot_hash"); err != nil {
-				return err
-			}
-
-			if err := w.saveText(r.dao, r.dao.GetNoteFolderPath(uid, m.ID), note.Content); err != nil {
+			if err := r.installNote(tx, w, uid, m, note.Content, create, source != nil); err != nil {
 				return err
 			}
 			var err error

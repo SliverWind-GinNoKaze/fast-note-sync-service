@@ -475,24 +475,7 @@ func (s *noteService) modifyOrCreateLocked(ctx context.Context, uid, vaultID int
 			return false, nil, code.ErrorDBQuery.WithDetails(err.Error())
 		}
 
-		// Log content modify // 记录内容变更日志
-		if s.syncLogService != nil {
-			s.syncLogService.Log(uid, vaultID, domain.SyncLogTypeNote, domain.SyncLogActionModify, "content,mtime", updated.Path, updated.PathHash, s.clientType, s.clientName, s.clientVer, updated.Size)
-		}
-
-		if s.folderService != nil {
-			go s.folderService.SyncResourceFID(context.Background(), uid, vaultID, []int64{updated.ID}, nil)
-		}
-		go s.CountSizeSum(context.Background(), vaultID, uid)
-		go s.UpdateNoteLinks(context.Background(), updated.ID, params.Content, vaultID, uid)
-		NoteHistoryDelayPush(updated.ID, uid)
-
-		if s.backupService != nil {
-			go s.backupService.NotifyUpdated(uid)
-		}
-		if s.gitSyncService != nil {
-			go s.gitSyncService.NotifyUpdated(uid, vaultID)
-		}
+		s.afterNoteWrite(uid, updated, params.Content)
 
 		return isNew, s.domainToDTO(updated), nil
 	}
@@ -519,23 +502,7 @@ func (s *noteService) modifyOrCreateLocked(ctx context.Context, uid, vaultID int
 		return false, nil, code.ErrorDBQuery.WithDetails(err.Error())
 	}
 
-	// Log create // 记录新建日志
-	if s.syncLogService != nil {
-		s.syncLogService.Log(uid, vaultID, domain.SyncLogTypeNote, domain.SyncLogActionCreate, "", created.Path, created.PathHash, s.clientType, s.clientName, s.clientVer, created.Size)
-	}
-
-	if s.folderService != nil {
-		go s.folderService.SyncResourceFID(context.Background(), uid, vaultID, []int64{created.ID}, nil)
-	}
-	go s.CountSizeSum(context.Background(), vaultID, uid)
-	go s.UpdateNoteLinks(context.Background(), created.ID, params.Content, vaultID, uid)
-	NoteHistoryDelayPush(created.ID, uid)
-	if s.backupService != nil {
-		go s.backupService.NotifyUpdated(uid)
-	}
-	if s.gitSyncService != nil {
-		go s.gitSyncService.NotifyUpdated(uid, vaultID)
-	}
+	s.afterNoteWrite(uid, created, params.Content)
 
 	return isNew, s.domainToDTO(created), nil
 }

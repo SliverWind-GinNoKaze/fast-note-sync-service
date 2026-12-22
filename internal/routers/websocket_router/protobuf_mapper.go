@@ -73,7 +73,7 @@ func ExtractMsgMeta(useProtobuf bool, action string, data []byte) (vault, path, 
 			return "", "", "", "", "", "", err
 		}
 		return pbMsg.Vault, "", "", "", "", pbMsg.Context, nil
-	case NoteReceiveModify:
+	case NoteReceiveModify, NoteReceiveCommit:
 		var pbMsg v1.NoteModifyOrCreateRequest
 		if err = proto.Unmarshal(data, &pbMsg); err != nil {
 			return "", "", "", "", "", "", err
@@ -252,7 +252,7 @@ func ExtractClientOpID(useProtobuf bool, action string, data []byte) string {
 		return meta.ClientOpID
 	}
 	switch action {
-	case NoteReceiveModify:
+	case NoteReceiveModify, NoteReceiveCommit:
 		var pbMsg v1.NoteModifyOrCreateRequest
 		if err := proto.Unmarshal(data, &pbMsg); err == nil {
 			return pbMsg.GetClientOpId()
@@ -380,7 +380,7 @@ func DeReceiveProtobufToDTO(action WebSocketReceiveAction, data []byte, obj any)
 		}
 		return false, fmt.Errorf("unexpected target type %T for action %s", obj, action)
 	// "NoteModify"
-	case NoteReceiveModify:
+	case NoteReceiveModify, NoteReceiveCommit:
 		var pbMsg v1.NoteModifyOrCreateRequest
 		if err := proto.Unmarshal(data, &pbMsg); err != nil {
 			return false, err
@@ -854,7 +854,7 @@ func encodeErrorMetadata(action WebSocketSendAction, data map[string]string) ([]
 	}
 	if onlyPathOrOpID && (path != "" || clientOpID != "") {
 		switch action {
-		case NoteModifyAck:
+		case NoteModifyAck, NoteCommitAck:
 			return proto.Marshal(&v1.NoteModifyAckMessage{Path: path, ClientOpId: clientOpID})
 		case NoteDeleteAck:
 			return proto.Marshal(&v1.NoteDeleteAckMessage{Path: path, ClientOpId: clientOpID})
@@ -1149,7 +1149,7 @@ func enSendDataPayload(action WebSocketSendAction, data any) ([]byte, error) {
 			return proto.Marshal(pbMsg)
 		}
 		return nil, payloadTypeMismatchErr(action, data)
-	case NoteModifyAck:
+	case NoteModifyAck, NoteCommitAck:
 		src, ok := asValueOrPtr[dto.NoteModifyAckMessage](data)
 		if !ok {
 			return nil, payloadTypeMismatchErr(action, data)

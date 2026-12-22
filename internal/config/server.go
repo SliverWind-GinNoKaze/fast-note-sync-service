@@ -3,6 +3,8 @@ package config
 // ServerConfig server configuration
 // ServerConfig 服务器配置
 type ServerConfig struct {
+	// RequireNoteCommit rejects legacy WS NoteModify requests on isolated next servers.
+	RequireNoteCommit bool `yaml:"require-note-commit"`
 	// RunMode run mode
 	// RunMode 运行模式
 	RunMode string `yaml:"run-mode" default:"release"`

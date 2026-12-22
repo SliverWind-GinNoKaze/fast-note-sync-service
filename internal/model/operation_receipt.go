@@ -1,0 +1,14 @@
+package model
+
+// OperationReceipt stores a committed ACK in the resource's own database.
+// No client content or raw operation IDs are stored.
+type OperationReceipt struct {
+	OperationKey string `gorm:"primaryKey;size:64"`
+	Fingerprint  string `gorm:"size:64;not null"`
+	VaultID      int64  `gorm:"index;not null"`
+	ResourceID   int64  `gorm:"not null"`
+	Version      int64  `gorm:"not null"`
+	LastTime     int64  `gorm:"not null"`
+}
+
+func (OperationReceipt) TableName() string { return "operation_receipt" }

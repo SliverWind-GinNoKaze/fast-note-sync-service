@@ -2,6 +2,9 @@ server:
   # 运行模式: release | debug
   # Running mode: release | debug
   run-mode: release
+  # 仅隔离升级实例启用。启用后 WS 笔记正文写入必须使用 NoteCommit。
+  # Isolated next servers only. Rejects legacy WS NoteModify when enabled.
+  require-note-commit: false
   # HTTP 端口 (默认 :9000)。格式为 :port 或 IP:port
   # HTTP Port (default :9000). Format: :port or IP:port
   http-port: ":9000"

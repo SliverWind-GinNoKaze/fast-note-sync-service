@@ -41,7 +41,7 @@ func NewMessageInterceptor(appContainer *app.App) func(*pkgapp.WebsocketClient, 
 // and must therefore pass strict fail-closed vault access validation when the token is vault-restricted.
 func isVaultScopedAction(msgType string) bool {
 	switch msgType {
-	case NoteReceiveSync, NoteReceiveModify, NoteReceiveDelete, NoteReceiveRename, NoteReceiveRePush, NoteReceiveCheck, NoteSyncPageAck,
+	case NoteReceiveSync, NoteReceiveModify, NoteReceiveCommit, NoteReceiveDelete, NoteReceiveRename, NoteReceiveRePush, NoteReceiveCheck, NoteSyncPageAck,
 		FolderReceiveSync, FolderReceiveModify, FolderReceiveDelete, FolderReceiveRename, FolderSyncPageAck,
 		FileReceiveSync, FileReceiveUploadCheck, FileReceiveDelete, FileReceiveRename, FileReceiveChunkDownload, FileReceiveRePush, FileSyncPageAck,
 		SettingReceiveSync, SettingReceiveModify, SettingReceiveDelete, SettingReceiveCheck, SettingReceiveClear, SettingReceiveRePush, SettingSyncPageAck:
@@ -54,6 +54,8 @@ func isVaultScopedAction(msgType string) bool {
 // resolveAckAction 按 msg.Type 查表映射准确的 Ack 动作名。
 func resolveAckAction(msgType string) string {
 	switch msgType {
+	case NoteReceiveCommit:
+		return NoteCommitAck
 	case NoteReceiveModify:
 		return string(NoteModifyAck)
 	case NoteReceiveDelete:
@@ -98,7 +100,11 @@ func checkAuth(c *pkgapp.WebsocketClient, msg *pkgapp.WebSocketMessage, logger i
 		if clientOpID := ExtractClientOpID(c.UseProtobuf(), msg.Type, msg.Data); clientOpID != "" {
 			resp = resp.WithClientOpID(clientOpID)
 		}
-		c.ToResponse(resp)
+		if msg.Type == NoteReceiveCommit {
+			c.ToResponse(resp, NoteCommitAck)
+		} else {
+			c.ToResponse(resp)
+		}
 		return false
 	}
 	return true
@@ -179,7 +185,7 @@ func resolveRBACFunction(msgType string) string {
 	switch msgType {
 	case NoteReceiveSync, NoteReceiveCheck, NoteReceiveRePush, NoteSyncPageAck, FolderReceiveSync, FolderSyncPageAck:
 		return "note_r"
-	case NoteReceiveModify, NoteReceiveDelete, NoteReceiveRename, FolderReceiveModify, FolderReceiveDelete, FolderReceiveRename:
+	case NoteReceiveModify, NoteReceiveCommit, NoteReceiveDelete, NoteReceiveRename, FolderReceiveModify, FolderReceiveDelete, FolderReceiveRename:
 		return "note_w"
 	case FileReceiveChunkDownload, FileReceiveRePush, FileReceiveSync, FileSyncPageAck:
 		return "file_r"
@@ -218,7 +224,7 @@ func handlePermissionDenied(appContainer *app.App, c *pkgapp.WebsocketClient, ms
 	}
 	c.ToResponse(resp, resolveAckAction(msg.Type))
 
-	if !strings.HasSuffix(function, "_w") {
+	if msg.Type == NoteReceiveCommit || !strings.HasSuffix(function, "_w") {
 		return false
 	}
 

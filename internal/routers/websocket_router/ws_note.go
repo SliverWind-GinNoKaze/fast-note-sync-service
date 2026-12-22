@@ -77,6 +77,10 @@ func (h *NoteWSHandler) NoteModify(c *pkgapp.WebsocketClient, msg *pkgapp.WebSoc
 		h.respondErrorWithData(c, code.ErrorInvalidParams.WithDetails(errs.ErrorsToString()), errs, errs.MapsToString(), "websocket_router.note.NoteModify.BindAndValid", msg)
 		return
 	}
+	if cfg := h.App.Config(); cfg != nil && cfg.Server.RequireNoteCommit {
+		c.ToResponse(code.ErrorInvalidParams.WithDetails("NOTE_COMMIT_REQUIRED").WithVault(params.Vault).WithContext(params.Context).WithPath(params.Path).WithClientOpID(params.ClientOpID), NoteModifyAck)
+		return
+	}
 	params.Path, params.PathHash = normalizePathAndHash(params.Path, params.PathHash)
 	if params.PathHash == "" {
 		c.ToResponse(code.ErrorInvalidParams.WithDetails("pathHash is required").WithVault(params.Vault).WithContext(params.Context).WithClientOpID(params.ClientOpID), msg.Type)

@@ -25,6 +25,7 @@ func initWebSocketRoutes(wss *pkgapp.WebsocketServer, appContainer *app.App) {
 
 	// Note
 	wss.Use(websocket_router.NoteReceiveModify, noteWSHandler.NoteModify)
+	wss.Use(websocket_router.NoteReceiveCommit, noteWSHandler.NoteCommit)
 	wss.Use(websocket_router.NoteReceiveDelete, noteWSHandler.NoteDelete)
 	wss.Use(websocket_router.NoteReceiveRename, noteWSHandler.NoteRename)
 	wss.Use(websocket_router.NoteReceiveRePush, noteWSHandler.NoteRePush)
