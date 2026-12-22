@@ -16,6 +16,7 @@ import (
 // available until COMMIT. A failed COMMIT must restore the previous bytes.
 type resourceWrite struct {
 	path, backup string
+	recovery     *resourceRecovery
 }
 
 func (d *Dao) writeResource(db *gorm.DB, write func(*gorm.DB, *resourceWrite) error) (err error) {
@@ -93,6 +94,9 @@ func linkOrCopy(src, dst string) (string, error) {
 }
 
 func (w *resourceWrite) replace(path string, install func() error) error {
+	if w.recovery != nil {
+		return w.recovery.replace(path, install)
+	}
 	backup, err := linkOrCopy(path, path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err

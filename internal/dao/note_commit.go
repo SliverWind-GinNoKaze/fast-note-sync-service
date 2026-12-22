@@ -2,13 +2,9 @@ package dao
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
-	"fmt"
-	"io"
 	"os"
 	"path/filepath"
-	"sync"
 
 	"github.com/haierkeys/fast-note-sync-service/internal/domain"
 	"github.com/haierkeys/fast-note-sync-service/internal/model"
@@ -24,67 +20,14 @@ func (r *noteRepository) installNote(tx *gorm.DB, w *resourceWrite, uid int64, m
 	return w.saveText(r.dao, r.dao.GetNoteFolderPath(uid, m.ID), body)
 }
 
-// Length-prefix every variable field. Context and transport may change on retry.
-func noteReceipt(uid int64, opID, expected string, n domain.Note) model.OperationReceipt {
-	key := sha256.Sum256([]byte(fmt.Sprintf("%d:%d:%s", uid, n.VaultID, opID)))
-	h := sha256.New()
-	fmt.Fprintf(h, "NoteCommit/1:%d:%d:", n.Ctime, n.Mtime)
-	for _, s := range []string{n.Path, expected, n.Content} {
-		fmt.Fprintf(h, "%d:", len(s))
-		for len(s) > 0 {
-			size := min(len(s), 32<<10)
-			_, _ = io.WriteString(h, s[:size])
-			s = s[size:]
-		}
-	}
-	return model.OperationReceipt{OperationKey: fmt.Sprintf("%x", key), Fingerprint: fmt.Sprintf("%x", h.Sum(nil)), VaultID: n.VaultID}
-}
-
-// Lazily migrate only databases that receive strict commands. Avoid modifying
-// a legacy database just because the next binary was started.
-func (d *Dao) ensureReceiptSchema(key string, db *gorm.DB) error {
-	cacheKey := key + "#operation_receipt_v1"
-	type migration struct {
-		once sync.Once
-		err  error
-	}
-	entry, _ := d.onceKeys.LoadOrStore(cacheKey, &migration{})
-	m := entry.(*migration)
-	m.once.Do(func() {
-		cfg := d.resolveConfig(key)
-		if cfg.AutoMigrate == nil || *cfg.AutoMigrate {
-			m.err = db.AutoMigrate(&model.OperationReceipt{})
-		}
-	})
-	if m.err != nil {
-		d.onceKeys.CompareAndDelete(cacheKey, m)
-	}
-	return m.err
-}
-
 func (r *noteRepository) CommitNote(ctx context.Context, uid int64, opID, expected string, n domain.Note) (*domain.Note, bool, error) {
-	receipt := noteReceipt(uid, opID, expected, n)
+	receipt := operationReceipt(uid, n.VaultID, opID, "NoteCommit/1", n.Ctime, n.Mtime, n.Path, expected, n.Content)
 	var replay bool
 	err := r.dao.ExecuteWrite(ctx, uid, r, func(db *gorm.DB) error {
 		r.note(uid)
-		if err := r.dao.ensureReceiptSchema(r.GetKey(uid), db); err != nil {
-			return err
-		}
 		var m *model.Note
-		err := r.dao.writeResource(db, func(tx *gorm.DB, w *resourceWrite) error {
-			var prior model.OperationReceipt
-			lookup := tx.Where("operation_key = ?", receipt.OperationKey).Limit(1).Find(&prior)
-			if lookup.Error != nil {
-				return lookup.Error
-			}
-			if lookup.RowsAffected != 0 {
-				if prior.Fingerprint != receipt.Fingerprint {
-					return domain.ErrOperationReused
-				}
-				n.ID, n.Version, n.UpdatedTimestamp = prior.ResourceID, prior.Version, prior.LastTime
-				replay = true
-				return nil
-			}
+		var err error
+		replay, err = r.dao.commitOperation(db, r.GetKey(uid), &receipt, func(tx *gorm.DB, w *resourceWrite) error {
 			var rows []model.Note
 			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("vault_id = ? AND (path_hash = ? OR path = ?)", n.VaultID, n.PathHash, n.Path).Limit(2).Find(&rows).Error; err != nil {
 				return err
@@ -129,7 +72,7 @@ func (r *noteRepository) CommitNote(ctx context.Context, uid int64, opID, expect
 			}
 			n.ID = m.ID
 			receipt.ResourceID, receipt.Version, receipt.LastTime = m.ID, m.Version, m.UpdatedTimestamp
-			return tx.Create(&receipt).Error
+			return nil
 		})
 		if err == nil && !replay {
 			r.upsertFTS(m, n.Content, uid)
@@ -138,6 +81,9 @@ func (r *noteRepository) CommitNote(ctx context.Context, uid int64, opID, expect
 	})
 	if err != nil {
 		return nil, false, err
+	}
+	if replay {
+		n.ID, n.Version, n.UpdatedTimestamp = receipt.ResourceID, receipt.Version, receipt.LastTime
 	}
 	return &n, replay, nil
 }

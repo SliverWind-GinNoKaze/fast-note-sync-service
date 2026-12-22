@@ -435,6 +435,15 @@ func (d *Dao) openDB(key string) *gorm.DB {
 		return nil
 	}
 
+	// Resolve interrupted strict file replacements before exposing this tenant.
+	if err := recoverResources(dbNew, key); err != nil {
+		d.Logger().Error("resource recovery failed", zap.String("key", key), zap.Error(err))
+		if pool, poolErr := dbNew.DB(); poolErr == nil {
+			_ = pool.Close()
+		}
+		return nil
+	}
+
 	// Use write lock for storage
 	// 使用写锁存储
 	d.mu.Lock()
