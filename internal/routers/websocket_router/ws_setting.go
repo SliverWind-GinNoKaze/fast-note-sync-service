@@ -250,9 +250,13 @@ func (h *SettingWSHandler) SettingSync(c *pkgapp.WebsocketClient, msg *pkgapp.We
 
 	// 分批协议快速路径：totalBatches <= 1 时直接执行，无需缓存归集
 	// Fast path: totalBatches <= 1 means single batch, skip cache accumulation
-	if params.TotalBatches > 1 {
+	entry, created, ok := beginSyncBatch(c, params.Context, "setting",
+		syncBatchScope{vault: params.Vault, lastTime: params.LastTime, cover: params.Cover}, params.BatchIndex, params.TotalBatches)
+	if !ok {
+		return
+	}
+	if entry != nil {
 		uid := c.User.UID
-		entry, created := syncBatchGetOrCreate(uid, params.Context, "setting", params.TotalBatches)
 		if created {
 			h.App.Logger().Debug("websocket_router.setting.SettingSync: created new batch cache entry",
 				zap.String(logger.FieldTraceID, c.TraceID),
@@ -651,7 +655,7 @@ func (h *SettingWSHandler) SettingSyncPageAck(c *pkgapp.WebsocketClient, msg *pk
 		return
 	}
 
-	entry, ok := syncDownloadGet(c.User.UID, params.Context, "setting")
+	entry, ok := syncDownloadGet(c.User.UID, params.Context, "setting", params.Vault)
 	if !ok {
 		h.App.Logger().Warn("SettingSyncPageAck: sync download entry not found, sending empty SettingSyncEnd",
 			zap.String(logger.FieldTraceID, c.TraceID),

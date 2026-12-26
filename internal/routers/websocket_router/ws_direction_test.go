@@ -81,7 +81,7 @@ func TestDirectionalRound(t *testing.T) {
 			files.On("ListByLastTime", mock.Anything, uid, mock.Anything).Return([]*dto.FileDTO{{Path: "remote", PathHash: hash("remote")}}, nil)
 			folders.On("ListByUpdatedTimestamp", mock.Anything, uid, "v", int64(0)).Return([]*dto.FolderDTO{{Path: "remote", PathHash: hash("remote")}}, nil)
 			for _, kind := range []string{"note", "file", "folder"} {
-				t.Cleanup(func() { syncDownloadDelete(uid, direction, kind); syncBatchDelete(uid, direction, kind) })
+				t.Cleanup(func() { syncDownloadDelete(uid, direction, kind, "v"); syncBatchDelete(uid, direction, kind) })
 			}
 			handler := NewNoteWSHandler(a)
 			for i := 1; i >= 0; i-- {
@@ -106,7 +106,7 @@ func TestDirectionalRound(t *testing.T) {
 			NewFileWSHandler(a).doFileSync(h.ServerConn, f)
 			NewFolderWSHandler(a).doFolderSync(h.ServerConn, g)
 			for kind, want := range map[string]string{"note": NoteSyncModify, "file": FileSyncUpdate, "folder": FolderSyncModify} {
-				e, found := syncDownloadGet(uid, direction, kind)
+				e, found := syncDownloadGet(uid, direction, kind, "v")
 				if direction == syncPush {
 					if kind != "note" {
 						require.False(t, found)
@@ -148,7 +148,7 @@ func TestMirrorSourceWins(t *testing.T) {
 			files.On("ListByLastTime", mock.Anything, uid, mock.Anything).Return([]*dto.FileDTO{{Path: "remote", PathHash: hash("remote")}}, nil)
 			folders.On("ListByUpdatedTimestamp", mock.Anything, uid, "v", int64(0)).Return([]*dto.FolderDTO{{Path: "remote", PathHash: hash("remote")}}, nil)
 			for _, kind := range []string{"note", "file", "folder"} {
-				t.Cleanup(func() { syncDownloadDelete(uid, ctx, kind); syncBatchDelete(uid, ctx, kind) })
+				t.Cleanup(func() { syncDownloadDelete(uid, ctx, kind, "v"); syncBatchDelete(uid, ctx, kind) })
 			}
 			handler := NewNoteWSHandler(a)
 			for i := 1; i >= 0; i-- {
@@ -176,7 +176,7 @@ func TestMirrorSourceWins(t *testing.T) {
 			NewFileWSHandler(a).doFileSync(h.ServerConn, f)
 			NewFolderWSHandler(a).doFolderSync(h.ServerConn, g)
 			for kind, want := range map[string]string{"note": NoteSyncModify, "file": FileSyncUpdate, "folder": FolderSyncModify} {
-				e, found := syncDownloadGet(uid, ctx, kind)
+				e, found := syncDownloadGet(uid, ctx, kind, "v")
 				if direction == syncPush {
 					if kind != "note" {
 						require.False(t, found)

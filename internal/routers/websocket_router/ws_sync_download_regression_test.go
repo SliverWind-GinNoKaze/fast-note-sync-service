@@ -36,7 +36,7 @@ func TestDownloadSync_FirstPullRetransmit_NoDeadlock(t *testing.T) {
 			ctx := fmt.Sprintf("ctx-retransmit-w%d", window)
 			entry := newTestDownloadEntry(ctx, 5, window)
 			syncDownloadStore(77, ctx, "note", entry)
-			t.Cleanup(func() { syncDownloadDelete(77, ctx, "note") })
+			t.Cleanup(func() { syncDownloadDelete(77, ctx, "note", "test-vault") })
 
 			// First pull (-1)
 			handlePageAck(nil, entry, -1, "note", zap.NewNop(), "trace-1")
@@ -94,7 +94,7 @@ func TestDownloadSync_StoreBeforeEnd_And_MissingEntryTerminalPage(t *testing.T) 
 	c := h.ServerConn
 
 	syncCtx := "ctx-store-before-end"
-	t.Cleanup(func() { syncDownloadDelete(201, syncCtx, "note") })
+	t.Cleanup(func() { syncDownloadDelete(201, syncCtx, "note", "v1") })
 
 	// Run doNoteSync; the very instant NoteSyncEnd arrives on the client socket, the cache entry MUST already exist!
 	noteHandler.doNoteSync(c, &dto.NoteSyncRequest{
@@ -105,7 +105,7 @@ func TestDownloadSync_StoreBeforeEnd_And_MissingEntryTerminalPage(t *testing.T) 
 	endFrame := h.Capture.nextFrame(t, 2*time.Second)
 	require.Equal(t, string(NoteSyncEnd), endFrame.Action)
 
-	entry, ok := syncDownloadGet(201, syncCtx, "note")
+	entry, ok := syncDownloadGet(201, syncCtx, "note", "v1")
 	require.True(t, ok, "download cache entry MUST be stored before NoteSyncEnd is sent")
 	require.NotNil(t, entry.ConnDone, "entry MUST bind connection ConnDone channel")
 
@@ -252,15 +252,15 @@ func TestDownloadSync_ConnLifecycle_TTL_UIDIsolation_RaceFree(t *testing.T) {
 	e1 := newTestDownloadEntry(ctx, 5, 2)
 	e1.ConnDone = connDone
 	syncDownloadStore(1001, ctx, "note", e1)
-	t.Cleanup(func() { syncDownloadDelete(1001, ctx, "note") })
+	t.Cleanup(func() { syncDownloadDelete(1001, ctx, "note", "test-vault") })
 
 	e2 := newTestDownloadEntry(ctx, 3, 2)
 	syncDownloadStore(1002, ctx, "note", e2)
-	t.Cleanup(func() { syncDownloadDelete(1002, ctx, "note") })
+	t.Cleanup(func() { syncDownloadDelete(1002, ctx, "note", "test-vault") })
 
 	// UID isolation: UID 1001 and UID 1002 with identical context are completely separate entries
-	got1, ok1 := syncDownloadGet(1001, ctx, "note")
-	got2, ok2 := syncDownloadGet(1002, ctx, "note")
+	got1, ok1 := syncDownloadGet(1001, ctx, "note", "test-vault")
+	got2, ok2 := syncDownloadGet(1002, ctx, "note", "test-vault")
 	require.True(t, ok1 && ok2)
 	require.NotSame(t, got1, got2)
 
@@ -269,14 +269,14 @@ func TestDownloadSync_ConnLifecycle_TTL_UIDIsolation_RaceFree(t *testing.T) {
 	cleanupExpiredDownloadEntries(future)
 
 	// e1 has live ConnDone -> MUST survive even after 30 minutes and 23 hours!
-	_, alive1 := syncDownloadGet(1001, ctx, "note")
+	_, alive1 := syncDownloadGet(1001, ctx, "note", "test-vault")
 	require.True(t, alive1, "active entry with live ConnDone MUST NOT be evicted by 10m TTL")
 	cleanupExpiredDownloadEntries(time.Now().Add(23 * time.Hour))
-	_, alive1At23h := syncDownloadGet(1001, ctx, "note")
+	_, alive1At23h := syncDownloadGet(1001, ctx, "note", "test-vault")
 	require.True(t, alive1At23h, "active entry with live ConnDone MUST survive up to 24h max idle")
 
 	// e2 has nil ConnDone -> evicted after 10m TTL
-	_, alive2 := syncDownloadGet(1002, ctx, "note")
+	_, alive2 := syncDownloadGet(1002, ctx, "note", "test-vault")
 	require.False(t, alive2, "unbound entry past 10m TTL should be evicted")
 
 	// Hard cap: even with live ConnDone, an entry idle past 24h MUST be evicted (PR #490)
@@ -285,29 +285,29 @@ func TestDownloadSync_ConnLifecycle_TTL_UIDIsolation_RaceFree(t *testing.T) {
 	defer close(idleCapDone)
 	eIdleCap.ConnDone = idleCapDone
 	syncDownloadStore(1005, "ctx-24h-cap", "note", eIdleCap)
-	t.Cleanup(func() { syncDownloadDelete(1005, "ctx-24h-cap", "note") })
+	t.Cleanup(func() { syncDownloadDelete(1005, "ctx-24h-cap", "note", "test-vault") })
 	cleanupExpiredDownloadEntries(time.Now().Add(25 * time.Hour))
-	_, aliveAfter24h := syncDownloadGet(1005, "ctx-24h-cap", "note")
+	_, aliveAfter24h := syncDownloadGet(1005, "ctx-24h-cap", "note", "test-vault")
 	require.False(t, aliveAfter24h, "live-connection entry idle beyond 24h hard cap MUST be evicted")
 
 	// Close ConnDone -> e1 is now reclaimed on next cleanup sweep
 	close(connDone)
 	cleanupExpiredDownloadEntries(time.Now())
-	_, alive1AfterClose := syncDownloadGet(1001, ctx, "note")
+	_, alive1AfterClose := syncDownloadGet(1001, ctx, "note", "test-vault")
 	require.False(t, alive1AfterClose, "entry with closed ConnDone MUST be cleaned up")
 
 	// Completed tombstone retention (60s)
 	eTomb := newTestDownloadEntry("ctx-tomb", 1, 0)
 	eTomb.completedAt = time.Now()
 	syncDownloadStore(1003, "ctx-tomb", "note", eTomb)
-	t.Cleanup(func() { syncDownloadDelete(1003, "ctx-tomb", "note") })
+	t.Cleanup(func() { syncDownloadDelete(1003, "ctx-tomb", "note", "test-vault") })
 
 	cleanupExpiredDownloadEntries(time.Now().Add(30 * time.Second))
-	_, stillThere := syncDownloadGet(1003, "ctx-tomb", "note")
+	_, stillThere := syncDownloadGet(1003, "ctx-tomb", "note", "test-vault")
 	require.True(t, stillThere, "tombstone must be retained within 60s")
 
 	cleanupExpiredDownloadEntries(time.Now().Add(90 * time.Second))
-	_, gone := syncDownloadGet(1003, "ctx-tomb", "note")
+	_, gone := syncDownloadGet(1003, "ctx-tomb", "note", "test-vault")
 	require.False(t, gone, "tombstone must be evicted after 60s")
 
 	// Race stress: concurrent handlePageAck + cleanupExpiredDownloadEntries
@@ -326,7 +326,7 @@ func TestDownloadSync_ConnLifecycle_TTL_UIDIsolation_RaceFree(t *testing.T) {
 	raceDone := make(chan struct{})
 	eRace.ConnDone = raceDone
 	syncDownloadStore(1004, "ctx-race", "note", eRace)
-	t.Cleanup(func() { syncDownloadDelete(1004, "ctx-race", "note") })
+	t.Cleanup(func() { syncDownloadDelete(1004, "ctx-race", "note", "test-vault") })
 
 	var wg sync.WaitGroup
 	wg.Add(2)
