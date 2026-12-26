@@ -1319,7 +1319,7 @@ func (h *FileWSHandler) FileSyncPageAck(c *pkgapp.WebsocketClient, msg *pkgapp.W
 		return
 	}
 
-	entry, ok := syncDownloadGet(c.User.UID, params.Context, "file")
+	entry, ok := syncDownloadGet(c.User.UID, params.Context, "file", params.Vault)
 	if !ok {
 		h.App.Logger().Warn("FileSyncPageAck: sync download entry not found, sending terminal page",
 			zap.String(logger.FieldTraceID, c.TraceID),

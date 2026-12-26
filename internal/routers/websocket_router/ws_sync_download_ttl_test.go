@@ -37,15 +37,15 @@ func TestEvictExpiredSyncDownloads(t *testing.T) {
 	live := make(chan struct{})
 	closed := make(chan struct{})
 	close(closed)
-	syncDownloadCacheMap.Store(syncDownloadKey(1, "ttl-live", "file"), &syncDownloadEntry{UpdatedAt: now.Add(-20 * time.Minute), ConnDone: live})
-	syncDownloadCacheMap.Store(syncDownloadKey(1, "ttl-closed", "file"), &syncDownloadEntry{UpdatedAt: now.Add(-20 * time.Minute), ConnDone: closed})
-	defer syncDownloadCacheMap.Delete(syncDownloadKey(1, "ttl-live", "file"))
-	defer syncDownloadCacheMap.Delete(syncDownloadKey(1, "ttl-closed", "file"))
+	syncDownloadCacheMap.Store(syncDownloadKey(1, "ttl-live", "file", ""), &syncDownloadEntry{UpdatedAt: now.Add(-20 * time.Minute), ConnDone: live})
+	syncDownloadCacheMap.Store(syncDownloadKey(1, "ttl-closed", "file", ""), &syncDownloadEntry{UpdatedAt: now.Add(-20 * time.Minute), ConnDone: closed})
+	defer syncDownloadCacheMap.Delete(syncDownloadKey(1, "ttl-live", "file", ""))
+	defer syncDownloadCacheMap.Delete(syncDownloadKey(1, "ttl-closed", "file", ""))
 	cleanupExpiredDownloadEntries(now)
-	if _, ok := syncDownloadGet(1, "ttl-live", "file"); !ok {
+	if _, ok := syncDownloadGet(1, "ttl-live", "file", ""); !ok {
 		t.Fatal("live entry was evicted")
 	}
-	if _, ok := syncDownloadGet(1, "ttl-closed", "file"); ok {
+	if _, ok := syncDownloadGet(1, "ttl-closed", "file", ""); ok {
 		t.Fatal("closed entry was kept")
 	}
 }
