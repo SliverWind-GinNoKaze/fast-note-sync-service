@@ -20,7 +20,7 @@ env:
 
 jobs:
   check-version:
-    if: github.actor == 'haierkeys'
+    if: github.actor == github.repository_owner
     runs-on: ubuntu-latest
     outputs:
       should_release: ${{ steps.check.outputs.should_release }}
@@ -80,7 +80,7 @@ jobs:
 
   prepare-message:
     needs: check-version
-    if: needs.check-version.outputs.should_release == 'true' && github.actor == 'haierkeys'
+    if: needs.check-version.outputs.should_release == 'true' && github.actor == github.repository_owner
     runs-on: ubuntu-latest
     outputs:
       commit_msg: ${{ steps.trans.outputs.commit_msg }}
@@ -113,7 +113,7 @@ jobs:
 
   create-release:
     needs: [check-version, prepare-message]
-    if: needs.check-version.outputs.should_release == 'true' && github.actor == 'haierkeys'
+    if: needs.check-version.outputs.should_release == 'true' && github.actor == github.repository_owner
     name: Create Release
     runs-on: ubuntu-latest
     outputs:
@@ -122,9 +122,8 @@ jobs:
       - name: Create Release
         id: create_release
         uses: softprops/action-gh-release@v3
-        env:
-          token: ${{ secrets.RELEASE_PAT }}
         with:
+          token: ${{ secrets.RELEASE_PAT || secrets.GITHUB_TOKEN }}
           tag_name: ${{ needs.check-version.outputs.release_tag }}
           name: ${{ needs.check-version.outputs.release_tag }}
           draft: false
@@ -136,7 +135,7 @@ jobs:
 
   build-binaries:
     needs: [check-version, prepare-message, create-release]
-    if: needs.check-version.outputs.should_release == 'true' && github.actor == 'haierkeys'
+    if: needs.check-version.outputs.should_release == 'true' && github.actor == github.repository_owner
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -159,7 +158,7 @@ jobs:
       - name: Go Build Multi-platform
         env:
           COMMIT_MSG: ${{ needs.prepare-message.outputs.commit_msg }}
-        run: make gox-all
+        run: make gox-all GitTag="${{ needs.check-version.outputs.release_tag }}"
 
       - name: Create Changelog
         env:
@@ -211,9 +210,12 @@ jobs:
             ./build/changelog.txt
 
   push-docker:
-    needs: [check-version, build-binaries,create-release]
-    if: needs.check-version.outputs.should_release == 'true' && github.actor == 'haierkeys'
+    needs: [check-version, build-binaries, create-release]
+    if: needs.check-version.outputs.should_release == 'true' && github.actor == github.repository_owner
     runs-on: ubuntu-latest
+    env:
+      HAS_DOCKERHUB: ${{ secrets.DOCKERHUB_TOKEN != '' }}
+      HAS_CNB_DOCKER: ${{ secrets.CNB_TOKEN != '' && secrets.CNB_USERNAME != '' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -235,8 +237,10 @@ jobs:
           # NAME is already set globally
           # Use the tag from check-version
           TAG_VERSION=${{ needs.check-version.outputs.release_tag }}
+          OWNER_LOWER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
           echo "TAG_VERSION=${TAG_VERSION}" >> ${GITHUB_ENV}
           echo "IMAGE_TAG=${TAG_VERSION}" >> ${GITHUB_ENV}
+          echo "OWNER_LOWER=${OWNER_LOWER}" >> ${GITHUB_ENV}
           echo "BUILD_DATE=$(date -u +'%Y-%m-%dT%H:%M:%SZ')" >> ${GITHUB_ENV}
           echo "GIT_COMMIT=$(git rev-parse --short HEAD)" >> ${GITHUB_ENV}
 
@@ -251,7 +255,7 @@ jobs:
         uses: elgohr/Publish-Docker-Github-Action@v5
         with:
           dockerfile: docker/Dockerfile
-          name: ${{ github.actor }}/${{ env.NAME }}
+          name: ${{ env.OWNER_LOWER }}/${{ env.NAME }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
           platforms: linux/amd64,linux/arm64,linux/arm/v7
@@ -264,11 +268,12 @@ jobs:
             GIT_COMMIT=${{ env.GIT_COMMIT }}
 
       - name: Docker Build & Publish to DockerHub
+        if: env.HAS_DOCKERHUB == 'true'
         uses: elgohr/Publish-Docker-Github-Action@v5
         with:
           dockerfile: docker/Dockerfile
-          name: ${{ github.actor }}/${{ env.NAME }}
-          username: ${{ github.actor }}
+          name: ${{ secrets.DOCKERHUB_USERNAME || env.OWNER_LOWER }}/${{ env.NAME }}
+          username: ${{ secrets.DOCKERHUB_USERNAME || env.OWNER_LOWER }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
           platforms: linux/amd64,linux/arm64,linux/arm/v7
           snapshot: false
@@ -279,10 +284,11 @@ jobs:
             GIT_COMMIT=${{ env.GIT_COMMIT }}
 
       - name: Docker Build & Publish to CNB
+        if: env.HAS_CNB_DOCKER == 'true'
         uses: elgohr/Publish-Docker-Github-Action@v5
         with:
           dockerfile: docker/Dockerfile
-          name: haierkeys/${{ env.NAME }}
+          name: ${{ vars.CNB_REPO || format('{0}/{1}', env.OWNER_LOWER, env.NAME) }}
           username: ${{ secrets.CNB_USERNAME }}
           password: ${{ secrets.CNB_TOKEN }}
           platforms: linux/amd64,linux/arm64,linux/arm/v7
@@ -296,7 +302,7 @@ jobs:
 
   push-release-files:
     needs: [create-release, build-binaries, check-version]
-    if: needs.check-version.outputs.should_release == 'true'
+    if: needs.check-version.outputs.should_release == 'true' && github.actor == github.repository_owner
     runs-on: ubuntu-latest
     steps:
       - name: Download Release Archives
@@ -308,24 +314,28 @@ jobs:
       - name: Upload Archives to GitHub Release
         uses: softprops/action-gh-release@v3
         with:
+          token: ${{ secrets.RELEASE_PAT || secrets.GITHUB_TOKEN }}
           tag_name: ${{ needs.check-version.outputs.release_tag }}
           files: ./archives/*
 
   push-cnb-release:
     needs: [check-version, prepare-message, build-binaries, create-release]
-    if: needs.check-version.outputs.should_release == 'true'
+    if: needs.check-version.outputs.should_release == 'true' && github.actor == github.repository_owner
     name: Push CNB Release
     runs-on: ubuntu-latest
     env:
-      CNB_REPO: haierkeys/fast-note-sync-service
+      HAS_CNB: ${{ secrets.CNB_TOKEN != '' }}
+      CNB_REPO: ${{ vars.CNB_REPO || github.repository }}
     steps:
       - name: Checkout
+        if: env.HAS_CNB == 'true'
         uses: actions/checkout@v6
         with:
           ref: ${{ github.ref }}
           fetch-depth: 0
 
       - name: Push Tag to CNB
+        if: env.HAS_CNB == 'true'
         env:
           CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
           RELEASE_TAG: ${{ needs.check-version.outputs.release_tag }}
@@ -337,12 +347,14 @@ jobs:
           git push cnb "${RELEASE_TAG}" --force
 
       - name: Download Release Archives
+        if: env.HAS_CNB == 'true'
         uses: actions/download-artifact@v4
         with:
           name: release_archives
           path: ./archives/
 
       - name: Create CNB Release and Upload Assets
+        if: env.HAS_CNB == 'true'
         env:
           CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
           RELEASE_TAG: ${{ needs.check-version.outputs.release_tag }}
@@ -461,7 +473,7 @@ jobs:
 
   trigger-fnos-build:
     needs: [check-version, push-release-files, push-cnb-release]
-    if: needs.check-version.outputs.should_release == 'true' && github.actor == 'haierkeys' && always() && !cancelled()
+    if: needs.check-version.outputs.should_release == 'true' && github.actor == github.repository_owner && always() && !cancelled()
     runs-on: ubuntu-latest
     steps:
       - name: Trigger fnOS fpk build
