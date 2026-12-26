@@ -1336,7 +1336,7 @@ func (h *NoteWSHandler) NoteSyncPageAck(c *pkgapp.WebsocketClient, msg *pkgapp.W
 		return
 	}
 
-	entry, ok := syncDownloadGet(c.User.UID, params.Context, "note")
+	entry, ok := syncDownloadGet(c.User.UID, params.Context, "note", params.Vault)
 	if !ok {
 		h.App.Logger().Warn("NoteSyncPageAck: sync download entry not found, sending empty NoteSyncEnd",
 			zap.String(logger.FieldTraceID, c.TraceID),

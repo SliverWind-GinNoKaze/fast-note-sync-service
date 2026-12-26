@@ -114,7 +114,7 @@ func simulateDownloadDelivery(t *testing.T, numPages, window int, seed int64) []
 	ctx := fmt.Sprintf("ctx-download-%s-w%d-seed%d", t.Name(), window, seed)
 	entry := newTestDownloadEntry(ctx, numPages, window)
 	syncDownloadStore(1, ctx, "note", entry)
-	t.Cleanup(func() { syncDownloadDelete(1, ctx, "note") })
+	t.Cleanup(func() { syncDownloadDelete(1, ctx, "note", "test-vault") })
 	log := zap.NewNop()
 
 	handlePageAck(nil, entry, -1, "note", log, "t") // first pull
@@ -123,7 +123,7 @@ func simulateDownloadDelivery(t *testing.T, numPages, window int, seed int64) []
 	rng := rand.New(rand.NewSource(seed))
 
 	for i := 0; i < numPages*4; i++ { // generous iteration cap, real loop converges in <=numPages
-		e, ok := syncDownloadGet(1, ctx, "note")
+		e, ok := syncDownloadGet(1, ctx, "note", "test-vault")
 		if !ok || e.isCompleted() {
 			return sentLog // isLast delivered, entry completed: round finished
 		}

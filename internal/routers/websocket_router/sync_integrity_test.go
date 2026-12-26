@@ -35,7 +35,7 @@ func TestSyncRejectsIncompleteInventoryAndPages(t *testing.T) {
 				rows = []*dto.NoteDTO{{ID: 1, Path: "example.md", PathHash: util.EncodeHash32("example.md"), ContentHash: util.EncodeHash32("old"), UpdatedTimestamp: 200}}
 			}
 			n.On("ListByLastTime", mock.Anything, uid, mock.Anything).Return(rows, nil)
-			defer syncDownloadDelete(uid, scenario, "note")
+			defer syncDownloadDelete(uid, scenario, "note", "v")
 			NewNoteWSHandler(a).doNoteSync(h.ServerConn, p)
 			frame := h.Capture.nextFrame(t, time.Second)
 			t.Log(string(frame.Raw))
@@ -47,7 +47,7 @@ func TestSyncRejectsIncompleteInventoryAndPages(t *testing.T) {
 				require.Equal(t, scenario, frame.Res.Context)
 				return
 			}
-			e, found := syncDownloadGet(uid, scenario, "note")
+			e, found := syncDownloadGet(uid, scenario, "note", "v")
 			require.True(t, found)
 			e.FillContent = func(context.Context, int64) (string, error) {
 				if scenario == "read-error" {

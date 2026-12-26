@@ -3,7 +3,6 @@ package websocket_router
 import (
 	"context"
 	"errors"
-	"fmt"
 	"sync"
 	"time"
 
@@ -17,7 +16,7 @@ import (
 )
 
 // syncDownloadEntry 单个类型的分页下载缓存条目
-// key 格式："{uid}_{context}_{type}"，例如 "1_uuid-xxx_note"、"1_uuid-xxx_file"
+// 下载队列按用户、仓库、上下文和资源类型隔离。
 type syncDownloadEntry struct {
 	mu           sync.Mutex            // 互斥锁保护并发读取与翻页
 	UID          int64                 // 用户 ID，用于多用户缓存隔离
@@ -122,39 +121,46 @@ func cleanupExpiredDownloadEntries(now time.Time) {
 	syncDownloadCacheMap.Range(func(k, v interface{}) bool {
 		entry := v.(*syncDownloadEntry)
 		entry.mu.Lock()
+		defer entry.mu.Unlock()
 		completedAt := entry.completedAt
 		updatedAt := entry.UpdatedAt
 		connDone := entry.ConnDone
 		connClosed := entry.isConnClosed()
-		entry.mu.Unlock()
 
 		if !completedAt.IsZero() {
 			if now.Sub(completedAt) > syncDownloadCompletedTTL || (connDone != nil && connClosed) {
-				syncDownloadCacheMap.Delete(k)
+				syncDownloadCacheMap.CompareAndDelete(k, entry)
 			}
 			return true
 		}
 
 		if connDone != nil {
 			if connClosed || now.Sub(updatedAt) > syncDownloadCacheMaxIdle {
-				syncDownloadCacheMap.Delete(k)
+				syncDownloadCacheMap.CompareAndDelete(k, entry)
 			}
 			return true
 		}
 
 		if now.Sub(updatedAt) > syncDownloadCacheTTL {
-			syncDownloadCacheMap.Delete(k)
+			syncDownloadCacheMap.CompareAndDelete(k, entry)
 		}
 		return true
 	})
 }
 
-func syncDownloadKey(uid int64, context, typeName string) string {
-	return fmt.Sprintf("%d_%s_%s", uid, context, typeName)
+// A context can be reused in another vault. Keep each field distinct even
+// when vault names or context values contain separators.
+type downloadScope struct {
+	uid                      int64
+	context, typeName, vault string
 }
 
-func syncDownloadGet(uid int64, context, typeName string) (*syncDownloadEntry, bool) {
-	key := syncDownloadKey(uid, context, typeName)
+func syncDownloadKey(uid int64, context, typeName, vault string) downloadScope {
+	return downloadScope{uid: uid, context: context, typeName: typeName, vault: vault}
+}
+
+func syncDownloadGet(uid int64, context, typeName, vault string) (*syncDownloadEntry, bool) {
+	key := syncDownloadKey(uid, context, typeName, vault)
 	val, ok := syncDownloadCacheMap.Load(key)
 	if !ok {
 		return nil, false
@@ -163,16 +169,16 @@ func syncDownloadGet(uid int64, context, typeName string) (*syncDownloadEntry, b
 }
 
 func syncDownloadStore(uid int64, context, typeName string, entry *syncDownloadEntry) {
-	key := syncDownloadKey(uid, context, typeName)
 	entry.mu.Lock()
+	key := syncDownloadKey(uid, context, typeName, entry.Vault)
 	entry.UID = uid
 	entry.UpdatedAt = time.Now()
 	entry.mu.Unlock()
 	syncDownloadCacheMap.Store(key, entry)
 }
 
-func syncDownloadDelete(uid int64, context, typeName string) {
-	key := syncDownloadKey(uid, context, typeName)
+func syncDownloadDelete(uid int64, context, typeName, vault string) {
+	key := syncDownloadKey(uid, context, typeName, vault)
 	syncDownloadCacheMap.Delete(key)
 }
 

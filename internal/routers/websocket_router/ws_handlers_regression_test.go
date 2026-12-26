@@ -621,7 +621,7 @@ func TestDoSync_ReadOnly_FullSyncDeleteFilter_UnknownStrategy_And_PathNorm(t *te
 
 	// 1. Full sync (LastTime == 0) on NoteSync with read-only token + Windows backslash path + DelNotes + local-only note
 	noteSyncCtx := "ctx-note-full-ro"
-	t.Cleanup(func() { syncDownloadDelete(606, noteSyncCtx, "note") })
+	t.Cleanup(func() { syncDownloadDelete(606, noteSyncCtx, "note", "v1") })
 	noteH.doNoteSync(c, &dto.NoteSyncRequest{
 		Context:  noteSyncCtx,
 		Vault:    "v1",
@@ -648,7 +648,7 @@ func TestDoSync_ReadOnly_FullSyncDeleteFilter_UnknownStrategy_And_PathNorm(t *te
 
 	// 2. Incremental sync (LastTime > 0) MUST still emit del_ghost.md as NoteSyncDelete
 	incCtx := "ctx-note-inc"
-	t.Cleanup(func() { syncDownloadDelete(606, incCtx, "note") })
+	t.Cleanup(func() { syncDownloadDelete(606, incCtx, "note", "v1") })
 	noteH.doNoteSync(c, &dto.NoteSyncRequest{
 		Context:  incCtx,
 		Vault:    "v1",
@@ -663,7 +663,7 @@ func TestDoSync_ReadOnly_FullSyncDeleteFilter_UnknownStrategy_And_PathNorm(t *te
 		{Action: "delete", Path: "gone_dir", PathHash: util.EncodeHash32("gone_dir"), UpdatedTimestamp: 100},
 	}, nil).Once()
 	folderCtx := "ctx-folder-ro"
-	t.Cleanup(func() { syncDownloadDelete(606, folderCtx, "folder") })
+	t.Cleanup(func() { syncDownloadDelete(606, folderCtx, "folder", "v1") })
 	folderH.doFolderSync(c, &dto.FolderSyncRequest{
 		Context:  folderCtx,
 		Vault:    "v1",
@@ -689,7 +689,7 @@ func TestDoSync_ReadOnly_FullSyncDeleteFilter_UnknownStrategy_And_PathNorm(t *te
 		{Action: "delete", Path: "ghost.png", PathHash: util.EncodeHash32("ghost.png"), UpdatedTimestamp: 500},
 	}, nil).Once()
 	fileCtx := "ctx-file-ro"
-	t.Cleanup(func() { syncDownloadDelete(606, fileCtx, "file") })
+	t.Cleanup(func() { syncDownloadDelete(606, fileCtx, "file", "v1") })
 	fileH.doFileSync(c, &dto.FileSyncRequest{
 		Context:  fileCtx,
 		Vault:    "v1",
@@ -710,7 +710,7 @@ func TestDoSync_ReadOnly_FullSyncDeleteFilter_UnknownStrategy_And_PathNorm(t *te
 	require.Equal(t, float64(0), fFileData["needDeleteCount"])
 
 	// Verify queued FileSyncUpdate payload is VALUE type dto.FileSyncModifyMessage (#436)
-	fileEntry, ok := syncDownloadGet(606, fileCtx, "file")
+	fileEntry, ok := syncDownloadGet(606, fileCtx, "file", "v1")
 	require.True(t, ok)
 	require.Len(t, fileEntry.MessageQueue, 1)
 	_, isValueType := fileEntry.MessageQueue[0].Data.(dto.FileSyncModifyMessage)
@@ -722,7 +722,7 @@ func TestDoSync_ReadOnly_FullSyncDeleteFilter_UnknownStrategy_And_PathNorm(t *te
 		{Path: "app.json", PathHash: util.EncodeHash32("app.json"), ContentHash: "srv", Mtime: 100, UpdatedTimestamp: 100},
 	}, nil).Once()
 	setCtx := "ctx-setting-ro"
-	t.Cleanup(func() { syncDownloadDelete(606, setCtx, "setting") })
+	t.Cleanup(func() { syncDownloadDelete(606, setCtx, "setting", "v1") })
 	settingH.doSettingSync(c, &dto.SettingSyncRequest{
 		Context:  setCtx,
 		Vault:    "v1",
