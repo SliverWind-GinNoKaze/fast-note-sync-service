@@ -389,7 +389,7 @@ func (h *FolderWSHandler) FolderSyncPageAck(c *pkgapp.WebsocketClient, msg *pkga
 		return
 	}
 
-	entry, ok := syncDownloadGet(c.User.UID, params.Context, "folder")
+	entry, ok := syncDownloadGet(c.User.UID, params.Context, "folder", params.Vault)
 	if !ok {
 		h.App.Logger().Warn("FolderSyncPageAck: sync download entry not found, sending terminal page",
 			zap.String(logpkg.FieldTraceID, c.TraceID),

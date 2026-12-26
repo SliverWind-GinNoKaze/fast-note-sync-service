@@ -17,6 +17,7 @@ const (
 type syncBatchScope struct {
 	vault, direction string
 	lastTime         int64
+	cover            bool // SettingSync overwrite policy must be consistent across the batch.
 }
 
 // A batch arriving out of order must not turn a pull into a write.
@@ -116,7 +117,10 @@ func (e *syncBatchEntry) collectBatch(
 	}
 
 	e.completed = true
-	syncBatchDelete(uid, ctxKey, typeName)
+	// An expired worker must neither delete a replacement nor dispatch stale items.
+	if !syncBatchCacheMap.CompareAndDelete(syncBatchKey(uid, ctxKey, typeName), e) {
+		return false, nil, nil, nil
+	}
 
 	allItems = make([]interface{}, len(e.Items))
 	copy(allItems, e.Items)
@@ -149,10 +153,10 @@ func cleanupExpiredBatchEntries(now time.Time) {
 		entry := v.(*syncBatchEntry)
 		entry.mu.Lock()
 		expired := now.Sub(entry.UpdatedAt) > syncBatchCacheTTL
-		entry.mu.Unlock()
 		if expired {
-			syncBatchCacheMap.Delete(k)
+			syncBatchCacheMap.CompareAndDelete(k, entry)
 		}
+		entry.mu.Unlock()
 		return true
 	})
 }

@@ -150,7 +150,7 @@ func TestPump_WaitsForOutstandingAcksBeforeReleasingQueue(t *testing.T) {
 	ctx := "ctx-islast-" + t.Name()
 	entry := newTestDownloadEntry(ctx, 3, 4)
 	syncDownloadStore(1, ctx, "note", entry)
-	t.Cleanup(func() { syncDownloadDelete(1, ctx, "note") })
+	t.Cleanup(func() { syncDownloadDelete(1, ctx, "note", "test-vault") })
 
 	ack := func(page int) { handlePageAck(nil, entry, page, "note", zap.NewNop(), "test") }
 	for pull := 0; pull < 2; pull++ {
@@ -168,7 +168,7 @@ func TestPump_WaitsForOutstandingAcksBeforeReleasingQueue(t *testing.T) {
 	if len(terminalPages) != 0 || len(sentLog) != 3 {
 		t.Fatalf("normal ACKs must not trigger extra pages: sent=%v terminal=%v", sentLog, terminalPages)
 	}
-	gotEntry, ok := syncDownloadGet(1, ctx, "note")
+	gotEntry, ok := syncDownloadGet(1, ctx, "note", "test-vault")
 	if !ok {
 		t.Fatal("expected completed tombstone entry to remain briefly in cache after isLast page")
 	}
@@ -287,7 +287,7 @@ func TestHandlePageAck_TableDriven(t *testing.T) {
 			entry.AckedPage = tc.seedAckedPage
 			entry.SentPage = tc.seedSentPage
 			syncDownloadStore(1, ctx, "note", entry)
-			t.Cleanup(func() { syncDownloadDelete(1, ctx, "note") })
+			t.Cleanup(func() { syncDownloadDelete(1, ctx, "note", "test-vault") })
 
 			handlePageAck(nil, entry, tc.pageIndex, "note", zap.NewNop(), "test-trace")
 
