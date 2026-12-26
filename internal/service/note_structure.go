@@ -22,7 +22,7 @@ func (s *noteService) CommitStructure(ctx context.Context, uid int64, p *dto.Str
 		return nil, false, err
 	}
 	defer unlock()
-	source, result, replay, err := repo.CommitStructure(ctx, uid, p.ClientOpID, p.BaseHash, p.OldPath, domain.Note{Path: p.Path, PathHash: cmd.PathHash, VaultID: cmd.VaultID, ClientName: s.clientName, ClientType: s.clientType, ClientVersion: s.clientVer})
+	source, result, replay, err := repo.CommitStructure(ctx, uid, p.ClientOpID, p.BaseHash, p.OldPath, cmd.TargetExpected, domain.Note{Path: p.Path, PathHash: cmd.PathHash, VaultID: cmd.VaultID, ClientName: s.clientName, ClientType: s.clientType, ClientVersion: s.clientVer})
 	if err != nil {
 		return nil, false, err
 	}

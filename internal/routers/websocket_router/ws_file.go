@@ -255,6 +255,7 @@ func (h *FileWSHandler) FileUploadCheck(c *pkgapp.WebsocketClient, msg *pkgapp.W
 				Ctime:            fileSvc.Ctime,
 				Mtime:            fileSvc.Mtime,
 				UpdatedTimestamp: fileSvc.UpdatedTimestamp,
+				Revision:         computeFileDTORevision(h.App, c.User.UID, fileSvc),
 			},
 		).WithVault(params.Vault).WithContext(params.Context), FileSyncMtime)
 		return
@@ -263,6 +264,9 @@ func (h *FileWSHandler) FileUploadCheck(c *pkgapp.WebsocketClient, msg *pkgapp.W
 		ack := dto.FileUploadAckMessage{Path: params.Path, PathHash: params.PathHash, ClientOpID: params.ClientOpID}
 		if fileSvc != nil {
 			ack.LastTime = fileSvc.UpdatedTimestamp
+			if params.Mtime <= fileSvc.Mtime {
+				ack.Revision = computeFileDTORevision(h.App, c.User.UID, fileSvc)
+			}
 		}
 		c.ToResponse(code.Success.WithData(ack).WithVault(params.Vault).WithContext(params.Context), FileUploadAck)
 	default:
@@ -274,6 +278,16 @@ func (h *FileWSHandler) FileUploadCheck(c *pkgapp.WebsocketClient, msg *pkgapp.W
 // FileUploadChunkBinary handles binary data for file chunk upload.
 // FileUploadChunkBinary 处理文件分块上传的二进制数据。
 func (h *FileWSHandler) FileUploadChunkBinary(c *pkgapp.WebsocketClient, data []byte) {
+	// Defense-in-depth auth guard in case binary frames ever reach this handler without an authenticated user (PR #502).
+	// 纵深鉴权守卫：若未认证连接意外进入二进制分块上传处理器，立即拒绝（PR #502）。
+	if c == nil || c.User == nil {
+		if c != nil {
+			h.logWarn(c, "FileUploadChunkBinary: unauthenticated binary frame rejected")
+			c.ToResponse(code.ErrorNotUserAuthToken)
+		}
+		return
+	}
+
 	// Check if context is cancelled (connection might be closed)
 	// 检查 context 是否已取消（连接可能已关闭）
 	select {
@@ -564,6 +578,7 @@ func (h *FileWSHandler) FileUploadChunkBinary(c *pkgapp.WebsocketClient, data []
 			Path:       finalPath,
 			PathHash:   finalPathHash,
 			ClientOpID: finalClientOpID,
+			Revision:   computeFileDTORevision(h.App, c.User.UID, fileSvc),
 		}).WithVault(sessionVault).WithContext(finalCtx), string(FileUploadAck))
 		c.ToResponse(code.Success.WithData(dto.FileSyncDeleteMessage{
 			Path:             fileSvc.Path,
@@ -606,8 +621,12 @@ func (h *FileWSHandler) FileUploadChunkBinary(c *pkgapp.WebsocketClient, data []
 
 	// Always send FileUploadAck to client, even if fileSvc is nil (defensive edge case)
 	var ackLastTime int64
+	var fileRev string
 	if fileSvc != nil {
 		ackLastTime = fileSvc.UpdatedTimestamp
+		if !skipBroadcast {
+			fileRev = computeFileDTORevision(h.App, c.User.UID, fileSvc)
+		}
 	}
 
 	// Reply to sender with ack carrying server timestamp, so client can update lastFileSyncTime
@@ -616,6 +635,7 @@ func (h *FileWSHandler) FileUploadChunkBinary(c *pkgapp.WebsocketClient, data []
 		Path:       finalPath,
 		PathHash:   finalPathHash,
 		ClientOpID: finalClientOpID,
+		Revision:   fileRev,
 	}).WithVault(sessionVault).WithContext(finalCtx), string(FileUploadAck))
 
 	// Broadcast file update message (only when fileSvc is available and not superseded by concurrent rename)
@@ -629,6 +649,7 @@ func (h *FileWSHandler) FileUploadChunkBinary(c *pkgapp.WebsocketClient, data []
 				Ctime:            fileSvc.Ctime,
 				Mtime:            fileSvc.Mtime,
 				UpdatedTimestamp: fileSvc.UpdatedTimestamp,
+				Revision:         fileRev,
 			},
 		).WithVault(sessionVault), true, FileSyncUpdate)
 	} else if fileSvc == nil {
@@ -670,6 +691,7 @@ func (h *FileWSHandler) FileDelete(c *pkgapp.WebsocketClient, msg *pkgapp.WebSoc
 		Path:       fileSvc.Path,
 		PathHash:   fileSvc.PathHash,
 		ClientOpID: params.ClientOpID,
+		Revision:   computeFileDTORevision(h.App, c.User.UID, fileSvc),
 	}).WithVault(params.Vault).WithContext(params.Context), string(FileDeleteAck))
 
 	// Broadcast file deletion message
@@ -737,11 +759,13 @@ func (h *FileWSHandler) FileRename(c *pkgapp.WebsocketClient, msg *pkgapp.WebSoc
 
 	// Reply to sender with ack carrying server timestamp, so client can update lastFileSyncTime
 	// 回复发送方携带服务端时间戳的 ack，让客户端可以更新 lastFileSyncTime
+	fileRev := computeFileDTORevision(h.App, uid, newFile)
 	c.ToResponse(code.Success.WithData(dto.FileRenameAckMessage{
 		LastTime:   newFile.UpdatedTimestamp,
 		Path:       newFile.Path,
 		PathHash:   newFile.PathHash,
 		ClientOpID: params.ClientOpID,
+		Revision:   fileRev,
 	}).WithVault(params.Vault).WithContext(params.Context), string(FileRenameAck))
 
 	c.BroadcastResponse(code.Success.WithData(
@@ -755,6 +779,7 @@ func (h *FileWSHandler) FileRename(c *pkgapp.WebsocketClient, msg *pkgapp.WebSoc
 			OldPath:          oldFile.Path,
 			OldPathHash:      oldFile.PathHash,
 			UpdatedTimestamp: newFile.UpdatedTimestamp,
+			Revision:         fileRev,
 		},
 	).WithVault(params.Vault), true, FileSyncRename)
 }
@@ -1102,6 +1127,7 @@ func (h *FileWSHandler) doFileSync(c *pkgapp.WebsocketClient, params *dto.FileSy
 						Ctime:            fileSvc.Ctime,
 						Mtime:            fileSvc.Mtime,
 						UpdatedTimestamp: fileSvc.UpdatedTimestamp,
+						Revision:         computeFileDTORevision(h.App, c.User.UID, fileSvc),
 					},
 				})
 				needModifyCount++
@@ -1172,6 +1198,7 @@ func (h *FileWSHandler) doFileSync(c *pkgapp.WebsocketClient, params *dto.FileSy
 							Ctime:            file.Ctime,
 							Mtime:            file.Mtime,
 							UpdatedTimestamp: file.UpdatedTimestamp,
+							Revision:         computeFileDTORevision(h.App, c.User.UID, file),
 						}
 						messageQueue = append(messageQueue, dto.WSQueuedMessage{
 							Context: params.Context,
@@ -1214,6 +1241,7 @@ func (h *FileWSHandler) doFileSync(c *pkgapp.WebsocketClient, params *dto.FileSy
 							Ctime:            file.Ctime,
 							Mtime:            file.Mtime,
 							UpdatedTimestamp: file.UpdatedTimestamp,
+							Revision:         computeFileDTORevision(h.App, c.User.UID, file),
 						},
 					})
 					needSyncMtimeCount++
@@ -1230,6 +1258,7 @@ func (h *FileWSHandler) doFileSync(c *pkgapp.WebsocketClient, params *dto.FileSy
 						Ctime:            file.Ctime,
 						Mtime:            file.Mtime,
 						UpdatedTimestamp: file.UpdatedTimestamp,
+						Revision:         computeFileDTORevision(h.App, c.User.UID, file),
 					},
 				})
 				needModifyCount++
@@ -1317,12 +1346,14 @@ func (h *FileWSHandler) FileSyncPageAck(c *pkgapp.WebsocketClient, msg *pkgapp.W
 
 	entry, ok := syncDownloadGet(c.User.UID, params.Context, "file")
 	if !ok {
-		h.App.Logger().Warn("FileSyncPageAck: sync download entry not found, sending terminal page",
+		h.App.Logger().Warn("FileSyncPageAck: sync download entry not found, sending empty FileSyncEnd",
 			zap.String(logger.FieldTraceID, c.TraceID),
 			zap.String("context", params.Context),
 			zap.String("vault", params.Vault),
 			zap.Int("pageIndex", params.PageIndex))
-		sendTerminalSyncPageFunc(c, "file", params.Vault, params.Context, params.PageIndex+1, h.App.Config().App.SyncDownChunkNum)
+		// Reply with an all-zero FileSyncEnd carrying vault and context so clients reset pagination
+		// without falsely advancing lastSyncTime or skipping missing pages (PR #492).
+		c.ToResponse(code.Success.WithData(dto.FileSyncEndMessage{LastTime: 0}).WithVault(params.Vault).WithContext(params.Context), FileSyncEnd)
 		return
 	}
 
@@ -1690,6 +1721,7 @@ func (h *FileWSHandler) FileRePush(c *pkgapp.WebsocketClient, msg *pkgapp.WebSoc
 				Ctime:            fileSvc.Ctime,
 				Mtime:            fileSvc.Mtime,
 				UpdatedTimestamp: fileSvc.UpdatedTimestamp,
+				Revision:         computeFileDTORevision(h.App, c.User.UID, fileSvc),
 			},
 		).WithVault(params.Vault), FileSyncUpdate)
 	} else {

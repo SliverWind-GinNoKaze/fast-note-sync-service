@@ -3,14 +3,16 @@ package fileurl
 import (
 	"context"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 )
 
 const (
-	SourceAuto   = "auto"
-	SourceGitHub = "github"
-	SourceCNB    = "cnb"
+	SourceAuto    = "auto"
+	SourceGitHub  = "github"
+	SourceCNB     = "cnb"
+	SourceAltered = "altered"
 
 	// GitHubProbeURL / CNBProbeURL are the real release endpoints used for probing.
 	// 探测目标使用真实的 release 接口，而不是根域名 —— 根域名可达不代表 release 接口可达
@@ -67,16 +69,20 @@ type SourceSelector struct {
 // NewSourceSelector 创建一个新的 SourceSelector。
 func NewSourceSelector(mode string) *SourceSelector {
 	return &SourceSelector{
-		mode:     mode,
+		mode:     normalizeSourceMode(mode),
 		cacheTTL: defaultCacheTTL,
 	}
 }
 
-// SetMode updates the selection mode (auto | github | cnb) at runtime.
-// SetMode 运行时更新选源模式（auto | github | cnb），例如配置热重载后。
+func normalizeSourceMode(mode string) string {
+	return strings.ToLower(strings.TrimSpace(mode))
+}
+
+// SetMode updates the selection mode (auto | github | cnb | altered) at runtime.
+// SetMode 运行时更新选源模式（auto | github | cnb | altered），例如配置热重载后。
 func (s *SourceSelector) SetMode(mode string) {
 	s.mu.Lock()
-	s.mode = mode
+	s.mode = normalizeSourceMode(mode)
 	s.snapshot = nil // invalidate cached snapshot so the new mode takes effect immediately
 	s.mu.Unlock()
 }
@@ -84,15 +90,15 @@ func (s *SourceSelector) SetMode(mode string) {
 // IsGitHub returns whether the current source should be GitHub.
 // IsGitHub 返回当前推荐源是否为 GitHub。
 //
-// For explicit github/cnb modes it returns a fixed answer. For auto mode it
+// For explicit github/cnb/altered modes it returns a fixed answer. For auto mode it
 // reuses a cached snapshot within cacheTTL, otherwise probes synchronously.
-// 显式 github/cnb 模式返回固定结果；auto 模式在缓存有效期内复用快照，否则同步探测。
+// 显式 github/cnb/altered 模式返回固定结果；auto 模式在缓存有效期内复用快照，否则同步探测。
 func (s *SourceSelector) IsGitHub() bool {
 	s.mu.Lock()
 	mode := s.mode
 	s.mu.Unlock()
 	switch mode {
-	case SourceGitHub:
+	case SourceGitHub, SourceAltered:
 		return true
 	case SourceCNB:
 		return false
@@ -147,7 +153,7 @@ func (s *SourceSelector) recentSnapshot(ctx context.Context) ProbeSnapshot {
 	// the frontend latency panel works regardless of mode.
 	// 显式模式下选源是固定的，但仍探测一次以便前端测速面板能展示延迟。
 	fresh := probeBoth(ctx)
-	if mode != SourceGitHub && mode != SourceCNB {
+	if mode != SourceGitHub && mode != SourceCNB && mode != SourceAltered {
 		// auto: snapshot drives selection, cache it
 		// auto 模式：快照驱动选源，需要缓存
 		s.mu.Lock()

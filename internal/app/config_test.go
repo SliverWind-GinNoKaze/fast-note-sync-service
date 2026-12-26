@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/haierkeys/fast-note-sync-service/pkg/fileurl"
 	"github.com/stretchr/testify/require"
 )
 
@@ -178,4 +179,94 @@ func TestLoadConfigHttpfsIsEnableDefaultsFalseAndRespectsTrue(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, enabledCfg.Storage.LocalFS.HttpfsIsEnable)
 	require.True(t, *enabledCfg.Storage.LocalFS.HttpfsIsEnable)
+}
+
+func TestLoadConfigPullSourceDefaultsToAlteredAndPreservesExplicitModes(t *testing.T) {
+	t.Run("omitted pull-source defaults to altered", func(t *testing.T) {
+		configPath := filepath.Join(t.TempDir(), "config.yaml")
+		require.NoError(t, os.WriteFile(configPath, []byte("{}\n"), 0644))
+
+		cfg, _, err := LoadConfig(configPath)
+		require.NoError(t, err)
+		require.Equal(t, fileurl.SourceAltered, cfg.App.PullSource)
+
+		sel := fileurl.NewSourceSelector(cfg.App.PullSource)
+		require.Equal(t, fileurl.SourceAltered, sel.Mode())
+		require.True(t, sel.IsGitHub())
+	})
+
+	t.Run("empty pull-source defaults to altered", func(t *testing.T) {
+		configPath := filepath.Join(t.TempDir(), "config.yaml")
+		require.NoError(t, os.WriteFile(configPath, []byte("app:\n  pull-source: \"\"\n"), 0644))
+
+		cfg, _, err := LoadConfig(configPath)
+		require.NoError(t, err)
+		require.Equal(t, fileurl.SourceAltered, cfg.App.PullSource)
+	})
+
+	t.Run("sample config.yaml defaults to altered", func(t *testing.T) {
+		cfg, _, err := LoadConfig("../../config/config.yaml")
+		require.NoError(t, err)
+		require.Equal(t, fileurl.SourceAltered, cfg.App.PullSource)
+	})
+
+	for _, tc := range []struct {
+		mode        string
+		checkGitHub bool
+		wantGitHub  bool
+	}{
+		{mode: fileurl.SourceAltered, checkGitHub: true, wantGitHub: true},
+		{mode: fileurl.SourceAuto, checkGitHub: false},
+		{mode: fileurl.SourceGitHub, checkGitHub: true, wantGitHub: true},
+		{mode: fileurl.SourceCNB, checkGitHub: true, wantGitHub: false},
+	} {
+		t.Run("explicit "+tc.mode+" is preserved", func(t *testing.T) {
+			configPath := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, os.WriteFile(configPath, []byte("app:\n  pull-source: "+tc.mode+"\n"), 0644))
+
+			cfg, _, err := LoadConfig(configPath)
+			require.NoError(t, err)
+			require.Equal(t, tc.mode, cfg.App.PullSource)
+
+			sel := fileurl.NewSourceSelector(cfg.App.PullSource)
+			require.Equal(t, tc.mode, sel.Mode())
+			if tc.checkGitHub {
+				require.Equal(t, tc.wantGitHub, sel.IsGitHub())
+			}
+		})
+	}
+}
+
+func TestLoadConfigPasswordLoginDefaultsAndExplicitFalse(t *testing.T) {
+	t.Run("omitted password-login-is-enable defaults to true", func(t *testing.T) {
+		configPath := filepath.Join(t.TempDir(), "config.yaml")
+		require.NoError(t, os.WriteFile(configPath, []byte("{}\n"), 0644))
+
+		cfg, _, err := LoadConfig(configPath)
+		require.NoError(t, err)
+		require.NotNil(t, cfg.User.PasswordLoginIsEnable)
+		require.True(t, *cfg.User.PasswordLoginIsEnable)
+		require.True(t, cfg.User.PasswordLoginEnabled())
+	})
+
+	t.Run("explicit false is preserved across defaults.Set", func(t *testing.T) {
+		configPath := filepath.Join(t.TempDir(), "config.yaml")
+		require.NoError(t, os.WriteFile(configPath, []byte("user:\n  password-login-is-enable: false\n"), 0644))
+
+		cfg, _, err := LoadConfig(configPath)
+		require.NoError(t, err)
+		require.NotNil(t, cfg.User.PasswordLoginIsEnable)
+		require.False(t, *cfg.User.PasswordLoginIsEnable)
+		require.False(t, cfg.User.PasswordLoginEnabled())
+
+		userCfg, _, _ := cfg.BuildServiceConfig()
+		require.NotNil(t, userCfg.PasswordLoginIsEnable)
+		require.False(t, userCfg.PasswordLoginEnabled())
+	})
+
+	t.Run("sample config.yaml defaults password-login-is-enable to true", func(t *testing.T) {
+		cfg, _, err := LoadConfig("../../config/config.yaml")
+		require.NoError(t, err)
+		require.True(t, cfg.User.PasswordLoginEnabled())
+	})
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/haierkeys/fast-note-sync-service/internal/domain"
 	"github.com/haierkeys/fast-note-sync-service/internal/model"
@@ -20,70 +21,161 @@ func (r *noteRepository) installNote(tx *gorm.DB, w *resourceWrite, uid int64, m
 	return w.saveText(r.dao, r.dao.GetNoteFolderPath(uid, m.ID), body)
 }
 
+func readInlineConflictContent(path string) (string, bool) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", true
+	}
+	if info.Size() > domain.ConflictInlineContentLimit {
+		return "", true
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", true
+	}
+	return string(b), false
+}
+
 func (r *noteRepository) CommitNote(ctx context.Context, uid int64, opID, expected string, n domain.Note) (*domain.Note, bool, error) {
 	receipt := operationReceipt(uid, n.VaultID, opID, "NoteCommit/1", n.Ctime, n.Mtime, n.Path, expected, n.Content)
 	var replay bool
-	err := r.dao.ExecuteWrite(ctx, uid, r, func(db *gorm.DB) error {
+	err := r.dao.ExecuteWriteWithRetry(ctx, uid, r, func(db *gorm.DB) error {
 		r.note(uid)
+		attemptNote := n
+		attemptReceipt := receipt
 		var m *model.Note
-		var err error
-		replay, err = r.dao.commitOperation(db, r.GetKey(uid), &receipt, func(tx *gorm.DB, w *resourceWrite) error {
+		attemptReplay, err := r.dao.commitOperation(db, r.GetKey(uid), &attemptReceipt, func(tx *gorm.DB, w *resourceWrite) error {
 			var rows []model.Note
-			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("vault_id = ? AND (path_hash = ? OR path = ?)", n.VaultID, n.PathHash, n.Path).Limit(2).Find(&rows).Error; err != nil {
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("vault_id = ? AND (path_hash = ? OR path = ?)", attemptNote.VaultID, attemptNote.PathHash, attemptNote.Path).Limit(2).Find(&rows).Error; err != nil {
 				return err
 			}
 			now := timex.Now()
 			create := len(rows) == 0
-			n.Action, n.Version, n.UpdatedTimestamp = domain.NoteActionCreate, 1, now.UnixMilli()
+			attemptNote.Action, attemptNote.Version, attemptNote.UpdatedTimestamp = domain.NoteActionCreate, 1, now.UnixMilli()
 			if create {
 				if expected != "absent" {
-					return domain.ErrPrecondition
+					return &domain.PreconditionError{
+						Cause:    "not_found",
+						Kind:     "note",
+						Path:     attemptNote.Path,
+						PathHash: attemptNote.PathHash,
+						Exists:   false,
+						Deleted:  false,
+						Revision: "absent",
+					}
 				}
 			} else {
 				old := rows[0]
-				if len(rows) != 1 || old.Path != n.Path || old.PathHash != n.PathHash || old.Action == "delete" || expected == "absent" {
-					return domain.ErrPrecondition
+				if len(rows) != 1 || old.Path != attemptNote.Path || old.PathHash != attemptNote.PathHash {
+					return &domain.PreconditionError{
+						Cause:    "ambiguous_path",
+						Kind:     "note",
+						Path:     attemptNote.Path,
+						PathHash: attemptNote.PathHash,
+					}
 				}
-				body, err := os.Open(filepath.Join(r.dao.GetNoteFolderPath(uid, old.ID), "content.txt"))
-				if errors.Is(err, os.ErrNotExist) {
-					return domain.ErrPrecondition
+				if old.Action == "delete" {
+					tombRev := domain.TombstoneRevision(old.UpdatedTimestamp)
+					if expected != tombRev {
+						return &domain.PreconditionError{
+							Cause:       "deleted",
+							Kind:        "note",
+							Path:        old.Path,
+							PathHash:    old.PathHash,
+							Exists:      false,
+							Deleted:     true,
+							Revision:    tombRev,
+							LastTime:    old.UpdatedTimestamp,
+							Mtime:       old.Mtime,
+							Ctime:       old.Ctime,
+							Size:        old.Size,
+							ContentHash: old.ContentHash,
+						}
+					}
+					attemptNote.ID, attemptNote.FID, attemptNote.Version, attemptNote.Action, attemptNote.Rename = old.ID, old.FID, old.Version+1, domain.NoteActionCreate, 0
+					attemptNote.UpdatedTimestamp = max(attemptNote.UpdatedTimestamp, old.UpdatedTimestamp+1)
+				} else {
+					contentPath := filepath.Join(r.dao.GetNoteFolderPath(uid, old.ID), "content.txt")
+					body, err := os.Open(contentPath)
+					if errors.Is(err, os.ErrNotExist) {
+						return &domain.PreconditionError{
+							Cause:    "not_found",
+							Kind:     "note",
+							Path:     old.Path,
+							PathHash: old.PathHash,
+							Exists:   false,
+							Deleted:  false,
+							Revision: "absent",
+						}
+					}
+					if err != nil {
+						return err
+					}
+					revision, err := domain.ReadNoteRevision(old.UpdatedTimestamp, old.Mtime, body)
+					if err = errors.Join(err, body.Close()); err != nil {
+						return err
+					}
+					if expected == "absent" || revision != expected {
+						cause := "modified"
+						if expected == "absent" {
+							cause = "already_exists"
+						}
+						content, omitted := readInlineConflictContent(contentPath)
+						return &domain.PreconditionError{
+							Cause:          cause,
+							Kind:           "note",
+							Path:           old.Path,
+							PathHash:       old.PathHash,
+							Exists:         true,
+							Deleted:        false,
+							Revision:       revision,
+							LastTime:       old.UpdatedTimestamp,
+							Mtime:          old.Mtime,
+							Ctime:          old.Ctime,
+							Size:           old.Size,
+							ContentHash:    old.ContentHash,
+							Content:        content,
+							ContentOmitted: omitted,
+						}
+					}
+					attemptNote.ID, attemptNote.FID, attemptNote.Version, attemptNote.Action = old.ID, old.FID, old.Version+1, domain.NoteActionModify
+					attemptNote.UpdatedTimestamp = max(attemptNote.UpdatedTimestamp, old.UpdatedTimestamp+1)
 				}
-				if err != nil {
-					return err
-				}
-				revision, err := domain.ReadNoteRevision(old.UpdatedTimestamp, old.Mtime, body)
-				if err = errors.Join(err, body.Close()); err != nil {
-					return err
-				}
-				if revision != expected {
-					return domain.ErrPrecondition
-				}
-				n.ID, n.FID, n.Version, n.Action = old.ID, old.FID, old.Version+1, domain.NoteActionModify
-				n.UpdatedTimestamp = max(n.UpdatedTimestamp, old.UpdatedTimestamp+1)
 			}
-			m = r.toModel(&n)
+			m = r.toModel(&attemptNote)
 			m.Content = ""
 			m.UpdatedAt = now
 			if create {
 				m.CreatedAt = now
 			}
-			if err := r.installNote(tx, w, uid, m, n.Content, create, false); err != nil {
+			if err := r.installNote(tx, w, uid, m, attemptNote.Content, create, false); err != nil {
 				return err
 			}
-			n.ID = m.ID
-			receipt.ResourceID, receipt.Version, receipt.LastTime = m.ID, m.Version, m.UpdatedTimestamp
+			newRev, err := domain.ReadNoteRevision(m.UpdatedTimestamp, m.Mtime, strings.NewReader(attemptNote.Content))
+			if err != nil {
+				return err
+			}
+			attemptNote.ID = m.ID
+			attemptNote.Revision = newRev
+			attemptReceipt.ResourceID, attemptReceipt.Version, attemptReceipt.LastTime, attemptReceipt.Revision = m.ID, m.Version, m.UpdatedTimestamp, newRev
 			return nil
 		})
-		if err == nil && !replay {
+		if err != nil {
+			return err
+		}
+		n = attemptNote
+		receipt = attemptReceipt
+		replay = attemptReplay
+		if !replay {
 			r.upsertFTS(m, n.Content, uid)
 		}
-		return err
+		return nil
 	})
 	if err != nil {
 		return nil, false, err
 	}
 	if replay {
-		n.ID, n.Version, n.UpdatedTimestamp = receipt.ResourceID, receipt.Version, receipt.LastTime
+		n.ID, n.Version, n.UpdatedTimestamp, n.Revision = receipt.ResourceID, receipt.Version, receipt.LastTime, receipt.Revision
 	}
 	return &n, replay, nil
 }

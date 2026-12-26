@@ -16,7 +16,8 @@ type NoteCommitService interface {
 }
 
 var operationID = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
-var noteBase = regexp.MustCompile(`^(absent|sha256:[0-9a-f]{64})$`)
+var noteBase = regexp.MustCompile(`^(absent|deleted:[1-9][0-9]{0,18}|sha256:[0-9a-f]{64})$`)
+var targetBase = regexp.MustCompile(`^(|absent|deleted:[1-9][0-9]{0,18})$`)
 
 func (s *noteService) CommitNote(ctx context.Context, uid int64, p *dto.NoteModifyOrCreateRequest) (*dto.NoteDTO, bool, error) {
 	if !operationID.MatchString(p.ClientOpID) || !noteBase.MatchString(p.BaseHash) || p.Vault == "" || p.BaseHashMissing || p.IsConflictResolved || p.CreateOnly ||

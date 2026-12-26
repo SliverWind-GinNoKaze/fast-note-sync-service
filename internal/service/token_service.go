@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/haierkeys/fast-note-sync-service/internal/domain"
@@ -82,7 +83,8 @@ type tokenService struct {
 	userRepo               domain.UserRepository
 	tokenManager           app.TokenManager
 	logger                 *zap.Logger
-	config                 TokenServiceConfig                                           // Token config // Token 配置
+	config                 TokenServiceConfig                                           // Token config snapshot // Token 配置快照
+	svcConfig              atomic.Pointer[ServiceConfig]                                // Live shared service config when bound // 绑定后的实时共享服务配置
 	lastLogMap             sync.Map                                                     // TokenID -> time.Time (for 30s rate limiting)
 	SyncHandler            func(uid int64, tokenID int64, scope string, kick bool)      // Hook for syncing to other modules (like WS)
 	PermissionsSyncHandler func(uid int64, tokenID int64, scope string, vaults string)  // Optional hook for syncing scope+vaults to WS
@@ -97,6 +99,19 @@ func NewTokenService(tokenRepo domain.AuthTokenRepository, logRepo domain.AuthTo
 		logger:       logger,
 		config:       config,
 	}
+}
+
+// SetServiceConfig binds tokenService to the shared live *ServiceConfig so runtime
+// updates to WebGUILoginTokenExpiry / WebGUILoginTokenBindIP take effect immediately.
+func (s *tokenService) SetServiceConfig(cfg *ServiceConfig) {
+	s.svcConfig.Store(cfg)
+}
+
+func (s *tokenService) tokenConfig() TokenServiceConfig {
+	if cfg := s.svcConfig.Load(); cfg != nil {
+		return cfg.TokenConfig()
+	}
+	return s.config
 }
 
 // generateJWT issues a JWT whose exp matches the explicit expiry duration when supported (Issue #426).
@@ -202,15 +217,16 @@ func (s *tokenService) CreateForLogin(ctx context.Context, uid int64, clientType
 
 	// Resolve expiry from config, fallback to 7 days
 	// 从配置读取有效期，默认 7 天
+	tokCfg := s.tokenConfig()
 	expiry := 7 * 24 * time.Hour
-	if d, err := util.ParseDuration(s.config.WebGUILoginTokenExpiry); err == nil && d > 0 {
+	if d, err := util.ParseDuration(tokCfg.WebGUILoginTokenExpiry); err == nil && d > 0 {
 		expiry = d
 	}
 
 	// Bind IP only if configured
 	// 根据配置决定是否绑定 IP
 	boundIP := ""
-	if s.config.WebGUILoginTokenBindIP {
+	if tokCfg.WebGUILoginTokenBindIP {
 		boundIP = ip
 	}
 
@@ -466,15 +482,16 @@ func (s *tokenService) RotateForLogin(ctx context.Context, uid int64, tokenID in
 
 	// Resolve expiry duration from config, fallback to 7 days
 	// 从配置解析过期时长，默认 7 天
+	tokCfg := s.tokenConfig()
 	expiry := 7 * 24 * time.Hour
-	if d, err := util.ParseDuration(s.config.WebGUILoginTokenExpiry); err == nil && d > 0 {
+	if d, err := util.ParseDuration(tokCfg.WebGUILoginTokenExpiry); err == nil && d > 0 {
 		expiry = d
 	}
 
 	// Update bound IP if configured
 	// 若配置了绑定 IP 则进行更新
 	boundIP := ""
-	if s.config.WebGUILoginTokenBindIP {
+	if tokCfg.WebGUILoginTokenBindIP {
 		boundIP = ip
 	}
 

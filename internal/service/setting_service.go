@@ -545,7 +545,7 @@ func (s *settingService) Cleanup(ctx context.Context, uid int64) error {
 	if s.config == nil {
 		return nil
 	}
-	retentionTimeStr := s.config.App.SoftDeleteRetentionTime
+	retentionTimeStr := s.config.AppConfig().SoftDeleteRetentionTime
 	if retentionTimeStr == "" || retentionTimeStr == "0" {
 		return nil
 	}

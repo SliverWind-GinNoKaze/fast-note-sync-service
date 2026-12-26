@@ -24,6 +24,7 @@ var en_messages = map[int]string{
 	313: "Auth token Browser (UA) restricted",
 	314: "Auth token Client restricted",
 	315: "Auth token Scope restricted",
+	316: "Client version is too old, please upgrade the plugin",
 
 	// --- User Related (400-419) ---
 	400: "User registration failed",
@@ -41,6 +42,7 @@ var en_messages = map[int]string{
 	412: "User local file system is disabled",
 	413: "User update failed",
 	414: "Cannot block an administrator",
+	415: "Username/password login is disabled; please use an enabled identity provider",
 
 	// --- Vault Related (420-429) ---
 	420: "Note Vault does not exist",

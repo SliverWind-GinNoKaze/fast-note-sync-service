@@ -263,7 +263,11 @@ func (s *folderService) Delete(ctx context.Context, uid int64, params *dto.Folde
 		}
 	} else {
 		f.UpdatedTimestamp = time.Now().UnixMilli()
-		_, err = s.folderRepo.Update(ctx, f, uid)
+		var updated *domain.Folder
+		updated, err = s.folderRepo.Update(ctx, f, uid)
+		if err == nil && updated != nil {
+			f = updated
+		}
 	}
 
 	if err != nil {

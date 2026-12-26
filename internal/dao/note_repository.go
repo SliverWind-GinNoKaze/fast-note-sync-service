@@ -412,7 +412,7 @@ func (r *noteRepository) Rename(ctx context.Context, source, target *domain.Note
 
 func (r *noteRepository) save(ctx context.Context, source, note *domain.Note, uid int64, create bool) (*domain.Note, error) {
 	var result *domain.Note
-	err := r.dao.ExecuteWrite(ctx, uid, r, func(db *gorm.DB) error {
+	err := r.dao.ExecuteWriteWithRetry(ctx, uid, r, func(db *gorm.DB) error {
 		r.note(uid) // Ensure the schema is ready before starting a transaction.
 		now := timex.Now()
 		m := r.toModel(note)
@@ -1194,7 +1194,7 @@ func (r *noteRepository) RecycleClear(ctx context.Context, path, pathHash string
 // Only updates the folder ID (FID) without touching updated_timestamp
 // Used by SyncResourceFID to avoid polluting incremental sync timestamps
 func (r *noteRepository) UpdateFID(ctx context.Context, id, fid, uid int64) error {
-	return r.dao.ExecuteWrite(ctx, uid, r, func(db *gorm.DB) error {
+	return r.dao.ExecuteWriteWithRetry(ctx, uid, r, func(db *gorm.DB) error {
 		u := r.note(uid).Note
 		_, err := u.WithContext(ctx).Where(u.ID.Eq(id)).UpdateSimple(u.FID.Value(fid))
 		return err

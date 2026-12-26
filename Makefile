@@ -22,14 +22,15 @@ P_BIN           = fast-note-sync-service
 # -------------------------
 # Git / 构建信息
 # -------------------------
-GitTag          = $(shell git describe --tags --abbrev=0)
-GitVersion      = $(shell git log -1 --format=%h)
-GitVersionDesc  = $(shell git log -1 --format=%s)
-BuildTime       = $(shell date +%FT%T%z)
+AppVersion      = $(shell grep -E 'Version\s+string' internal/app/version.go | awk -F '"' '{print $$2}')
+GitTag          ?= $(if $(AppVersion),$(AppVersion),$(shell git describe --tags --abbrev=0 2>/dev/null || echo "dev"))
+GitVersion      ?= $(shell git log -1 --format=%h 2>/dev/null || echo "unknown")
+GitVersionDesc  = $(shell git log -1 --format=%s 2>/dev/null)
+BuildTime       ?= $(shell date +%FT%T%z)
 
 # LDFLAGS: 注入版本信息到二进制
 # 获取提交信息，并处理掉换行符（用 @@@ 占位）以便安全地注入到 ldflags
-COMMIT_MSG_CLEAN = $(shell echo "$(COMMIT_MSG)" | tr '\n' '^' | sed 's/\^/@@@/g' | sed 's/"/\\"/g' | sed "s/'/’/g")
+COMMIT_MSG_CLEAN = $(shell printf '%s' "$(COMMIT_MSG)" | tr '\n' '^' | sed 's/\^/@@@/g' | sed 's/"/\\"/g' | sed "s/'/’/g")
 Changelog       ?= $(COMMIT_MSG_CLEAN)
 LDFLAGS = -ldflags '-s -w -X ${REPO}/internal/app.Version=$(GitTag) -X "${REPO}/internal/app.GitTag=$(GitVersion)" -X ${REPO}/internal/app.BuildTime=$(BuildTime) -X "${REPO}/internal/app.Changelog=$(Changelog)"'
 
@@ -87,7 +88,7 @@ ver:
 	@:
 
 proto:
-	protoc --go_out=. --go_opt=paths=source_relative internal/proto/v1/sync.proto
+	protoc --go_out=. --go_opt=paths=source_relative internal/proto/v1/sync.proto internal/proto/v1/structure.proto
 
 gen: proto
 	go run -v ./cmd/gorm_gen/gen.go -type sqlite -dsn storage/database/db_full.sqlite3

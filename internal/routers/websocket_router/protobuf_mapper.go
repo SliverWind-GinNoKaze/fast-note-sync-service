@@ -233,6 +233,15 @@ func ExtractMsgMeta(useProtobuf bool, action string, data []byte) (vault, path, 
 			return "", "", "", "", "", "", err
 		}
 		return pbMsg.Vault, "", "", "", "", pbMsg.Context, nil
+	case ResourceReceiveHeads:
+		var meta struct {
+			Vault   string `json:"vault"`
+			Context string `json:"context"`
+		}
+		if err = json.Unmarshal(data, &meta); err != nil {
+			return "", "", "", "", "", "", err
+		}
+		return meta.Vault, "", "", "", "", meta.Context, nil
 	}
 
 	return "", "", "", "", "", "", fmt.Errorf("unknown action: %s", action)
@@ -437,7 +446,7 @@ func DeReceiveProtobufToDTO(action WebSocketReceiveAction, data []byte, obj any)
 		if !ok {
 			return false, fmt.Errorf("invalid structure request type %T", obj)
 		}
-		*dest = dto.StructureCommitRequest{Vault: p.Vault, Path: p.Path, OldPath: p.OldPath, BaseHash: p.BaseHash, ClientOpID: p.ClientOpId, Context: p.Context}
+		*dest = dto.StructureCommitRequest{Vault: p.Vault, Path: p.Path, OldPath: p.OldPath, BaseHash: p.BaseHash, TargetBaseHash: p.TargetBaseHash, ClientOpID: p.ClientOpId, Context: p.Context}
 		return true, nil
 	case NoteReceiveDelete:
 		var pbMsg v1.NoteDeleteRequest
@@ -853,6 +862,9 @@ func DeReceiveProtobufToDTO(action WebSocketReceiveAction, data []byte, obj any)
 			return true, nil
 		}
 		return false, fmt.Errorf("unexpected target type %T for action %s", obj, action)
+	case ResourceReceiveHeads:
+		// JSON-encoded payload inside both text and protobuf envelopes; fall back to JSON unmarshal.
+		return false, nil
 	}
 	return false, fmt.Errorf("unknown action: %s", action)
 }
@@ -916,6 +928,8 @@ func EnSendDTOToProtobuf(action WebSocketSendAction, res *pkgapp.Res) ([]byte, e
 	if res.Data != nil {
 		if metadata, ok := res.Data.(map[string]string); ok && !res.Status {
 			innerData, err = encodeErrorMetadata(action, metadata)
+		} else if !res.Status && isStructuredErrorPayload(res.Data) {
+			innerData, err = json.Marshal(res.Data)
 		} else {
 			innerData, err = enSendDataPayload(action, res.Data)
 		}
@@ -1087,6 +1101,7 @@ func enSendDataPayload(action WebSocketSendAction, data any) ([]byte, error) {
 			Ctime:       src.Ctime,
 			Mtime:       src.Mtime,
 			LastTime:    src.UpdatedTimestamp,
+			Revision:    sanitizeUTF8(src.Revision),
 		}
 		return proto.Marshal(pbMsg)
 	case NoteSyncDelete:
@@ -1115,6 +1130,7 @@ func enSendDataPayload(action WebSocketSendAction, data any) ([]byte, error) {
 				OldPath:     sanitizeUTF8(src.OldPath),
 				OldPathHash: sanitizeUTF8(src.OldPathHash),
 				LastTime:    src.UpdatedTimestamp,
+				Revision:    sanitizeUTF8(src.Revision),
 			}
 			return proto.Marshal(pbMsg)
 		}
@@ -1124,6 +1140,7 @@ func enSendDataPayload(action WebSocketSendAction, data any) ([]byte, error) {
 				PathHash:    formatString(m["pathHash"]),
 				OldPath:     formatString(m["oldPath"]),
 				OldPathHash: formatString(m["oldPathHash"]),
+				Revision:    formatString(m["revision"]),
 			}
 			return proto.Marshal(pbMsg)
 		}
@@ -1138,6 +1155,7 @@ func enSendDataPayload(action WebSocketSendAction, data any) ([]byte, error) {
 			Ctime:    src.Ctime,
 			Mtime:    src.Mtime,
 			LastTime: src.UpdatedTimestamp,
+			Revision: sanitizeUTF8(src.Revision),
 		}
 		return proto.Marshal(pbMsg)
 	case NoteSyncEnd:
@@ -1179,6 +1197,7 @@ func enSendDataPayload(action WebSocketSendAction, data any) ([]byte, error) {
 			Path:       sanitizeUTF8(src.Path),
 			PathHash:   sanitizeUTF8(src.PathHash),
 			ClientOpId: sanitizeUTF8(src.ClientOpID),
+			Revision:   sanitizeUTF8(src.Revision),
 		}
 		return proto.Marshal(pbMsg)
 	case NoteRenameAck, NoteCommitRenameAck:
@@ -1191,6 +1210,7 @@ func enSendDataPayload(action WebSocketSendAction, data any) ([]byte, error) {
 			Path:       sanitizeUTF8(src.Path),
 			PathHash:   sanitizeUTF8(src.PathHash),
 			ClientOpId: sanitizeUTF8(src.ClientOpID),
+			Revision:   sanitizeUTF8(src.Revision),
 		}
 		return proto.Marshal(pbMsg)
 	case NoteDeleteAck, NoteCommitDeleteAck:
@@ -1203,6 +1223,7 @@ func enSendDataPayload(action WebSocketSendAction, data any) ([]byte, error) {
 			Path:       sanitizeUTF8(src.Path),
 			PathHash:   sanitizeUTF8(src.PathHash),
 			ClientOpId: sanitizeUTF8(src.ClientOpID),
+			Revision:   sanitizeUTF8(src.Revision),
 		}
 		return proto.Marshal(pbMsg)
 
@@ -1220,6 +1241,7 @@ func enSendDataPayload(action WebSocketSendAction, data any) ([]byte, error) {
 			Ctime:       src.Ctime,
 			Mtime:       src.Mtime,
 			LastTime:    src.UpdatedTimestamp,
+			Revision:    sanitizeUTF8(src.Revision),
 		}
 		return proto.Marshal(pbMsg)
 	case FileSyncDelete:
@@ -1248,6 +1270,7 @@ func enSendDataPayload(action WebSocketSendAction, data any) ([]byte, error) {
 				LastTime:    src.UpdatedTimestamp,
 				OldPath:     sanitizeUTF8(src.OldPath),
 				OldPathHash: sanitizeUTF8(src.OldPathHash),
+				Revision:    sanitizeUTF8(src.Revision),
 			}
 			return proto.Marshal(pbMsg)
 		}
@@ -1257,6 +1280,7 @@ func enSendDataPayload(action WebSocketSendAction, data any) ([]byte, error) {
 				PathHash:    formatString(m["pathHash"]),
 				OldPath:     formatString(m["oldPath"]),
 				OldPathHash: formatString(m["oldPathHash"]),
+				Revision:    formatString(m["revision"]),
 			}
 			return proto.Marshal(pbMsg)
 		}
@@ -1271,6 +1295,7 @@ func enSendDataPayload(action WebSocketSendAction, data any) ([]byte, error) {
 			Ctime:    src.Ctime,
 			Mtime:    src.Mtime,
 			LastTime: src.UpdatedTimestamp,
+			Revision: sanitizeUTF8(src.Revision),
 		}
 		return proto.Marshal(pbMsg)
 	case FileSyncEnd:
@@ -1324,6 +1349,7 @@ func enSendDataPayload(action WebSocketSendAction, data any) ([]byte, error) {
 			Path:       sanitizeUTF8(src.Path),
 			PathHash:   sanitizeUTF8(src.PathHash),
 			ClientOpId: sanitizeUTF8(src.ClientOpID),
+			Revision:   sanitizeUTF8(src.Revision),
 		}
 		return proto.Marshal(pbMsg)
 	case FileUploadAck, FileCommitAck:
@@ -1336,6 +1362,7 @@ func enSendDataPayload(action WebSocketSendAction, data any) ([]byte, error) {
 			Path:       sanitizeUTF8(src.Path),
 			PathHash:   sanitizeUTF8(src.PathHash),
 			ClientOpId: sanitizeUTF8(src.ClientOpID),
+			Revision:   sanitizeUTF8(src.Revision),
 		}
 		return proto.Marshal(pbMsg)
 	case FileDeleteAck, FileCommitDeleteAck:
@@ -1348,6 +1375,7 @@ func enSendDataPayload(action WebSocketSendAction, data any) ([]byte, error) {
 			Path:       sanitizeUTF8(src.Path),
 			PathHash:   sanitizeUTF8(src.PathHash),
 			ClientOpId: sanitizeUTF8(src.ClientOpID),
+			Revision:   sanitizeUTF8(src.Revision),
 		}
 		return proto.Marshal(pbMsg)
 
@@ -1366,6 +1394,7 @@ func enSendDataPayload(action WebSocketSendAction, data any) ([]byte, error) {
 			Ctime:       src.Ctime,
 			Mtime:       src.Mtime,
 			LastTime:    src.UpdatedTimestamp,
+			Revision:    sanitizeUTF8(src.Revision),
 		}
 		return proto.Marshal(pbMsg)
 	case SettingSyncDelete:
@@ -1391,6 +1420,7 @@ func enSendDataPayload(action WebSocketSendAction, data any) ([]byte, error) {
 			Ctime:    src.Ctime,
 			Mtime:    src.Mtime,
 			LastTime: src.UpdatedTimestamp,
+			Revision: sanitizeUTF8(src.Revision),
 		}
 		return proto.Marshal(pbMsg)
 	case SettingSyncEnd:
@@ -1427,6 +1457,7 @@ func enSendDataPayload(action WebSocketSendAction, data any) ([]byte, error) {
 			Path:       sanitizeUTF8(src.Path),
 			PathHash:   sanitizeUTF8(src.PathHash),
 			ClientOpId: sanitizeUTF8(src.ClientOpID),
+			Revision:   sanitizeUTF8(src.Revision),
 		}
 		return proto.Marshal(pbMsg)
 	case SettingDeleteAck, SettingCommitDeleteAck:
@@ -1439,6 +1470,7 @@ func enSendDataPayload(action WebSocketSendAction, data any) ([]byte, error) {
 			Path:       sanitizeUTF8(src.Path),
 			PathHash:   sanitizeUTF8(src.PathHash),
 			ClientOpId: sanitizeUTF8(src.ClientOpID),
+			Revision:   sanitizeUTF8(src.Revision),
 		}
 		return proto.Marshal(pbMsg)
 
@@ -1454,6 +1486,7 @@ func enSendDataPayload(action WebSocketSendAction, data any) ([]byte, error) {
 			Ctime:    src.Ctime,
 			Mtime:    src.Mtime,
 			LastTime: src.UpdatedTimestamp,
+			Revision: sanitizeUTF8(src.Revision),
 		}
 		return proto.Marshal(pbMsg)
 	case FolderSyncDelete:
@@ -1479,6 +1512,7 @@ func enSendDataPayload(action WebSocketSendAction, data any) ([]byte, error) {
 				OldPath:     sanitizeUTF8(src.OldPath),
 				OldPathHash: sanitizeUTF8(src.OldPathHash),
 				LastTime:    src.UpdatedTimestamp,
+				Revision:    sanitizeUTF8(src.Revision),
 			}
 			return proto.Marshal(pbMsg)
 		}
@@ -1488,6 +1522,7 @@ func enSendDataPayload(action WebSocketSendAction, data any) ([]byte, error) {
 				PathHash:    formatString(m["pathHash"]),
 				OldPath:     formatString(m["oldPath"]),
 				OldPathHash: formatString(m["oldPathHash"]),
+				Revision:    formatString(m["revision"]),
 			}
 			return proto.Marshal(pbMsg)
 		}
@@ -1513,6 +1548,7 @@ func enSendDataPayload(action WebSocketSendAction, data any) ([]byte, error) {
 			Path:       sanitizeUTF8(src.Path),
 			PathHash:   sanitizeUTF8(src.PathHash),
 			ClientOpId: sanitizeUTF8(src.ClientOpID),
+			Revision:   sanitizeUTF8(src.Revision),
 		}
 		return proto.Marshal(pbMsg)
 	case FolderDeleteAck, FolderCommitDeleteAck:
@@ -1525,6 +1561,7 @@ func enSendDataPayload(action WebSocketSendAction, data any) ([]byte, error) {
 			Path:       sanitizeUTF8(src.Path),
 			PathHash:   sanitizeUTF8(src.PathHash),
 			ClientOpId: sanitizeUTF8(src.ClientOpID),
+			Revision:   sanitizeUTF8(src.Revision),
 		}
 		return proto.Marshal(pbMsg)
 	case FolderRenameAck, FolderCommitRenameAck:
@@ -1537,14 +1574,23 @@ func enSendDataPayload(action WebSocketSendAction, data any) ([]byte, error) {
 			Path:       sanitizeUTF8(src.Path),
 			PathHash:   sanitizeUTF8(src.PathHash),
 			ClientOpId: sanitizeUTF8(src.ClientOpID),
+			Revision:   sanitizeUTF8(src.Revision),
 		}
 		return proto.Marshal(pbMsg)
 
-	// Actions without dedicated protobuf schemas (e.g. *SyncBatchAck, receive-action validation errors)
+	// Actions without dedicated protobuf schemas (e.g. *SyncBatchAck, ResourceHeadsAck, receive-action validation errors)
 	// serialize data as JSON inside WSResponse.data.
 	default:
 		return json.Marshal(data)
 	}
+}
+
+func isStructuredErrorPayload(data any) bool {
+	switch data.(type) {
+	case map[string]any, *pkgapp.VersionGateError, pkgapp.VersionGateError:
+		return true
+	}
+	return false
 }
 
 func asValueOrPtr[T any](data any) (T, bool) {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -78,7 +79,8 @@ type noteHistoryService struct {
 	sf             *singleflight.Group          // Singleflight group // 并发请求合并组
 	kmu            *keyedmutex.KeyedMutex       // Per-note mutex to serialize delayed history processing // 按笔记 ID 串行化延时历史计算
 	logger         *zap.Logger                  // Logger // 日志对象
-	config         *AppServiceConfig            // Service configuration // 服务配置
+	config         *AppServiceConfig            // Service configuration snapshot // 服务配置快照
+	svcConfig      atomic.Pointer[ServiceConfig] // Live shared service config when bound // 绑定后的实时共享服务配置
 }
 
 // NewNoteHistoryService creates NoteHistoryService instance
@@ -547,6 +549,22 @@ func (s *noteHistoryService) CleanupByTime(ctx context.Context, cutoffTime int64
 	return nil
 }
 
+// SetServiceConfig binds noteHistoryService to the shared live *ServiceConfig so runtime
+// updates to HistoryKeepVersions take effect immediately without restart.
+func (s *noteHistoryService) SetServiceConfig(cfg *ServiceConfig) {
+	s.svcConfig.Store(cfg)
+}
+
+func (s *noteHistoryService) historyKeepVersions() *int {
+	if cfg := s.svcConfig.Load(); cfg != nil {
+		return cfg.AppConfig().HistoryKeepVersions
+	}
+	if s.config != nil {
+		return s.config.HistoryKeepVersions
+	}
+	return nil
+}
+
 // cleanupExcessVersions cleans up history records exceeding version count limit
 // Delete oldest version when note history versions exceed HistoryKeepVersions
 // cleanupExcessVersions 清理超过版本数量限制的历史记录
@@ -555,14 +573,14 @@ func (s *noteHistoryService) cleanupExcessVersions(ctx context.Context, noteID i
 	// Get version retention count from configuration
 	// 获取配置中的版本保留数
 	keepVersions := 100 // Default value // 默认值
-	if s.config != nil && s.config.HistoryKeepVersions != nil {
-		if *s.config.HistoryKeepVersions == 0 {
+	if hv := s.historyKeepVersions(); hv != nil {
+		if *hv == 0 {
 			// Explicit 0 means keep unlimited versions, skip cleanup entirely
 			// 显式 0 表示无限保留版本，不做清理
 			return nil
 		}
-		if *s.config.HistoryKeepVersions > 0 {
-			keepVersions = *s.config.HistoryKeepVersions
+		if *hv > 0 {
+			keepVersions = *hv
 		}
 	}
 

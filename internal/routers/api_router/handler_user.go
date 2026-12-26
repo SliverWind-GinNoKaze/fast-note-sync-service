@@ -29,6 +29,15 @@ func NewUserHandler(a *app.App) *UserHandler {
 	}
 }
 
+func (h *UserHandler) isPasswordLoginEnabled() bool {
+	if h.App == nil || h.App.Config() == nil {
+		return true
+	}
+	h.App.RLockConfig()
+	defer h.App.RUnlockConfig()
+	return h.App.Config().User.PasswordLoginEnabled()
+}
+
 // Register user registration
 // @Summary User registration
 // @Description Handle user registration HTTP request, validate parameters and call UserService. Registration may be disabled in server settings.
@@ -42,6 +51,10 @@ func NewUserHandler(a *app.App) *UserHandler {
 // @Router /api/user/register [post]
 func (h *UserHandler) Register(c *gin.Context) {
 	response := pkgapp.NewResponse(c)
+	if !h.isPasswordLoginEnabled() {
+		response.ToResponse(code.ErrorUserPasswordLoginIsDisable)
+		return
+	}
 	params := &dto.UserCreateRequest{}
 
 	// Parameter binding and validation
@@ -85,6 +98,10 @@ func (h *UserHandler) Register(c *gin.Context) {
 // @Router /api/user/login [post]
 func (h *UserHandler) Login(c *gin.Context) {
 	response := pkgapp.NewResponse(c)
+	if !h.isPasswordLoginEnabled() {
+		response.ToResponse(code.ErrorUserPasswordLoginIsDisable)
+		return
+	}
 	params := &dto.UserLoginRequest{}
 
 	// Parameter binding and validation
@@ -159,6 +176,10 @@ func (h *UserHandler) Logout(c *gin.Context) {
 // @Router /api/user/change_password [post]
 func (h *UserHandler) UserChangePassword(c *gin.Context) {
 	response := pkgapp.NewResponse(c)
+	if !h.isPasswordLoginEnabled() {
+		response.ToResponse(code.ErrorUserPasswordLoginIsDisable)
+		return
+	}
 	params := &dto.UserChangePasswordRequest{}
 
 	// Parameter binding and validation

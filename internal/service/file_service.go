@@ -213,6 +213,15 @@ func (s *fileService) UpdateCheck(ctx context.Context, uid int64, params *dto.Fi
 		// 检查文件是否已删除（软删墓碑时间仲裁，PR #480）
 		if file.Action == domain.FileActionDelete {
 			if isStaleOverTombstone(params.Mtime, params.Ctime, file.UpdatedTimestamp) {
+				zap.L().Info("stale revive rejected",
+					zap.Int64(logger.FieldUID, uid),
+					zap.String(logger.FieldPath, file.Path),
+					zap.String(logger.FieldMethod, "FileService.UpdateCheck"),
+					zap.Int64("mtime", params.Mtime),
+					zap.Int64("ctime", params.Ctime),
+					zap.Int64("deletedAt", file.UpdatedTimestamp),
+					zap.String("clientName", s.clientName),
+				)
 				return "Delete", fileDTO, nil
 			}
 			return "Create", nil, nil
@@ -288,6 +297,15 @@ func (s *fileService) UpdateOrCreate(ctx context.Context, uid int64, params *dto
 			// Tombstone time arbitration: reject stale uploads from offline clients trying to resurrect a deleted file (PR #480)
 			// 软删墓碑时间仲裁：拒绝陈旧离线客户端复活已删除附件（PR #480）
 			if mtimeCheck && file.Action == domain.FileActionDelete && isStaleOverTombstone(params.Mtime, params.Ctime, file.UpdatedTimestamp) {
+				zap.L().Info("stale revive rejected",
+					zap.Int64(logger.FieldUID, uid),
+					zap.String(logger.FieldPath, file.Path),
+					zap.String(logger.FieldMethod, "FileService.UpdateOrCreate"),
+					zap.Int64("mtime", params.Mtime),
+					zap.Int64("ctime", params.Ctime),
+					zap.Int64("deletedAt", file.UpdatedTimestamp),
+					zap.String("clientName", s.clientName),
+				)
 				return &result{isNew: false, dto: s.domainToDTO(file)}, nil
 			}
 
@@ -640,7 +658,7 @@ func (s *fileService) Cleanup(ctx context.Context, uid int64) error {
 	if s.config == nil {
 		return nil
 	}
-	retentionTimeStr := s.config.App.SoftDeleteRetentionTime
+	retentionTimeStr := s.config.AppConfig().SoftDeleteRetentionTime
 	if retentionTimeStr == "" || retentionTimeStr == "0" {
 		return nil
 	}

@@ -22,11 +22,11 @@ func TestMethodLimiter_Key(t *testing.T) {
 		remoteAddr string
 		expected   string
 	}{
-		{"plain path", "/api/v1/users", "10.0.0.1:1234", "/api/v1/users:10.0.0.1"},
-		{"with query", "/api/v1/users?name=test&age=20", "10.0.0.2:1234", "/api/v1/users:10.0.0.2"},
-		{"root", "/", "127.0.0.1:8080", "/:127.0.0.1"},
-		{"root with query", "/?q=1", "127.0.0.1:8080", "/:127.0.0.1"},
-		{"percent-encoded path bypass blocked", "/api/user/%6cogin", "203.0.113.5:9999", "/api/user/login:203.0.113.5"},
+		{"plain path", "/api/v1/users", "10.0.0.1:1234", "/api/v1/users\x0010.0.0.1"},
+		{"with query", "/api/v1/users?name=test&age=20", "10.0.0.2:1234", "/api/v1/users\x0010.0.0.2"},
+		{"root", "/", "127.0.0.1:8080", "/\x00127.0.0.1"},
+		{"root with query", "/?q=1", "127.0.0.1:8080", "/\x00127.0.0.1"},
+		{"percent-encoded path bypass blocked", "/api/user/%6cogin", "203.0.113.5:9999", "/api/user/login\x00203.0.113.5"},
 	}
 
 	l := NewMethodLimiter()
@@ -71,22 +71,22 @@ func TestMethodLimiter_Buckets(t *testing.T) {
 	assert.NotNil(t, bucket)
 	assert.Equal(t, int64(10), bucket.Capacity())
 
-	// Composite path:ip key match
-	ipBucket, ok := l.GetBucket("/api/test:192.168.1.10")
+	// Composite path\x00ip key match
+	ipBucket, ok := l.GetBucket("/api/test\x00192.168.1.10")
 	assert.True(t, ok)
 	assert.NotNil(t, ipBucket)
 	assert.Equal(t, int64(10), ipBucket.Capacity())
 
-	// Add another rule
+	// Add another rule including Gin route param containing ":" and IPv6 client IP
 	rule2 := BucketRule{
-		Key:          "/api/other",
+		Key:          "/api/user/auth/oidc/start/:providerID",
 		FillInterval: 1 * time.Second,
 		Capacity:     5,
 		Quantum:      1,
 	}
 	l.AddBuckets(rule2)
 
-	bucket2, ok := l.GetBucket("/api/other:2001:db8::1")
+	bucket2, ok := l.GetBucket("/api/user/auth/oidc/start/:providerID\x002001:db8::1")
 	assert.True(t, ok)
 	assert.Equal(t, int64(5), bucket2.Capacity())
 }
@@ -152,34 +152,43 @@ func TestMethodLimiter_CapacityEvictionAndIdleExpiry(t *testing.T) {
 		Quantum:      1,
 	})
 
-	_, ok := ml.GetBucket("/api/user/login:1.1.1.1")
+	_, ok := ml.GetBucket("/api/user/login\x001.1.1.1")
 	require.True(t, ok)
 	now = now.Add(10 * time.Second)
-	_, ok = ml.GetBucket("/api/user/login:1.1.1.2")
+	_, ok = ml.GetBucket("/api/user/login\x001.1.1.2")
 	require.True(t, ok)
 	now = now.Add(10 * time.Second)
-	_, ok = ml.GetBucket("/api/user/login:1.1.1.3")
+	_, ok = ml.GetBucket("/api/user/login\x001.1.1.3")
 	require.True(t, ok)
 
-	// 4th entry triggers oldest eviction (1.1.1.1) so map stays bounded at maxBuckets=3
+	// Re-access 1.1.1.1 to promote it in O(1) LRU -> 1.1.1.2 becomes least-recently-used!
+	now = now.Add(5 * time.Second)
+	_, ok = ml.GetBucket("/api/user/login\x001.1.1.1")
+	require.True(t, ok)
+
+	// 4th entry triggers LRU eviction (1.1.1.2, NOT 1.1.1.1) so map stays bounded at maxBuckets=3
 	now = now.Add(10 * time.Second)
-	_, ok = ml.GetBucket("/api/user/login:1.1.1.4")
+	_, ok = ml.GetBucket("/api/user/login\x001.1.1.4")
 	require.True(t, ok)
 
 	ml.state.mu.Lock()
 	assert.Len(t, ml.state.entries, 3)
-	_, hasOldest := ml.state.entries["/api/user/login:1.1.1.1"]
-	assert.False(t, hasOldest)
+	assert.Equal(t, 3, ml.state.order.Len())
+	_, hasPromoted := ml.state.entries["/api/user/login\x001.1.1.1"]
+	assert.True(t, hasPromoted, "recently accessed entry must be promoted and kept by LRU")
+	_, hasLRU := ml.state.entries["/api/user/login\x001.1.1.2"]
+	assert.False(t, hasLRU, "least recently used entry must be evicted")
 	ml.state.mu.Unlock()
 
-	// Advance past idleTTL and insert a new entry -> all stale entries cleaned up
+	// Advance past idleTTL and insert a new entry -> all stale entries cleaned up from LRU tail
 	now = now.Add(2 * time.Minute)
-	_, ok = ml.GetBucket("/api/user/login:1.1.1.5")
+	_, ok = ml.GetBucket("/api/user/login\x001.1.1.5")
 	require.True(t, ok)
 
 	ml.state.mu.Lock()
 	assert.Len(t, ml.state.entries, 1)
-	_, hasNewest := ml.state.entries["/api/user/login:1.1.1.5"]
+	assert.Equal(t, 1, ml.state.order.Len())
+	_, hasNewest := ml.state.entries["/api/user/login\x001.1.1.5"]
 	assert.True(t, hasNewest)
 	ml.state.mu.Unlock()
 }
@@ -198,7 +207,7 @@ func TestMethodLimiter_ConcurrentAccess(t *testing.T) {
 		go func(id int) {
 			defer wg.Done()
 			for i := 0; i < 100; i++ {
-				key := fmt.Sprintf("/api/user/login:10.0.%d.%d", id, i%20)
+				key := fmt.Sprintf("/api/user/login\x0010.0.%d.%d", id, i%20)
 				b, ok := l.GetBucket(key)
 				if ok && b != nil {
 					_ = b.TakeAvailable(1)

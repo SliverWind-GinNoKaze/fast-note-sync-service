@@ -62,14 +62,19 @@ func NewAdminControlHandler(a *app.App, wss *pkgapp.WebsocketServer) *AdminContr
 func (h *AdminControlHandler) Config(c *gin.Context) {
 	response := pkgapp.NewResponse(c)
 	cfg := h.App.Config()
+	h.App.RLockConfig()
 	ftsBleveEnabled := true
 	if cfg.App.FtsBleveEnabled != nil {
 		ftsBleveEnabled = *cfg.App.FtsBleveEnabled
 	}
+	fontSet := cfg.WebGUI.FontSet
+	passwordLoginEnabled := cfg.User.PasswordLoginEnabled()
+	h.App.RUnlockConfig()
 	data := dto.AdminWebGUIConfig{
-		FontSet:          cfg.WebGUI.FontSet,
-		RegisterIsEnable: h.App.UserService.IsRegisterEnabled(c),
-		FtsBleveEnabled:  ftsBleveEnabled,
+		PasswordLoginIsEnable: passwordLoginEnabled,
+		FontSet:               fontSet,
+		RegisterIsEnable:      h.App.UserService.IsRegisterEnabled(c),
+		FtsBleveEnabled:       ftsBleveEnabled,
 	}
 	response.ToResponse(code.Success.WithData(data))
 }
@@ -87,11 +92,15 @@ func (h *AdminControlHandler) CheckAdmin(c *gin.Context) {
 	cfg := h.App.Config()
 	uid := pkgapp.GetUID(c)
 
+	h.App.RLockConfig()
+	adminUID := cfg.User.AdminUID
+	h.App.RUnlockConfig()
+
 	isAdmin := false
 	if uid != 0 {
 		// AdminUID 0 means no restriction, otherwise must match AdminUID
 		// AdminUID 为 0 表示不限制，否则必须匹配 AdminUID
-		if cfg.User.AdminUID == 0 || uid == int64(cfg.User.AdminUID) {
+		if adminUID == 0 || uid == int64(adminUID) {
 			isAdmin = true
 		}
 	}
@@ -122,6 +131,9 @@ func (h *AdminControlHandler) GetConfig(c *gin.Context) {
 		return
 	}
 
+	h.App.RLockConfig()
+	defer h.App.RUnlockConfig()
+
 	// Deny access if AdminUID is configured and current user is not an admin
 	// 当配置了管理员 UID 且当前用户不是管理员时，拒绝访问
 	if cfg.User.AdminUID != 0 && uid != int64(cfg.User.AdminUID) {
@@ -129,7 +141,9 @@ func (h *AdminControlHandler) GetConfig(c *gin.Context) {
 		return
 	}
 
+	passwordLoginIsEnable := cfg.User.PasswordLoginEnabled()
 	data := &dto.AdminConfig{
+		PasswordLoginIsEnable:   &passwordLoginIsEnable,
 		FontSet:                 &cfg.WebGUI.FontSet,
 		RegisterIsEnable:        &cfg.User.RegisterIsEnable,
 		FileChunkSize:           &cfg.App.FileChunkSize,
@@ -209,6 +223,9 @@ func (h *AdminControlHandler) UpdateConfig(c *gin.Context) {
 		response.ToResponse(code.ErrorInvalidUserAuthToken)
 		return
 	}
+
+	h.App.LockConfig()
+	defer h.App.UnlockConfig()
 
 	// Deny access if AdminUID is configured and current user is not an admin
 	// 当配置了管理员 UID 且当前用户不是管理员时，拒绝访问
@@ -322,6 +339,10 @@ func (h *AdminControlHandler) UpdateConfig(c *gin.Context) {
 
 	// Update configuration
 	// 更新配置
+	if params.PasswordLoginIsEnable != nil {
+		v := *params.PasswordLoginIsEnable
+		cfg.User.PasswordLoginIsEnable = &v
+	}
 	if params.FontSet != nil {
 		cfg.WebGUI.FontSet = *params.FontSet
 	}
@@ -338,7 +359,8 @@ func (h *AdminControlHandler) UpdateConfig(c *gin.Context) {
 		cfg.App.UploadSessionTimeout = *params.UploadSessionTimeout
 	}
 	if params.HistoryKeepVersions != nil {
-		cfg.App.HistoryKeepVersions = params.HistoryKeepVersions
+		v := *params.HistoryKeepVersions
+		cfg.App.HistoryKeepVersions = &v
 	}
 	if params.HistorySaveDelay != nil {
 		cfg.App.HistorySaveDelay = *params.HistorySaveDelay
@@ -372,7 +394,8 @@ func (h *AdminControlHandler) UpdateConfig(c *gin.Context) {
 		cfg.Security.WebGUILoginTokenExpiry = *params.WebGUILoginTokenExpiry
 	}
 	if params.WebGUILoginTokenBindIP != nil {
-		cfg.Security.WebGUILoginTokenBindIP = params.WebGUILoginTokenBindIP
+		v := *params.WebGUILoginTokenBindIP
+		cfg.Security.WebGUILoginTokenBindIP = &v
 	}
 	if params.CustomResponseHeaders != nil {
 		cfg.Server.CustomResponseHeaders = *params.CustomResponseHeaders
@@ -468,6 +491,10 @@ func (h *AdminControlHandler) UpdateConfig(c *gin.Context) {
 		return
 	}
 
+	// Propagate updated configuration to running services immediately (no restart required)
+	// 立即将更新后的配置同步到运行中的服务（无需重启）
+	h.App.SyncServiceConfigLocked()
+
 	response.ToResponse(code.Success.WithData(params))
 }
 
@@ -491,6 +518,9 @@ func (h *AdminControlHandler) GetUserDatabaseConfig(c *gin.Context) {
 		response.ToResponse(code.ErrorInvalidUserAuthToken)
 		return
 	}
+
+	h.App.RLockConfig()
+	defer h.App.RUnlockConfig()
 
 	// Deny access if AdminUID is configured and current user is not an admin
 	// 当配置了管理员 UID 且当前用户不是管理员时，拒绝访问
@@ -559,6 +589,9 @@ func (h *AdminControlHandler) UpdateUserDatabaseConfig(c *gin.Context) {
 		response.ToResponse(code.ErrorInvalidUserAuthToken)
 		return
 	}
+
+	h.App.LockConfig()
+	defer h.App.UnlockConfig()
 
 	// Deny access if AdminUID is configured and current user is not an admin
 	// 当配置了管理员 UID 且当前用户不是管理员时，拒绝访问
@@ -644,9 +677,12 @@ func (h *AdminControlHandler) ValidateUserDatabaseConfig(c *gin.Context) {
 	}
 
 	cfg := h.App.Config()
+	h.App.RLockConfig()
+	adminUID := cfg.User.AdminUID
+	h.App.RUnlockConfig()
 	// Deny access if AdminUID is configured and current user is not an admin
 	// 当配置了管理员 UID 且当前用户不是管理员时，拒绝访问
-	if cfg.User.AdminUID != 0 && uid != int64(cfg.User.AdminUID) {
+	if adminUID != 0 && uid != int64(adminUID) {
 		response.ToResponse(code.ErrorUserIsNotAdmin)
 		return
 	}
@@ -1192,7 +1228,7 @@ func (h *AdminControlHandler) Upgrade(c *gin.Context) {
 	}
 
 	versionRaw := strings.TrimPrefix(version, "v")
-	pullSource := cfg.App.PullSource
+	pullSource := strings.ToLower(strings.TrimSpace(cfg.App.PullSource))
 	githubAvailable := checkInfo.GithubAvailable
 	tempPathCfg := cfg.App.TempPath
 	if tempPathCfg == "" {

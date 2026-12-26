@@ -121,6 +121,9 @@ func (s *userService) domainToDTO(user *domain.User) *dto.UserDTO {
 // Register user registration
 // Register 用户注册
 func (s *userService) Register(ctx context.Context, params *dto.UserCreateRequest, clientIP string, clientType string, userAgent string) (*dto.UserDTO, error) {
+	if !s.passwordLoginEnabled() {
+		return nil, code.ErrorUserPasswordLoginIsDisable
+	}
 	// Check if registration is enabled
 	// 检查注册是否启用
 	if !s.IsRegisterEnabled(ctx) {
@@ -331,6 +334,9 @@ func (s *userService) Update(ctx context.Context, params *dto.UserUpdateRequest)
 // Login user login
 // Login 用户登录
 func (s *userService) Login(ctx context.Context, params *dto.UserLoginRequest, clientIP string, clientType string, userAgent string) (*dto.UserDTO, error) {
+	if !s.passwordLoginEnabled() {
+		return nil, code.ErrorUserPasswordLoginIsDisable
+	}
 	var user *domain.User
 	var err error
 
@@ -392,6 +398,9 @@ func (s *userService) Login(ctx context.Context, params *dto.UserLoginRequest, c
 // ChangePassword change password
 // ChangePassword 修改密码
 func (s *userService) ChangePassword(ctx context.Context, uid int64, params *dto.UserChangePasswordRequest) error {
+	if !s.passwordLoginEnabled() {
+		return code.ErrorUserPasswordLoginIsDisable
+	}
 	// Validate password consistency
 	// 验证密码一致性
 	if params.Password != params.ConfirmPassword {
@@ -485,13 +494,17 @@ func (s *userService) GetList(ctx context.Context, pager *app.Pager) ([]*dto.Use
 func (s *userService) IsRegisterEnabled(ctx context.Context) bool {
 	// Check if registration is enabled in config
 	// 检查配置中是否启用了注册
-	if s.config == nil || !s.config.User.RegisterIsEnable {
+	if s.config == nil {
+		return false
+	}
+	userCfg := s.config.UserConfig()
+	if !userCfg.PasswordLoginEnabled() || !userCfg.RegisterIsEnable {
 		return false
 	}
 
 	// If AdminUID is 0, registration is only allowed if there are no users (fail-closed on DB error)
 	// 如果 AdminUID 为 0，则仅在没有用户时允许注册（数据库查询异常时 fail-closed 拒绝注册）
-	if s.config.User.AdminUID == 0 {
+	if userCfg.AdminUID == 0 {
 		uids, err := s.userRepo.GetAllUIDs(ctx)
 		if err != nil {
 			if s.logger != nil {
@@ -505,6 +518,15 @@ func (s *userService) IsRegisterEnabled(ctx context.Context) bool {
 	}
 
 	return true
+}
+
+// passwordLoginEnabled keeps OIDC login, API tokens, and WebSocket auth independent of local passwords.
+// passwordLoginEnabled 不影响 OIDC 登录、API Token 或 WebSocket 认证。
+func (s *userService) passwordLoginEnabled() bool {
+	if s.config == nil {
+		return true
+	}
+	return s.config.UserConfig().PasswordLoginEnabled()
 }
 
 // Verify userService implements UserService interface

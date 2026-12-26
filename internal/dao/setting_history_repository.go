@@ -122,7 +122,7 @@ func (r *settingHistoryRepository) GetBySettingIDAndVersion(ctx context.Context,
 
 func (r *settingHistoryRepository) Create(ctx context.Context, history *domain.SettingHistory, uid int64) (*domain.SettingHistory, error) {
 	var result *domain.SettingHistory
-	err := r.dao.ExecuteWrite(ctx, uid, r, func(db *gorm.DB) error {
+	err := r.dao.ExecuteWriteWithRetry(ctx, uid, r, func(db *gorm.DB) error {
 		m := &model.SettingHistory{
 			SettingID:     history.SettingID,
 			VaultID:       history.VaultID,

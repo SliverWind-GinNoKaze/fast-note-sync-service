@@ -9,4 +9,5 @@ message StructureCommitRequest {
     string baseHash = 4;
     string context = 5;
     string clientOpId = 6;
+    string targetBaseHash = 7;
 }

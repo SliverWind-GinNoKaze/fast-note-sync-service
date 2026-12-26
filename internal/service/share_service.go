@@ -822,10 +822,11 @@ func (s *shareService) CreateShortLink(ctx context.Context, uid int64, vaultName
 	}
 
 	// Prepare short link creation parameters from service config
-	sinkBaseURL := s.config.App.ShortLink.BaseURL
-	apiKey := s.config.App.ShortLink.APIKey
-	password := s.config.App.ShortLink.Password
-	cloaking := s.config.App.ShortLink.Cloaking
+	shortLink := s.config.AppConfig().ShortLink
+	sinkBaseURL := shortLink.BaseURL
+	apiKey := shortLink.APIKey
+	password := shortLink.Password
+	cloaking := shortLink.Cloaking
 
 	// expiration matches the share record
 	expiresAt := share.ExpiresAt

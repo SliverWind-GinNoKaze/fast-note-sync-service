@@ -248,6 +248,7 @@ type NoteDTO struct {
 	ClientType       string     `json:"clientType"`                     // Client type // 客户端类型
 	ClientVersion    string     `json:"clientVersion"`                  // Client version // 客户端版本
 	UpdatedTimestamp int64      `json:"lastTime"`                       // Record update timestamp // 记录更新时间戳
+	Revision         string     `json:"revision,omitempty"`             // Authoritative canonical revision token // 权威规范版本号
 	UpdatedAt        timex.Time `json:"updatedAt"`                      // Updated at time // 更新时间
 	CreatedAt        timex.Time `json:"createdAt"`                      // Created at time // 创建时间
 }
@@ -267,6 +268,7 @@ type NoteNoContentDTO struct {
 	ClientType       string     `json:"clientType"`                       // Client type // 客户端类型
 	ClientVersion    string     `json:"clientVersion"`                    // Client version // 客户端版本
 	UpdatedTimestamp int64      `json:"lastTime" form:"updatedTimestamp"` // Record update timestamp // 记录更新时间戳
+	Revision         string     `json:"revision,omitempty"`               // Authoritative canonical revision token // 权威规范版本号
 	UpdatedAt        timex.Time `json:"updatedAt"`                        // Updated at time // 更新时间
 	CreatedAt        timex.Time `json:"createdAt"`                        // Created at time // 创建时间
 }

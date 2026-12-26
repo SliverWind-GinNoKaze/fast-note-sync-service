@@ -1,10 +1,13 @@
 package cmd
 
 import (
+	"context"
+	"crypto/sha256"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -13,10 +16,129 @@ import (
 	"github.com/haierkeys/fast-note-sync-service/pkg/fileurl"
 	"github.com/haierkeys/fast-note-sync-service/pkg/util"
 
-	"github.com/radovskyb/watcher"
 	"github.com/spf13/cobra"
 	"go.uber.org/zap"
 )
+
+type configFileSnapshot struct {
+	modTimeUnixNano int64
+	size            int64
+	hasHash         bool
+	hash            [32]byte
+}
+
+func snapshotConfigFile(path string) (configFileSnapshot, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return configFileSnapshot{}, err
+	}
+	snap := configFileSnapshot{
+		modTimeUnixNano: info.ModTime().UnixNano(),
+		size:            info.Size(),
+	}
+	if info.Mode().IsRegular() && info.Size() <= 1<<20 {
+		if data, readErr := os.ReadFile(path); readErr == nil {
+			snap.hasHash = true
+			snap.hash = sha256.Sum256(data)
+		}
+	}
+	return snap, nil
+}
+
+func configSnapshotChanged(prev, cur configFileSnapshot) bool {
+	if prev.hasHash && cur.hasHash {
+		return prev.hash != cur.hash
+	}
+	return prev.modTimeUnixNano != cur.modTimeUnixNano || prev.size != cur.size
+}
+
+// configFileWatcher polls a single config file using a context-cancelable ticker so
+// graceful shutdown (SIGTERM / smooth restart) stops immediately instead of blocking
+// for the full poll interval.
+type configFileWatcher struct {
+	cancel   context.CancelFunc
+	done     chan struct{}
+	stopOnce sync.Once
+}
+
+func startConfigFileWatcher(path string, interval time.Duration, onChange func(), getLogger func() *zap.Logger) *configFileWatcher {
+	if interval <= 0 {
+		interval = 5 * time.Second
+	}
+	logFn := func() *zap.Logger {
+		if getLogger != nil {
+			if lg := getLogger(); lg != nil {
+				return lg
+			}
+		}
+		if bootstrapLogger != nil {
+			return bootstrapLogger
+		}
+		return zap.NewNop()
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	w := &configFileWatcher{
+		cancel: cancel,
+		done:   make(chan struct{}),
+	}
+
+	baseline, err := snapshotConfigFile(path)
+	hasBaseline := err == nil
+	if err != nil && !os.IsNotExist(err) {
+		logFn().Error("config watcher file error", zap.Error(err))
+	}
+
+	go func() {
+		defer close(w.done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-ctx.Done():
+				if bootstrapLogger != nil {
+					bootstrapLogger.Info("config watcher closed")
+				}
+				return
+			case <-ticker.C:
+				cur, err := snapshotConfigFile(path)
+				if err != nil {
+					if !os.IsNotExist(err) {
+						logFn().Error("config watcher error", zap.Error(err))
+					}
+					continue
+				}
+				if !hasBaseline {
+					baseline = cur
+					hasBaseline = true
+					continue
+				}
+				if configSnapshotChanged(baseline, cur) {
+					baseline = cur
+					logFn().Info("config watcher change detected", zap.String("event", "WRITE"), zap.String("file", path))
+					if onChange != nil {
+						onChange()
+					}
+				}
+			}
+		}
+	}()
+
+	return w
+}
+
+// Close cancels the watcher loop and waits for its goroutine to exit.
+// It is idempotent and returns immediately without waiting for the poll interval.
+func (w *configFileWatcher) Close() {
+	if w == nil {
+		return
+	}
+	w.stopOnce.Do(func() {
+		w.cancel()
+	})
+	<-w.done
+}
 
 type runFlags struct {
 	dir     string // Project root directory // 项目根目录
@@ -91,51 +213,13 @@ func init() {
 			}
 
 			configChanged := make(chan struct{}, 1)
-			w := watcher.New()
+			w := startConfigFileWatcher(runEnv.config, 5*time.Second, func() {
+				select {
+				case configChanged <- struct{}{}:
+				default:
+				}
+			}, getLogger)
 			defer w.Close()
-
-			go func() {
-				// Set MaxEvents to 1 to receive at most 1 event in each listening cycle
-				// 将 SetMaxEvents 设置为 1，以便在每个监听周期中至多接收 1 个事件
-				// If SetMaxEvents is not set, all events are sent by default.
-				// 如果没有设置 SetMaxEvents，默认情况下会发送所有事件。
-				w.SetMaxEvents(1)
-
-				// Only notify write events.
-				// 只通知写入事件。
-				w.FilterOps(watcher.Write)
-
-				go func() {
-					for {
-						select {
-						case event := <-w.Event:
-							getLogger().Info("config watcher change detected", zap.String("event", event.Op.String()), zap.String("file", event.Path))
-							select {
-							case configChanged <- struct{}{}:
-							default:
-							}
-						case err := <-w.Error:
-							getLogger().Error("config watcher error", zap.Error(err))
-						case <-w.Closed:
-							bootstrapLogger.Info("config watcher closed")
-							return
-						}
-					}
-				}()
-
-				// Watch config.yaml file
-				// 监听 config.yaml 文件
-				if err := w.Add(runEnv.config); err != nil {
-					getLogger().Error("config watcher file error", zap.Error(err))
-					return
-				}
-
-				// Start watching
-				// 启动监听
-				if err := w.Start(time.Second * 5); err != nil {
-					getLogger().Error("config watcher start error", zap.Error(err))
-				}
-			}()
 
 			quit1 := make(chan os.Signal, 1)
 			signal.Notify(quit1, syscall.SIGINT, syscall.SIGTERM)

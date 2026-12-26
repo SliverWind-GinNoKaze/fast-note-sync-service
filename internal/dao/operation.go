@@ -1,6 +1,7 @@
 package dao
 
 import (
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"io"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/haierkeys/fast-note-sync-service/internal/domain"
 	"github.com/haierkeys/fast-note-sync-service/internal/model"
+	"github.com/haierkeys/fast-note-sync-service/pkg/timex"
 	"gorm.io/gorm"
 )
 
@@ -25,13 +27,27 @@ func operationReceipt(uid, vaultID int64, opID, action string, ctime, mtime int6
 			s = s[size:]
 		}
 	}
-	return model.OperationReceipt{Kind: strings.ToLower(strings.Split(action, "Commit")[0]), OperationKey: fmt.Sprintf("%x", key), Fingerprint: fmt.Sprintf("%x", h.Sum(nil)), VaultID: vaultID}
+	return model.OperationReceipt{
+		Kind:         strings.ToLower(strings.Split(action, "Commit")[0]),
+		OperationKey: fmt.Sprintf("%x", key),
+		Fingerprint:  fmt.Sprintf("%x", h.Sum(nil)),
+		VaultID:      vaultID,
+	}
 }
 
 // Lazily migrate only databases that receive strict commands. Avoid modifying
 // a legacy database just because the next binary was started.
 func (d *Dao) ensureReceiptSchema(key string, db *gorm.DB) error {
-	cacheKey := key + "#operation_receipt_v1"
+	cfg := d.resolveConfig(key)
+	var scope string
+	if cfg.Type == "sqlite" {
+		scope = d.resolveWriteQueueKey(key, cfg)
+	} else if schemaName, ok := d.extractUserSchema(key); ok {
+		scope = cfg.Type + ":" + schemaName
+	} else {
+		scope = cfg.Type + ":" + key
+	}
+	cacheKey := scope + "#operation_receipt_v2"
 	type migration struct {
 		once sync.Once
 		err  error
@@ -39,9 +55,10 @@ func (d *Dao) ensureReceiptSchema(key string, db *gorm.DB) error {
 	entry, _ := d.onceKeys.LoadOrStore(cacheKey, &migration{})
 	m := entry.(*migration)
 	m.once.Do(func() {
-		cfg := d.resolveConfig(key)
 		if cfg.AutoMigrate == nil || *cfg.AutoMigrate {
-			m.err = db.AutoMigrate(&model.OperationReceipt{}, &model.SyncOutbox{})
+			m.err = d.withRetryCtx(context.Background(), func() error {
+				return db.AutoMigrate(&model.OperationReceipt{}, &model.SyncOutbox{})
+			})
 		}
 	})
 	if m.err != nil {
@@ -83,10 +100,40 @@ func (d *Dao) commitOperation(db *gorm.DB, key string, receipt *model.OperationR
 		if err := write(tx, w); err != nil {
 			return err
 		}
+		if receipt.CreatedAt == 0 {
+			receipt.CreatedAt = timex.Now().UnixMilli()
+		}
 		if err := tx.Create(receipt).Error; err != nil {
 			return err
 		}
 		return enqueueSyncEvent(tx, receipt, receipt.Kind)
 	})
 	return replay, err
+}
+
+// PruneExpiredReceipts removes committed operation receipts older than olderThanMilli
+// that are no longer referenced by sync_outbox, bounding receipt table growth safely.
+func (d *Dao) PruneExpiredReceipts(ctx context.Context, uid int64, olderThanMilli int64) (int64, error) {
+	if olderThanMilli <= 0 {
+		return 0, nil
+	}
+	var total int64
+	err := d.visitSyncStores(uid, func(key string, _ *gorm.DB) error {
+		var deleted int64
+		if err := d.executeWriteByKeyWithRetry(ctx, uid, key, func(db *gorm.DB) error {
+			res := db.WithContext(ctx).
+				Where("created_at > 0 AND created_at < ? AND operation_key NOT IN (SELECT operation_key FROM sync_outbox)", olderThanMilli).
+				Delete(&model.OperationReceipt{})
+			if res.Error != nil {
+				return res.Error
+			}
+			deleted = res.RowsAffected
+			return nil
+		}); err != nil {
+			return err
+		}
+		total += deleted
+		return nil
+	})
+	return total, err
 }

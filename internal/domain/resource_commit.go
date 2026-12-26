@@ -9,15 +9,16 @@ var ErrUploadRequired = errors.New("attachment body required")
 
 // ResourceCommit carries server-validated identifiers. TempPath is server-owned only.
 type ResourceCommit struct {
-	OldPath                                                        string
-	VaultID, Ctime, Mtime, Size                                    int64
-	OpID, Path, PathHash, Expected, Content, ContentHash, TempPath string
+	OldPath                                                                        string
+	VaultID, Ctime, Mtime, Size                                                    int64
+	OpID, Path, PathHash, Expected, TargetExpected, Content, ContentHash, TempPath string
 }
 
 type CommittedResource struct {
 	Ctime, Mtime, Size              int64
 	ContentHash                     string
 	ID, LastTime                    int64
+	Revision                        string
 	Replay, Created, ContentChanged bool
 }
 

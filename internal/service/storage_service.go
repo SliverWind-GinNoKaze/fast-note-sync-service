@@ -7,6 +7,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -49,9 +50,16 @@ type StorageService interface {
 }
 
 type storageService struct {
-	repo       domain.StorageRepository // Storage repository // 存储仓库
-	config     *config.StorageConfig    // Storage configuration // 存储配置
-	userConfig *config.UserConfig       // User configuration (admin UID restriction) // 用户配置（管理员 UID 限制）
+	repo       domain.StorageRepository     // Storage repository // 存储仓库
+	config     *config.StorageConfig        // Storage configuration // 存储配置
+	userConfig *config.UserConfig           // User configuration (admin UID restriction) // 用户配置（管理员 UID 限制）
+	svcConfig  atomic.Pointer[ServiceConfig] // Live shared service config when bound // 绑定后的实时共享服务配置
+}
+
+// SetServiceConfig binds storageService to the shared live *ServiceConfig so runtime
+// updates to AdminUID are read race-freely without restart.
+func (s *storageService) SetServiceConfig(cfg *ServiceConfig) {
+	s.svcConfig.Store(cfg)
 }
 
 // NewStorageService creates StorageService instance
@@ -234,7 +242,13 @@ func (s *storageService) canUseLocalFS(uid int64) bool {
 	if s.config == nil || !s.config.LocalFS.IsEnabled {
 		return false
 	}
-	if s.userConfig != nil && s.userConfig.AdminUID > 0 && uid != int64(s.userConfig.AdminUID) {
+	adminUID := 0
+	if cfg := s.svcConfig.Load(); cfg != nil {
+		adminUID = cfg.UserConfig().AdminUID
+	} else if s.userConfig != nil {
+		adminUID = s.userConfig.AdminUID
+	}
+	if adminUID > 0 && uid != int64(adminUID) {
 		return false
 	}
 	return true

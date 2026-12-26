@@ -213,6 +213,7 @@ func (s *noteService) domainToDTO(note *domain.Note) *dto.NoteDTO {
 		ClientType:       note.ClientType,
 		ClientVersion:    note.ClientVersion,
 		UpdatedTimestamp: note.UpdatedTimestamp,
+		Revision:         note.Revision,
 		UpdatedAt:        timex.Time(note.UpdatedAt),
 		CreatedAt:        timex.Time(note.CreatedAt),
 	}
@@ -237,6 +238,7 @@ func (s *noteService) domainToNoContentDTO(note *domain.Note) *dto.NoteNoContent
 		ClientType:       note.ClientType,
 		ClientVersion:    note.ClientVersion,
 		UpdatedTimestamp: note.UpdatedTimestamp,
+		Revision:         note.Revision,
 		UpdatedAt:        timex.Time(note.UpdatedAt),
 		CreatedAt:        timex.Time(note.CreatedAt),
 	}
@@ -316,6 +318,15 @@ func (s *noteService) evalUpdateCheck(ctx context.Context, uid int64, note *doma
 		// 检查笔记是否已删除（软删墓碑时间仲裁，PR #480）
 		if note.Action == domain.NoteActionDelete {
 			if isStaleOverTombstone(params.Mtime, params.Ctime, note.UpdatedTimestamp) {
+				zap.L().Info("stale revive rejected",
+					zap.Int64(logger.FieldUID, uid),
+					zap.String(logger.FieldPath, note.Path),
+					zap.String(logger.FieldMethod, "NoteService.UpdateCheck"),
+					zap.Int64("mtime", params.Mtime),
+					zap.Int64("ctime", params.Ctime),
+					zap.Int64("deletedAt", note.UpdatedTimestamp),
+					zap.String("clientName", s.clientName),
+				)
 				return "Delete", noteDTO, nil
 			}
 			return "Create", nil, nil
@@ -416,6 +427,15 @@ func (s *noteService) modifyOrCreateLocked(ctx context.Context, uid, vaultID int
 		// Tombstone time arbitration: prevent stale offline clients from resurrecting deleted notes (PR #480).
 		// 软删墓碑时间仲裁：拒绝陈旧客户端复活已删除笔记，返回已删除 DTO 供 WS 收敛（PR #480）。
 		if mtimeCheck && note.Action == domain.NoteActionDelete && isStaleOverTombstone(params.Mtime, params.Ctime, note.UpdatedTimestamp) {
+			zap.L().Info("stale revive rejected",
+				zap.Int64(logger.FieldUID, uid),
+				zap.String(logger.FieldPath, note.Path),
+				zap.String(logger.FieldMethod, "NoteService.ModifyOrCreate"),
+				zap.Int64("mtime", params.Mtime),
+				zap.Int64("ctime", params.Ctime),
+				zap.Int64("deletedAt", note.UpdatedTimestamp),
+				zap.String("clientName", s.clientName),
+			)
 			return false, s.domainToDTO(note), nil
 		}
 
@@ -890,7 +910,7 @@ func (s *noteService) Cleanup(ctx context.Context, uid int64) error {
 	if s.config == nil {
 		return nil
 	}
-	retentionTimeStr := s.config.App.SoftDeleteRetentionTime
+	retentionTimeStr := s.config.AppConfig().SoftDeleteRetentionTime
 	if retentionTimeStr == "" || retentionTimeStr == "0" {
 		return nil
 	}

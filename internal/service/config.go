@@ -2,19 +2,106 @@
 // Package service 实现业务逻辑层
 package service
 
+import "sync"
+
 // ServiceConfig service layer configuration
 // ServiceConfig 服务层配置
 type ServiceConfig struct {
+	mu    sync.RWMutex
 	User  UserServiceConfig  // User related config // 用户相关配置
 	App   AppServiceConfig   // App related config // 应用相关配置
 	Token TokenServiceConfig // Token related config // Token 相关配置
 }
 
+// ServiceConfigBinder allows services whose constructors accept a sub-config snapshot
+// (e.g. TokenService, NoteHistoryService, StorageService) to bind to the shared live
+// *ServiceConfig so runtime admin config updates take effect immediately without restart.
+// ServiceConfigBinder 允许构造函数接收子配置快照的服务绑定到共享的实时 *ServiceConfig，
+// 使运行时后台配置更新无需重启即可立即生效。
+type ServiceConfigBinder interface {
+	SetServiceConfig(cfg *ServiceConfig)
+}
+
+func cloneIntPtr(v *int) *int {
+	if v == nil {
+		return nil
+	}
+	cp := *v
+	return &cp
+}
+
+func cloneBoolPtr(v *bool) *bool {
+	if v == nil {
+		return nil
+	}
+	cp := *v
+	return &cp
+}
+
+// UserConfig returns a race-free snapshot of UserServiceConfig.
+// UserConfig 返回并发安全的 UserServiceConfig 快照。
+func (c *ServiceConfig) UserConfig() UserServiceConfig {
+	if c == nil {
+		return UserServiceConfig{}
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	userCfg := c.User
+	userCfg.PasswordLoginIsEnable = cloneBoolPtr(userCfg.PasswordLoginIsEnable)
+	return userCfg
+}
+
+// AppConfig returns a race-free snapshot of AppServiceConfig.
+// AppConfig 返回并发安全的 AppServiceConfig 快照。
+func (c *ServiceConfig) AppConfig() AppServiceConfig {
+	if c == nil {
+		return AppServiceConfig{}
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	appCfg := c.App
+	appCfg.HistoryKeepVersions = cloneIntPtr(appCfg.HistoryKeepVersions)
+	return appCfg
+}
+
+// TokenConfig returns a race-free snapshot of TokenServiceConfig.
+// TokenConfig 返回并发安全的 TokenServiceConfig 快照。
+func (c *ServiceConfig) TokenConfig() TokenServiceConfig {
+	if c == nil {
+		return TokenServiceConfig{}
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.Token
+}
+
+// Update atomically replaces the live User, App, and Token sub-configs under a write lock.
+// Update 在写锁保护下原子替换运行时的 User、App 和 Token 子配置。
+func (c *ServiceConfig) Update(user UserServiceConfig, app AppServiceConfig, token TokenServiceConfig) {
+	if c == nil {
+		return
+	}
+	user.PasswordLoginIsEnable = cloneBoolPtr(user.PasswordLoginIsEnable)
+	app.HistoryKeepVersions = cloneIntPtr(app.HistoryKeepVersions)
+	c.mu.Lock()
+	c.User = user
+	c.App = app
+	c.Token = token
+	c.mu.Unlock()
+}
+
 // UserServiceConfig user service configuration
 // UserServiceConfig 用户服务配置
 type UserServiceConfig struct {
-	RegisterIsEnable bool // Whether registration is enabled // 注册是否启用
-	AdminUID         int  // Admin UID, 0 means no restriction // 管理员 UID，0 表示不限制
+	PasswordLoginIsEnable *bool // nil means enabled // nil 表示开启
+	RegisterIsEnable      bool  // Whether registration is enabled // 注册是否启用
+	AdminUID              int   // Admin UID, 0 means no restriction // 管理员 UID，0 表示不限制
+}
+
+// PasswordLoginEnabled reports whether local password login is enabled (nil defaults to true).
+// PasswordLoginEnabled 报告是否允许本地密码登录（nil 默认为开启）。
+func (c UserServiceConfig) PasswordLoginEnabled() bool {
+	return c.PasswordLoginIsEnable == nil || *c.PasswordLoginIsEnable
 }
 
 // TokenServiceConfig token service configuration for WebGUI auto-issued login tokens

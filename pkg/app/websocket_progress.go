@@ -131,6 +131,9 @@ func (c *WebsocketClient) sendProgress(action, vault string, data any) {
 }
 
 func (w *WebsocketServer) syncWatch(c *WebsocketClient, msg *WebSocketMessage) {
+	if c.VersionBlockedError() != nil {
+		return
+	}
 	p, ok := c.parseProgressRequest(msg)
 	if !ok {
 		return

@@ -107,13 +107,13 @@ func TestMethodLimiters_ActiveAndDeadPaths(t *testing.T) {
 		"/api/user/auth/oidc/start",
 		"/api/user/auth/oidc/start/:providerID",
 	} {
-		_, ok := methodLimiters.GetBucket(route + ":192.0.2.1")
+		_, ok := methodLimiters.GetBucket(route + "\x00192.0.2.1")
 		assert.True(t, ok, "expected rate limiter bucket for %s", route)
 	}
 
 	// Dead paths must have been removed
 	for _, dead := range []string{"/auth", "/api/share/verify"} {
-		_, ok := methodLimiters.GetBucket(dead + ":192.0.2.1")
+		_, ok := methodLimiters.GetBucket(dead + "\x00192.0.2.1")
 		assert.False(t, ok, "dead path %s must not remain in methodLimiters", dead)
 	}
 }

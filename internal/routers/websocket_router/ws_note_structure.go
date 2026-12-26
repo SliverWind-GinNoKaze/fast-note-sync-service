@@ -19,7 +19,7 @@ func (h *NoteWSHandler) NoteStructureCommit(c *pkgapp.WebsocketClient, msg *pkga
 		fail(code.ErrorInvalidParams)
 		return
 	}
-	if cfg := h.App.Config(); cfg == nil || !cfg.Server.RequireNoteCommit {
+	if cfg := h.App.Config(); cfg == nil || !cfg.Server.NoteCommitEnabled() {
 		fail(code.ErrorInvalidParams.WithDetails("NOTE_COMMIT_DISABLED"))
 		return
 	}
@@ -34,16 +34,16 @@ func (h *NoteWSHandler) NoteStructureCommit(c *pkgapp.WebsocketClient, msg *pkga
 		return
 	}
 	c.FlushSyncJournal(p.Vault)
-	var data any = dto.NoteDeleteAckMessage{LastTime: n.UpdatedTimestamp, Path: n.Path, PathHash: n.PathHash, ClientOpID: p.ClientOpID}
+	var data any = dto.NoteDeleteAckMessage{LastTime: n.UpdatedTimestamp, Path: n.Path, PathHash: n.PathHash, ClientOpID: p.ClientOpID, Revision: n.Revision}
 	if rename {
-		data = dto.NoteRenameAckMessage{LastTime: n.UpdatedTimestamp, Path: n.Path, PathHash: n.PathHash, ClientOpID: p.ClientOpID}
+		data = dto.NoteRenameAckMessage{LastTime: n.UpdatedTimestamp, Path: n.Path, PathHash: n.PathHash, ClientOpID: p.ClientOpID, Revision: n.Revision}
 	}
 	c.ToResponse(code.Success.WithData(data).WithVault(p.Vault).WithContext(p.Context), ack)
 	if replay {
 		return
 	}
 	if rename {
-		c.BroadcastCommitted(code.Success.WithData(dto.NoteSyncRenameMessage{Path: n.Path, PathHash: n.PathHash, OldPath: p.OldPath, OldPathHash: util.EncodeHash32(p.OldPath), ContentHash: n.ContentHash, Ctime: n.Ctime, Mtime: n.Mtime, Size: n.Size, UpdatedTimestamp: n.UpdatedTimestamp}).WithVault(p.Vault), true, NoteSyncRename)
+		c.BroadcastCommitted(code.Success.WithData(dto.NoteSyncRenameMessage{Path: n.Path, PathHash: n.PathHash, OldPath: p.OldPath, OldPathHash: util.EncodeHash32(p.OldPath), ContentHash: n.ContentHash, Ctime: n.Ctime, Mtime: n.Mtime, Size: n.Size, UpdatedTimestamp: n.UpdatedTimestamp, Revision: n.Revision}).WithVault(p.Vault), true, NoteSyncRename)
 	} else {
 		c.BroadcastCommitted(code.Success.WithData(dto.NoteSyncDeleteMessage{Path: n.Path, PathHash: n.PathHash, Ctime: n.Ctime, Mtime: n.Mtime, Size: n.Size, UpdatedTimestamp: n.UpdatedTimestamp}).WithVault(p.Vault), true, NoteSyncDelete)
 	}

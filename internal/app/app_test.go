@@ -1,11 +1,19 @@
 package app
 
 import (
+	"context"
+	"embed"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/haierkeys/fast-note-sync-service/internal/dao"
+	"github.com/haierkeys/fast-note-sync-service/internal/dto"
 	pkgapp "github.com/haierkeys/fast-note-sync-service/pkg/app"
+	"github.com/haierkeys/fast-note-sync-service/pkg/code"
+	"github.com/haierkeys/fast-note-sync-service/pkg/util"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 )
@@ -125,4 +133,118 @@ func TestApp_ConcurrentSetAndGetWSS(t *testing.T) {
 	}
 	wg.Wait()
 	require.NotNil(t, a.GetWSS())
+}
+
+func TestApp_SyncServiceConfig_PropagatesToLiveServices(t *testing.T) {
+	t.Chdir(t.TempDir())
+	require.NoError(t, os.MkdirAll("storage/database", 0755))
+
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(cfgPath, []byte(`
+user:
+  register-is-enable: true
+  admin-uid: 0
+app:
+  fts-bleve-enabled: false
+  soft-delete-retention-time: "90d"
+  history-keep-versions: 100
+  history-save-delay: "10s"
+security:
+  auth-token-key: "test-auth-key"
+  share-token-key: "test-share-key"
+  share-token-expiry: "30d"
+  webgui-login-token-expiry: "7d"
+  webgui-login-token-bind-ip: true
+database:
+  type: sqlite
+  path: storage/database/db.sqlite3
+  enable-write-queue: true
+`), 0644))
+
+	cfg, _, err := LoadConfig(cfgPath)
+	require.NoError(t, err)
+	db, err := dao.NewEngine(cfg.Database, zap.NewNop())
+	require.NoError(t, err)
+
+	var emptyFS embed.FS
+	a, err := NewApp(cfg, zap.NewNop(), db, emptyFS)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = a.Close() })
+
+	ctx := context.Background()
+
+	// 1. Initially registerIsEnable=true, adminUid=0 with 0 users -> open.
+	require.True(t, a.UserService.IsRegisterEnabled(ctx))
+
+	// Register user 1 -> with adminUid=0, registration closes immediately.
+	u1, err := a.UserService.Register(ctx, &dto.UserCreateRequest{
+		Email:           "u1@example.com",
+		Username:        "user1",
+		Password:        "SecretPass123!",
+		ConfirmPassword: "SecretPass123!",
+	}, "127.0.0.1", "web", "ua")
+	require.NoError(t, err)
+	require.Equal(t, int64(1), u1.UID)
+	require.False(t, a.UserService.IsRegisterEnabled(ctx))
+
+	// Second user is rejected while adminUid=0.
+	_, err = a.UserService.Register(ctx, &dto.UserCreateRequest{
+		Email:           "u2@example.com",
+		Username:        "user2",
+		Password:        "SecretPass123!",
+		ConfirmPassword: "SecretPass123!",
+	}, "127.0.0.1", "web", "ua")
+	require.ErrorIs(t, err, code.ErrorUserRegisterIsDisable)
+
+	// 2. Hot-reload: set adminUid=1, registerIsEnable=true, and updated token/history/share settings.
+	a.LockConfig()
+	cfg.User.AdminUID = 1
+	cfg.User.RegisterIsEnable = true
+	cfg.App.SoftDeleteRetentionTime = "14d"
+	cfg.App.HistoryKeepVersions = util.Ptr(250)
+	cfg.App.HistorySaveDelay = "30s"
+	cfg.Security.ShareTokenExpiry = "12h"
+	cfg.Security.WebGUILoginTokenExpiry = "48h"
+	cfg.Security.WebGUILoginTokenBindIP = util.Ptr(false)
+	a.SyncServiceConfigLocked()
+	a.UnlockConfig()
+
+	// UserService immediately sees open registration without restart, and user 2 can register.
+	require.True(t, a.UserService.IsRegisterEnabled(ctx))
+	u2, err := a.UserService.Register(ctx, &dto.UserCreateRequest{
+		Email:           "u2@example.com",
+		Username:        "user2",
+		Password:        "SecretPass123!",
+		ConfirmPassword: "SecretPass123!",
+	}, "127.0.0.1", "web", "ua")
+	require.NoError(t, err)
+	require.Equal(t, int64(2), u2.UID)
+
+	// TokenService immediately sees updated expiry (48h) and bindIP=false.
+	tok, _, err := a.TokenService.CreateForLogin(ctx, u1.UID, "web", "198.51.100.5", "ua")
+	require.NoError(t, err)
+	require.Empty(t, tok.BoundIP)
+	require.InDelta(t, (48 * time.Hour).Seconds(), time.Until(tok.ExpiredAt).Seconds(), 10)
+
+	// TokenManager immediately sees updated ShareTokenExpiry (12h).
+	shareTok, err := a.TokenManager.ShareGenerate(99, u1.UID, map[string][]string{"note": {"1"}})
+	require.NoError(t, err)
+	parsedShare, err := a.TokenManager.ShareParse(shareTok)
+	require.NoError(t, err)
+	require.InDelta(t, (12 * time.Hour).Seconds(), time.Until(parsedShare.ExpiresAt).Seconds(), 10)
+
+	// 3. Hot-reload: toggle registerIsEnable=false -> immediately blocks user 3 without restart.
+	a.LockConfig()
+	cfg.User.RegisterIsEnable = false
+	a.SyncServiceConfigLocked()
+	a.UnlockConfig()
+
+	require.False(t, a.UserService.IsRegisterEnabled(ctx))
+	_, err = a.UserService.Register(ctx, &dto.UserCreateRequest{
+		Email:           "u3@example.com",
+		Username:        "user3",
+		Password:        "SecretPass123!",
+		ConfirmPassword: "SecretPass123!",
+	}, "127.0.0.1", "web", "ua")
+	require.ErrorIs(t, err, code.ErrorUserRegisterIsDisable)
 }

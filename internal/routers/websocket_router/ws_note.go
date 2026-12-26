@@ -162,6 +162,7 @@ func (h *NoteWSHandler) NoteModify(c *pkgapp.WebsocketClient, msg *pkgapp.WebSoc
 					Path:       params.Path,
 					PathHash:   params.PathHash,
 					ClientOpID: params.ClientOpID,
+					Revision:   computeNoteDTORevision(h.App, c.User.UID, nodeCheck),
 				}).WithVault(params.Vault).WithContext(params.Context), string(NoteModifyAck))
 				return
 			}
@@ -481,6 +482,7 @@ func (h *NoteWSHandler) NoteModify(c *pkgapp.WebsocketClient, msg *pkgapp.WebSoc
 				Path:       note.Path,
 				PathHash:   note.PathHash,
 				ClientOpID: params.ClientOpID,
+				Revision:   computeNoteDTORevision(h.App, c.User.UID, note),
 			}).WithVault(params.Vault).WithContext(params.Context), string(NoteModifyAck))
 			c.ToResponse(code.Success.WithData(dto.NoteSyncDeleteMessage{
 				Path:             note.Path,
@@ -495,11 +497,13 @@ func (h *NoteWSHandler) NoteModify(c *pkgapp.WebsocketClient, msg *pkgapp.WebSoc
 
 		// 通知发送方上传已确认，携带 lastTime 和 path 供客户端更新 hashManager
 		// Notify sender of successful write with lastTime and path for client hashManager update
+		noteRev := computeTextRevision(note.UpdatedTimestamp, note.Mtime, note.Content)
 		c.ToResponse(code.Success.WithData(dto.NoteModifyAckMessage{
 			LastTime:   note.UpdatedTimestamp,
 			Path:       note.Path,
 			PathHash:   note.PathHash,
 			ClientOpID: params.ClientOpID,
+			Revision:   noteRev,
 		}).WithVault(params.Vault).WithContext(params.Context), string(NoteModifyAck))
 		c.BroadcastResponse(code.Success.WithData(
 			dto.NoteSyncModifyMessage{
@@ -510,6 +514,7 @@ func (h *NoteWSHandler) NoteModify(c *pkgapp.WebsocketClient, msg *pkgapp.WebSoc
 				Ctime:            note.Ctime,
 				Mtime:            note.Mtime,
 				UpdatedTimestamp: note.UpdatedTimestamp,
+				Revision:         noteRev,
 			},
 		).WithVault(params.Vault), isExcludeSelf, NoteSyncModify)
 		return
@@ -527,6 +532,7 @@ func (h *NoteWSHandler) NoteModify(c *pkgapp.WebsocketClient, msg *pkgapp.WebSoc
 				Ctime:            nodeCheck.Ctime,
 				Mtime:            nodeCheck.Mtime,
 				UpdatedTimestamp: nodeCheck.UpdatedTimestamp,
+				Revision:         computeNoteDTORevision(h.App, c.User.UID, nodeCheck),
 			},
 		).WithVault(params.Vault).WithContext(params.Context), NoteSyncMtime)
 		return
@@ -534,11 +540,16 @@ func (h *NoteWSHandler) NoteModify(c *pkgapp.WebsocketClient, msg *pkgapp.WebSoc
 		// SuccessNoUpdate 场景也需发 NoteModifyAck，避免客户端 pendingNoteModifies 条目泄漏导致无限重传
 		// SuccessNoUpdate also needs NoteModifyAck to prevent client pendingNoteModifies leak causing infinite re-upload
 		if nodeCheck != nil {
+			var noteRev string
+			if checkParams.Mtime <= nodeCheck.Mtime {
+				noteRev = computeNoteDTORevision(h.App, c.User.UID, nodeCheck)
+			}
 			c.ToResponse(code.Success.WithData(dto.NoteModifyAckMessage{
 				LastTime:   nodeCheck.UpdatedTimestamp,
 				Path:       params.Path,
 				PathHash:   params.PathHash,
 				ClientOpID: params.ClientOpID,
+				Revision:   noteRev,
 			}).WithVault(params.Vault).WithContext(params.Context), string(NoteModifyAck))
 		} else {
 			c.ToResponse(code.SuccessNoUpdate.WithVault(params.Vault).WithContext(params.Context))
@@ -628,6 +639,7 @@ func (h *NoteWSHandler) NoteModifyCheck(c *pkgapp.WebsocketClient, msg *pkgapp.W
 				Ctime:            nodeCheck.Ctime,
 				Mtime:            nodeCheck.Mtime,
 				UpdatedTimestamp: nodeCheck.UpdatedTimestamp,
+				Revision:         computeNoteDTORevision(h.App, c.User.UID, nodeCheck),
 			},
 		)), NoteSyncMtime)
 		return
@@ -689,6 +701,7 @@ func (h *NoteWSHandler) NoteDelete(c *pkgapp.WebsocketClient, msg *pkgapp.WebSoc
 		Path:       note.Path,
 		PathHash:   note.PathHash,
 		ClientOpID: params.ClientOpID,
+		Revision:   computeNoteDTORevision(h.App, c.User.UID, note),
 	}).WithVault(params.Vault).WithContext(params.Context), string(NoteDeleteAck))
 	c.BroadcastResponse(code.Success.WithData(
 		dto.NoteSyncDeleteMessage{
@@ -743,11 +756,13 @@ func (h *NoteWSHandler) NoteRename(c *pkgapp.WebsocketClient, msg *pkgapp.WebSoc
 
 	// 通知发送方重命名已确认，携带 lastTime 供客户端 FIFO 队列更新 hashManager
 	// Notify sender of successful rename with lastTime for client FIFO queue hashManager update
+	noteRev := computeNoteDTORevision(h.App, uid, newNote)
 	c.ToResponse(code.Success.WithData(dto.NoteRenameAckMessage{
 		LastTime:   newNote.UpdatedTimestamp,
 		Path:       newNote.Path,
 		PathHash:   newNote.PathHash,
 		ClientOpID: params.ClientOpID,
+		Revision:   noteRev,
 	}).WithVault(params.Vault).WithContext(params.Context), string(NoteRenameAck))
 	c.BroadcastResponse(code.Success.WithData(
 		dto.NoteSyncRenameMessage{
@@ -760,6 +775,7 @@ func (h *NoteWSHandler) NoteRename(c *pkgapp.WebsocketClient, msg *pkgapp.WebSoc
 			UpdatedTimestamp: newNote.UpdatedTimestamp,
 			OldPath:          oldNote.Path,
 			OldPathHash:      oldNote.PathHash,
+			Revision:         noteRev,
 		},
 	).WithVault(params.Vault), true, NoteSyncRename)
 }
@@ -793,6 +809,7 @@ func (h *NoteWSHandler) NoteRePush(c *pkgapp.WebsocketClient, msg *pkgapp.WebSoc
 				Ctime:            note.Ctime,
 				Mtime:            note.Mtime,
 				UpdatedTimestamp: note.UpdatedTimestamp,
+				Revision:         computeTextRevision(note.UpdatedTimestamp, note.Mtime, note.Content),
 			},
 		).WithVault(params.Vault), NoteSyncModify)
 	} else {
@@ -1067,6 +1084,7 @@ func (h *NoteWSHandler) doNoteSync(c *pkgapp.WebsocketClient, params *dto.NoteSy
 						Ctime:            note.Ctime,
 						Mtime:            note.Mtime,
 						UpdatedTimestamp: note.UpdatedTimestamp,
+						Revision:         computeTextRevision(note.UpdatedTimestamp, note.Mtime, note.Content),
 					},
 				})
 				needModifyCount++
@@ -1214,6 +1232,7 @@ func (h *NoteWSHandler) doNoteSync(c *pkgapp.WebsocketClient, params *dto.NoteSy
 							Ctime:            note.Ctime,
 							Mtime:            note.Mtime,
 							UpdatedTimestamp: note.UpdatedTimestamp,
+							Revision:         computeNoteDTORevision(h.App, c.User.UID, note),
 						},
 					})
 					needSyncMtimeCount++
@@ -1319,12 +1338,17 @@ func (h *NoteWSHandler) NoteSyncPageAck(c *pkgapp.WebsocketClient, msg *pkgapp.W
 
 	entry, ok := syncDownloadGet(c.User.UID, params.Context, "note")
 	if !ok {
-		h.App.Logger().Warn("NoteSyncPageAck: sync download entry not found, sending terminal page",
+		h.App.Logger().Warn("NoteSyncPageAck: sync download entry not found, sending empty NoteSyncEnd",
 			zap.String(logger.FieldTraceID, c.TraceID),
 			zap.String("context", params.Context),
 			zap.String("vault", params.Vault),
 			zap.Int("pageIndex", params.PageIndex))
-		sendTerminalSyncPageFunc(c, "note", params.Vault, params.Context, params.PageIndex+1, h.App.Config().App.SyncDownChunkNum)
+		// When the in-memory pagination cache has expired (e.g., server restart or 24h eviction),
+		// reply with an all-zero NoteSyncEnd carrying vault and context so clients reset pagination
+		// without falsely advancing lastSyncTime or skipping missing pages (PR #492).
+		// 内存态分页缓存失效（服务重启/超时驱逐）时，回一条携带 vault/context 的全 0 NoteSyncEnd，
+		// 避免客户端误判末页推进 lastTime 漏页或陷入 15s 重发死循环。
+		c.ToResponse(code.Success.WithData(dto.NoteSyncEndMessage{LastTime: 0}).WithVault(params.Vault).WithContext(params.Context), NoteSyncEnd)
 		return
 	}
 

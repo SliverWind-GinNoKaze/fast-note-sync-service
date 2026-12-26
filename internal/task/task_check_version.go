@@ -11,13 +11,18 @@ import (
 
 	"github.com/haierkeys/fast-note-sync-service/internal/app"
 	pkgapp "github.com/haierkeys/fast-note-sync-service/pkg/app"
+	"github.com/haierkeys/fast-note-sync-service/pkg/fileurl"
 	"go.uber.org/zap"
 	"golang.org/x/mod/semver"
 )
 
 const (
-	AlteredServiceReleaseURL = "https://api.github.com/repos/SliverWind-GinNoKaze/fast-note-sync-service/releases"
-	AlteredPluginReleaseURL  = "https://api.github.com/repos/SliverWind-GinNoKaze/obsidian-fast-note-sync/releases"
+	AlteredServiceRepoPath   = "SliverWind-GinNoKaze/fast-note-sync-service"
+	AlteredServiceRepoURL    = "https://github.com/" + AlteredServiceRepoPath
+	AlteredPluginRepoPath    = "SliverWind-GinNoKaze/obsidian-fast-note-sync"
+	AlteredPluginRepoURL     = "https://github.com/" + AlteredPluginRepoPath
+	AlteredServiceReleaseURL = "https://api.github.com/repos/" + AlteredServiceRepoPath + "/releases"
+	AlteredPluginReleaseURL  = "https://api.github.com/repos/" + AlteredPluginRepoPath + "/releases"
 	GitHubServiceReleaseURL  = "https://api.github.com/repos/haierkeys/fast-note-sync-service/releases"
 	GitHubPluginReleaseURL   = "https://api.github.com/repos/haierkeys/obsidian-fast-note-sync/releases"
 	ServiceRepoPath          = "haierkeys/fast-note-sync-service"
@@ -95,19 +100,33 @@ func (t *CheckVersionTask) Run(ctx context.Context) error {
 	// 主源由 SourceSelector 决定（auto 模式探测真实 release 接口 + 延迟感知切换）。
 	// 下方 task 层 fallback 保证即使探测选错源，也会回退另一源重试一次。
 	pullSource := strings.ToLower(strings.TrimSpace(t.app.Config().App.PullSource))
+	isAltered := pullSource == fileurl.SourceAltered
 	githubFirst := t.app.IsPullFromGitHub()
 	serviceGitHubURL := GitHubServiceReleaseURL
 	pluginGitHubURL := GitHubPluginReleaseURL
-	if pullSource == "altered" {
+	if isAltered {
 		serviceGitHubURL = AlteredServiceReleaseURL
 		pluginGitHubURL = AlteredPluginReleaseURL
 		githubFirst = true
 	}
 
-	// Service releases (with fallback)
-	// 服务端版本（带回退）
-	serviceUsedGitHub, serviceReleases, serviceLink, serviceChangelog, serviceChangelogContent, err :=
-		t.fetchReleasesWithFallback(ctx, serviceGitHubURL, CNBServiceReleaseURL, CNBServiceToken, true, githubFirst)
+	// Service releases (with fallback; altered mode stays pinned to Altered repo so it never mixes upstream CNB releases)
+	// 服务端版本（带回退；altered 模式仅拉取 Altered 仓库，避免回退到上游 CNB 混入原版版本）
+	var (
+		serviceUsedGitHub       bool
+		serviceReleases         []pkgapp.HistoricalVersion
+		serviceLink             string
+		serviceChangelog        string
+		serviceChangelogContent string
+		err                     error
+	)
+	if isAltered {
+		serviceReleases, serviceLink, serviceChangelog, serviceChangelogContent, serviceUsedGitHub, err =
+			t.tryFetch(ctx, serviceGitHubURL, "", "", true, true, true)
+	} else {
+		serviceUsedGitHub, serviceReleases, serviceLink, serviceChangelog, serviceChangelogContent, err =
+			t.fetchReleasesWithFallback(ctx, serviceGitHubURL, CNBServiceReleaseURL, CNBServiceToken, true, githubFirst, false)
+	}
 	if err != nil {
 		return fmt.Errorf("fetch service releases: %w", err)
 	}
@@ -115,8 +134,20 @@ func (t *CheckVersionTask) Run(ctx context.Context) error {
 	// Plugin releases (prefer the same source the service fetch actually used,
 	// so service & plugin versions come from the same mirror)
 	// 插件版本（优先用服务端实际命中的源，保证服务端与插件版本来自同一镜像）
-	pluginReleases, pluginLink, pluginChangelog, pluginChangelogContent, perr :=
-		t.fetchReleasesWithFallbackLinksOnly(ctx, pluginGitHubURL, CNBPluginReleaseURL, CNBPluginToken, false, serviceUsedGitHub)
+	var (
+		pluginReleases         []pkgapp.HistoricalVersion
+		pluginLink             string
+		pluginChangelog        string
+		pluginChangelogContent string
+		perr                   error
+	)
+	if isAltered {
+		pluginReleases, pluginLink, pluginChangelog, pluginChangelogContent, _, perr =
+			t.tryFetch(ctx, pluginGitHubURL, "", "", false, true, true)
+	} else {
+		pluginReleases, pluginLink, pluginChangelog, pluginChangelogContent, perr =
+			t.fetchReleasesWithFallbackLinksOnly(ctx, pluginGitHubURL, CNBPluginReleaseURL, CNBPluginToken, false, serviceUsedGitHub, false)
+	}
 	if perr != nil {
 		// Plugin version is best-effort; don't fail the whole task if only plugin fetch errors.
 		// 插件版本尽力而为：仅插件抓取失败不应导致整个任务失败。
@@ -182,9 +213,9 @@ func (t *CheckVersionTask) Run(ctx context.Context) error {
 // fetchReleasesWithFallback 先试主源；失败或为空时回退另一源重试一次。
 // 返回实际命中的源、已过滤的 release 列表，以及最新版的 link/changelog。
 func (t *CheckVersionTask) fetchReleasesWithFallback(
-	ctx context.Context, ghURL, cnbURL, cnbToken string, isService, githubFirst bool,
+	ctx context.Context, ghURL, cnbURL, cnbToken string, isService, githubFirst, isAltered bool,
 ) (usedGitHub bool, releases []pkgapp.HistoricalVersion, link, changelogLink, changelogContent string, err error) {
-	releases, link, changelogLink, changelogContent, usedGitHub, err = t.tryFetch(ctx, ghURL, cnbURL, cnbToken, isService, githubFirst)
+	releases, link, changelogLink, changelogContent, usedGitHub, err = t.tryFetch(ctx, ghURL, cnbURL, cnbToken, isService, githubFirst, isAltered)
 	if err == nil && len(releases) > 0 {
 		return usedGitHub, releases, link, changelogLink, changelogContent, nil
 	}
@@ -201,7 +232,7 @@ func (t *CheckVersionTask) fetchReleasesWithFallback(
 
 	// fallback to the other source
 	// 回退另一源
-	releases, link, changelogLink, changelogContent, usedGitHub, ferr := t.tryFetch(ctx, ghURL, cnbURL, cnbToken, isService, !githubFirst)
+	releases, link, changelogLink, changelogContent, usedGitHub, ferr := t.tryFetch(ctx, ghURL, cnbURL, cnbToken, isService, !githubFirst, isAltered)
 	if ferr != nil {
 		if err == nil {
 			err = ferr
@@ -217,16 +248,16 @@ func (t *CheckVersionTask) fetchReleasesWithFallback(
 // fetchReleasesWithFallbackLinksOnly 与 fetchReleasesWithFallback 行为相同，
 // 供不需要 usedGitHub 的调用点使用（语义清晰）。
 func (t *CheckVersionTask) fetchReleasesWithFallbackLinksOnly(
-	ctx context.Context, ghURL, cnbURL, cnbToken string, isService, githubFirst bool,
+	ctx context.Context, ghURL, cnbURL, cnbToken string, isService, githubFirst, isAltered bool,
 ) ([]pkgapp.HistoricalVersion, string, string, string, error) {
-	_, releases, link, cl, clc, err := t.fetchReleasesWithFallback(ctx, ghURL, cnbURL, cnbToken, isService, githubFirst)
+	_, releases, link, cl, clc, err := t.fetchReleasesWithFallback(ctx, ghURL, cnbURL, cnbToken, isService, githubFirst, isAltered)
 	return releases, link, cl, clc, err
 }
 
 // tryFetch fetches from exactly one source (github or cnb) and assembles links.
 // tryFetch 只从一个源抓取（github 或 cnb）并拼装链接。
 func (t *CheckVersionTask) tryFetch(
-	ctx context.Context, ghURL, cnbURL, cnbToken string, isService, useGitHub bool,
+	ctx context.Context, ghURL, cnbURL, cnbToken string, isService, useGitHub, isAltered bool,
 ) (releases []pkgapp.HistoricalVersion, link, changelogLink, changelogContent string, usedGitHub bool, err error) {
 	if useGitHub {
 		releases, err = t.fetchGitHubReleasesCtx(ctx, ghURL)
@@ -236,14 +267,14 @@ func (t *CheckVersionTask) tryFetch(
 	if err != nil {
 		return nil, "", "", "", useGitHub, err
 	}
-	link, changelogLink, changelogContent = buildLinks(releases, isService, useGitHub)
+	link, changelogLink, changelogContent = buildLinks(releases, isService, useGitHub, isAltered)
 	return releases, link, changelogLink, changelogContent, useGitHub, nil
 }
 
 // buildLinks assembles the release page / changelog URLs for the latest release,
 // depending on which source it came from.
 // buildLinks 根据来源源，为最新版拼装 release 页面与 changelog 的 URL。
-func buildLinks(releases []pkgapp.HistoricalVersion, isService, fromGitHub bool) (link, changelogLink, changelogContent string) {
+func buildLinks(releases []pkgapp.HistoricalVersion, isService, fromGitHub, isAltered bool) (link, changelogLink, changelogContent string) {
 	if len(releases) == 0 {
 		return "", "", ""
 	}
@@ -252,8 +283,14 @@ func buildLinks(releases []pkgapp.HistoricalVersion, isService, fromGitHub bool)
 	latestClean := strings.TrimPrefix(latest, "v")
 	if fromGitHub {
 		base := ServiceRepoURL
+		if isAltered {
+			base = AlteredServiceRepoURL
+		}
 		if !isService {
 			base = PluginRepoURL
+			if isAltered {
+				base = AlteredPluginRepoURL
+			}
 		}
 		link = base + "/releases/tag/" + latestClean
 		changelogLink = base + "/releases/download/" + latestClean + "/changelog.txt"

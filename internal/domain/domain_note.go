@@ -36,6 +36,7 @@ type Note struct {
 	Ctime                   int64
 	Mtime                   int64
 	UpdatedTimestamp        int64
+	Revision                string
 	CreatedAt               time.Time
 	UpdatedAt               time.Time
 }

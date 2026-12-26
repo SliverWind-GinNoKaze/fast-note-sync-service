@@ -64,11 +64,13 @@ func (h *SettingWSHandler) SettingModify(c *pkgapp.WebsocketClient, msg *pkgapp.
 			return
 		}
 
+		settingRev := computeTextRevision(setting.UpdatedTimestamp, setting.Mtime, setting.Content)
 		c.ToResponse(code.Success.WithData(dto.SettingModifyAckMessage{
 			LastTime:   setting.UpdatedTimestamp,
 			Path:       setting.Path,
 			PathHash:   setting.PathHash,
 			ClientOpID: params.ClientOpID,
+			Revision:   settingRev,
 		}).WithVault(params.Vault).WithContext(params.Context), string(SettingModifyAck))
 		c.BroadcastResponse(code.Success.WithData(
 			dto.SettingSyncModifyMessage{
@@ -80,6 +82,7 @@ func (h *SettingWSHandler) SettingModify(c *pkgapp.WebsocketClient, msg *pkgapp.
 				Ctime:            setting.Ctime,
 				Mtime:            setting.Mtime,
 				UpdatedTimestamp: setting.UpdatedTimestamp,
+				Revision:         settingRev,
 			},
 		).WithVault(params.Vault), true, SettingSyncModify)
 		return
@@ -99,19 +102,25 @@ func (h *SettingWSHandler) SettingModify(c *pkgapp.WebsocketClient, msg *pkgapp.
 			Path:       settingCheck.Path,
 			PathHash:   settingCheck.PathHash,
 			ClientOpID: params.ClientOpID,
+			Revision:   computeTextRevision(settingCheck.UpdatedTimestamp, settingCheck.Mtime, settingCheck.Content),
 		}).WithVault(params.Vault).WithContext(params.Context), string(SettingModifyAck))
 		return
 	default:
 		// Use server's settingCheck.UpdatedTimestamp rather than client's params.Mtime
 		lastTime := params.Mtime
+		var settingRev string
 		if settingCheck != nil {
 			lastTime = settingCheck.UpdatedTimestamp
+			if checkParams.Mtime <= settingCheck.Mtime {
+				settingRev = computeTextRevision(settingCheck.UpdatedTimestamp, settingCheck.Mtime, settingCheck.Content)
+			}
 		}
 		c.ToResponse(code.SuccessNoUpdate.WithData(dto.SettingModifyAckMessage{
 			LastTime:   lastTime,
 			Path:       params.Path,
 			PathHash:   params.PathHash,
 			ClientOpID: params.ClientOpID,
+			Revision:   settingRev,
 		}).WithVault(params.Vault).WithContext(params.Context), string(SettingModifyAck))
 		return
 	}
@@ -170,6 +179,7 @@ func (h *SettingWSHandler) SettingModifyCheck(c *pkgapp.WebsocketClient, msg *pk
 				Ctime:            settingCheck.Ctime,
 				Mtime:            settingCheck.Mtime,
 				UpdatedTimestamp: settingCheck.UpdatedTimestamp,
+				Revision:         computeTextRevision(settingCheck.UpdatedTimestamp, settingCheck.Mtime, settingCheck.Content),
 			},
 		)), SettingSyncMtime)
 		return
@@ -204,11 +214,13 @@ func (h *SettingWSHandler) SettingDelete(c *pkgapp.WebsocketClient, msg *pkgapp.
 		return
 	}
 
+	settingDelRev := computeTombstoneRevision(setting.UpdatedTimestamp)
 	c.ToResponse(code.Success.WithData(dto.SettingDeleteAckMessage{
 		LastTime:   setting.UpdatedTimestamp,
 		Path:       setting.Path,
 		PathHash:   setting.PathHash,
 		ClientOpID: params.ClientOpID,
+		Revision:   settingDelRev,
 	}).WithVault(params.Vault).WithContext(params.Context), string(SettingDeleteAck))
 	c.BroadcastResponse(code.Success.WithData(
 		dto.SettingSyncDeleteMessage{
@@ -217,6 +229,7 @@ func (h *SettingWSHandler) SettingDelete(c *pkgapp.WebsocketClient, msg *pkgapp.
 			Ctime:            setting.Ctime,
 			Mtime:            setting.Mtime,
 			UpdatedTimestamp: setting.UpdatedTimestamp,
+			Revision:         settingDelRev,
 		},
 	).WithVault(params.Vault), true, SettingSyncDelete)
 }
@@ -394,6 +407,7 @@ func (h *SettingWSHandler) doSettingSync(c *pkgapp.WebsocketClient, params *dto.
 						Ctime:            setting.Ctime,
 						Mtime:            setting.Mtime,
 						UpdatedTimestamp: setting.UpdatedTimestamp,
+						Revision:         computeTombstoneRevision(setting.UpdatedTimestamp),
 					}
 					vaultName := params.Vault
 					safego.Go(h.App.Logger(), func() {
@@ -439,6 +453,7 @@ func (h *SettingWSHandler) doSettingSync(c *pkgapp.WebsocketClient, params *dto.
 						Ctime:            setting.Ctime,
 						Mtime:            setting.Mtime,
 						UpdatedTimestamp: setting.UpdatedTimestamp,
+						Revision:         computeTextRevision(setting.UpdatedTimestamp, setting.Mtime, setting.Content),
 					},
 				})
 				needModifyCount++
@@ -471,6 +486,7 @@ func (h *SettingWSHandler) doSettingSync(c *pkgapp.WebsocketClient, params *dto.
 					Ctime:            s.Ctime,
 					Mtime:            s.Mtime,
 					UpdatedTimestamp: s.UpdatedTimestamp,
+					Revision:         computeTombstoneRevision(s.UpdatedTimestamp),
 				},
 			})
 			needDeleteCount++
@@ -494,6 +510,7 @@ func (h *SettingWSHandler) doSettingSync(c *pkgapp.WebsocketClient, params *dto.
 							Ctime:            s.Ctime,
 							Mtime:            s.Mtime,
 							UpdatedTimestamp: s.UpdatedTimestamp,
+							Revision:         computeTextRevision(s.UpdatedTimestamp, s.Mtime, s.Content),
 						},
 					})
 					needModifyCount++
@@ -513,6 +530,7 @@ func (h *SettingWSHandler) doSettingSync(c *pkgapp.WebsocketClient, params *dto.
 								Ctime:            s.Ctime,
 								Mtime:            s.Mtime,
 								UpdatedTimestamp: s.UpdatedTimestamp,
+								Revision:         computeTextRevision(s.UpdatedTimestamp, s.Mtime, s.Content),
 							},
 						})
 						needModifyCount++
@@ -542,6 +560,7 @@ func (h *SettingWSHandler) doSettingSync(c *pkgapp.WebsocketClient, params *dto.
 							Ctime:            s.Ctime,
 							Mtime:            s.Mtime,
 							UpdatedTimestamp: s.UpdatedTimestamp,
+							Revision:         computeTextRevision(s.UpdatedTimestamp, s.Mtime, s.Content),
 						},
 					})
 					needSyncMtimeCount++
@@ -559,6 +578,7 @@ func (h *SettingWSHandler) doSettingSync(c *pkgapp.WebsocketClient, params *dto.
 						Ctime:            s.Ctime,
 						Mtime:            s.Mtime,
 						UpdatedTimestamp: s.UpdatedTimestamp,
+						Revision:         computeTextRevision(s.UpdatedTimestamp, s.Mtime, s.Content),
 					},
 				})
 				needModifyCount++
@@ -633,12 +653,14 @@ func (h *SettingWSHandler) SettingSyncPageAck(c *pkgapp.WebsocketClient, msg *pk
 
 	entry, ok := syncDownloadGet(c.User.UID, params.Context, "setting")
 	if !ok {
-		h.App.Logger().Warn("SettingSyncPageAck: sync download entry not found, sending terminal page",
+		h.App.Logger().Warn("SettingSyncPageAck: sync download entry not found, sending empty SettingSyncEnd",
 			zap.String(logger.FieldTraceID, c.TraceID),
 			zap.String("context", params.Context),
 			zap.String("vault", params.Vault),
 			zap.Int("pageIndex", params.PageIndex))
-		sendTerminalSyncPageFunc(c, "setting", params.Vault, params.Context, params.PageIndex+1, h.App.Config().App.SyncDownChunkNum)
+		// Reply with an all-zero SettingSyncEnd carrying vault and context so clients reset pagination
+		// without falsely advancing lastSyncTime or skipping missing pages (PR #492).
+		c.ToResponse(code.Success.WithData(dto.SettingSyncEndMessage{LastTime: 0}).WithVault(params.Vault).WithContext(params.Context), SettingSyncEnd)
 		return
 	}
 
@@ -703,6 +725,7 @@ func (h *SettingWSHandler) SettingRePush(c *pkgapp.WebsocketClient, msg *pkgapp.
 				Ctime:            setting.Ctime,
 				Mtime:            setting.Mtime,
 				UpdatedTimestamp: setting.UpdatedTimestamp,
+				Revision:         computeTextRevision(setting.UpdatedTimestamp, setting.Mtime, setting.Content),
 			},
 		).WithVault(params.Vault), SettingSyncModify)
 	} else {

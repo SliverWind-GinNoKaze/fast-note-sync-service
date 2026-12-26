@@ -5,9 +5,10 @@ import "time"
 // AdminWebGUIConfig WebGUI configuration response structure (public interface)
 // AdminWebGUIConfig WebGUI 配置响应结构（公开接口）
 type AdminWebGUIConfig struct {
-	FontSet          string `json:"fontSet"`          // Font set // 字体设置
-	RegisterIsEnable bool   `json:"registerIsEnable"` // Registration enablement // 是否开启注册
-	FtsBleveEnabled  bool   `json:"ftsBleveEnabled"`  // Whether Bleve FTS is enabled // 是否启用 Bleve 全文搜索
+	PasswordLoginIsEnable bool   `json:"passwordLoginIsEnable"` // Local password login // 本地密码登录
+	FontSet               string `json:"fontSet"`               // Font set // 字体设置
+	RegisterIsEnable      bool   `json:"registerIsEnable"`      // Registration enablement // 是否开启注册
+	FtsBleveEnabled       bool   `json:"ftsBleveEnabled"`       // Whether Bleve FTS is enabled // 是否启用 Bleve 全文搜索
 }
 
 // AdminCheckResponse Admin check response structure
@@ -19,6 +20,7 @@ type AdminCheckResponse struct {
 // AdminConfig Admin configuration structure (admin interface)
 // AdminConfig 管理员配置结构（管理员接口）
 type AdminConfig struct {
+	PasswordLoginIsEnable   *bool   `json:"passwordLoginIsEnable,omitempty" form:"passwordLoginIsEnable"`     // Local password login // 本地密码登录
 	FontSet                 *string `json:"fontSet,omitempty" form:"fontSet"`                                 // Font set // 字体设置
 	RegisterIsEnable        *bool   `json:"registerIsEnable,omitempty" form:"registerIsEnable"`               // Registration enablement // 是否开启注册
 	FileChunkSize           *string `json:"fileChunkSize,omitempty" form:"fileChunkSize"`                     // File chunk size // 文件分块大小
@@ -32,7 +34,7 @@ type AdminConfig struct {
 	TokenExpiry             *string `json:"tokenExpiry,omitempty" form:"tokenExpiry"`                         // Token expiry // Token 有效期
 	ShareTokenKey           *string `json:"shareTokenKey,omitempty" form:"shareTokenKey"`                     // Share token key // 分享 Token 密钥
 	ShareTokenExpiry        *string `json:"shareTokenExpiry,omitempty" form:"shareTokenExpiry"`               // Share token expiry // 分享 Token 有效期
-	PullSource              *string `json:"pullSource,omitempty" form:"pullSource"`                           // Data pull source: auto | github | cnb // 数据拉取源：auto | github | cnb
+	PullSource              *string `json:"pullSource,omitempty" form:"pullSource"`                           // Data pull source: auto | github | cnb | altered // 数据拉取源：auto | github | cnb | altered
 	PullReleaseChannel      *string `json:"pullReleaseChannel,omitempty" form:"pullReleaseChannel"`           // Update version channel: stable | beta // 更新版本通道：stable | beta
 	WebGUILoginTokenExpiry  *string `json:"webguiLoginTokenExpiry,omitempty" form:"webguiLoginTokenExpiry"`   // WebGUI login token expiry // WebGUI 登录 Token 有效期
 	WebGUILoginTokenBindIP  *bool   `json:"webguiLoginTokenBindIp,omitempty" form:"webguiLoginTokenBindIp"`   // WebGUI login token bind IP // WebGUI 登录 Token 是否绑定 IP

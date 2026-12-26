@@ -46,6 +46,7 @@ type App struct {
 	pluginReleases   []pkgapp.HistoricalVersion // Cached filtered plugin releases // 缓存的已过滤插件版本列表
 	supportRecordsMu sync.RWMutex
 	supportRecords   map[string][]pkgapp.SupportRecord
+	configMu         sync.RWMutex                            // Protects live AppConfig reads/writes during runtime config reload // 保护运行时配置热更新时的 AppConfig 读写
 	wss              atomic.Pointer[pkgapp.WebsocketServer] // WebSocket server reference // WebSocket 服务器引用
 }
 
@@ -131,6 +132,61 @@ func (a *App) Close() error {
 // Config 获取应用配置
 func (a *App) Config() *AppConfig {
 	return a.config
+}
+
+// LockConfig acquires the write lock guarding runtime mutations to AppConfig.
+// LockConfig 获取写锁以保护运行时对 AppConfig 的修改。
+func (a *App) LockConfig() {
+	a.configMu.Lock()
+}
+
+// UnlockConfig releases the write lock guarding runtime mutations to AppConfig.
+// UnlockConfig 释放保护 AppConfig 修改的写锁。
+func (a *App) UnlockConfig() {
+	a.configMu.Unlock()
+}
+
+// RLockConfig acquires the read lock guarding concurrent reads of AppConfig during hot-reload.
+// RLockConfig 获取读锁以在热更新期间并发安全地读取 AppConfig。
+func (a *App) RLockConfig() {
+	a.configMu.RLock()
+}
+
+// RUnlockConfig releases the read lock acquired by RLockConfig.
+// RUnlockConfig 释放由 RLockConfig 获取的读锁。
+func (a *App) RUnlockConfig() {
+	a.configMu.RUnlock()
+}
+
+// SyncServiceConfig propagates runtime AppConfig changes to the shared ServiceConfig
+// and TokenManager expiry settings immediately and race-freely without requiring restart.
+// SyncServiceConfig 将运行时 AppConfig 变更立即且并发安全地同步到共享的 ServiceConfig
+// 与 TokenManager 过期配置，使运行中的服务无需重启即可生效。
+func (a *App) SyncServiceConfig() {
+	if a == nil {
+		return
+	}
+	a.configMu.RLock()
+	defer a.configMu.RUnlock()
+	a.SyncServiceConfigLocked()
+}
+
+// SyncServiceConfigLocked propagates AppConfig to ServiceConfig and TokenManager while
+// the caller already holds LockConfig or RLockConfig.
+// SyncServiceConfigLocked 在调用方已持有 LockConfig/RLockConfig 时同步 AppConfig 到服务层。
+func (a *App) SyncServiceConfigLocked() {
+	if a == nil || a.Infra == nil || a.config == nil {
+		return
+	}
+	userCfg, appCfg, tokenCfg := a.config.BuildServiceConfig()
+	if a.Services != nil && a.Services.ServiceConfig != nil {
+		a.Services.ServiceConfig.Update(userCfg, appCfg, tokenCfg)
+	}
+	if a.TokenManager != nil {
+		if updater, ok := a.TokenManager.(pkgapp.TokenConfigUpdater); ok {
+			updater.UpdateExpiry(a.config.GetTokenExpiry(), a.config.GetShareTokenExpiry())
+		}
+	}
 }
 
 // Logger gets logger
@@ -308,6 +364,22 @@ func (a *App) Validator() pkgapp.ValidatorInterface {
 	return nil
 }
 
+// SyncProtocolPolicy returns the vNext sync capability & client version gate policy.
+func (a *App) SyncProtocolPolicy() pkgapp.SyncProtocolPolicy {
+	if a == nil || a.config == nil {
+		return pkgapp.SyncProtocolPolicy{}
+	}
+	srv := a.config.Server
+	return pkgapp.SyncProtocolPolicy{
+		NoteCommitEnabled:     srv.NoteCommitEnabled(),
+		ResourceCommitEnabled: srv.ResourceCommitEnabled(),
+		RequireNoteCommit:     srv.RequireNoteCommit,
+		RequireResourceCommit: srv.RequireResourceCommit,
+		MinClientVersion:      srv.MinClientVersion,
+		MinProtocolVersion:    srv.MinProtocolVersion,
+	}
+}
+
 // IsReturnSuccess whether to return success response
 // IsReturnSuccess 是否返回成功响应
 func (a *App) IsReturnSuccess() bool {
@@ -369,7 +441,9 @@ func (a *App) SourceSelector() *fileurl.SourceSelector {
 // SetPullSourceMode 更新运行时的选源模式并使缓存的探测快照失效，
 // 在配置热重载修改 pull-source 后调用。
 func (a *App) SetPullSourceMode(mode string) {
-	a.sourceSelector.SetMode(mode)
+	if a.sourceSelector != nil {
+		a.sourceSelector.SetMode(mode)
+	}
 }
 
 // ExecuteWrite executes write operation (serialized through Write Queue)

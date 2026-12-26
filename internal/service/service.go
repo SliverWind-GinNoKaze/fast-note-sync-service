@@ -84,15 +84,26 @@ func lockTwoKeys(kmu *keyedmutex.KeyedMutex, k1, k2 string) func() {
 	}
 }
 
-// isStaleOverTombstone reports whether a client upload (mtime, ctime) is older than
-// or equal to a soft-delete tombstone timestamp (all in milliseconds).
-// Only arbitrate when both sides provide a timestamp.
-// isStaleOverTombstone 判断客户端上传时间（mtime、ctime）是否均不晚于软删墓碑时间戳（毫秒）。
+// staleReviveToleranceMs is the clock-skew tolerance (5 minutes) applied on legacy
+// (non-vNext) tombstone checks so a slow-clock device recreating/editing a note right
+// after deletion is not silently wiped, while stale re-reports are still rejected (PR #480).
+// staleReviveToleranceMs 为旧同步路径墓碑校验的时钟漂移容差（5 分钟，单位毫秒）。
+const staleReviveToleranceMs = 5 * 60 * 1000
+
+// isStaleOverTombstone reports whether a legacy client upload (mtime, ctime) fails to prove
+// it is newer than a soft-delete tombstone timestamp (minus 5-minute clock-skew tolerance,
+// all in milliseconds). Abnormal double-zero timestamps (mtime <= 0 && ctime <= 0) are
+// explicitly treated as stale so corrupt/missing metadata cannot resurrect tombstones.
+// Strictly used on legacy paths; vNext Commit uses exact "deleted:<ts>" baseHash checks.
+// isStaleOverTombstone 判断旧路径客户端上传时间（mtime、ctime）是否均无法证明晚于软删墓碑时刻
+// （含 5 分钟时钟漂移容差，毫秒）；双 0 异常时间戳显式判为陈旧拒绝复活。
 func isStaleOverTombstone(mtime, ctime, deletedUpdatedTimestamp int64) bool {
-	if deletedUpdatedTimestamp <= 0 || (mtime <= 0 && ctime <= 0) {
+	if deletedUpdatedTimestamp <= 0 {
 		return false
 	}
-	return mtime <= deletedUpdatedTimestamp && ctime <= deletedUpdatedTimestamp
+	cutoff := deletedUpdatedTimestamp - staleReviveToleranceMs
+	fresh := func(ts int64) bool { return ts > 0 && ts >= cutoff }
+	return !fresh(mtime) && !fresh(ctime)
 }
 
 // A single leading slash denotes the vault root in legacy client requests.

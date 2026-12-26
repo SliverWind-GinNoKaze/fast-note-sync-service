@@ -10,6 +10,8 @@ type OperationReceipt struct {
 	ResourceID   int64  `gorm:"not null"`
 	Version      int64  `gorm:"not null"`
 	LastTime     int64  `gorm:"not null"`
+	Revision     string `gorm:"size:80"`
+	CreatedAt    int64  `gorm:"index"`
 }
 
 func (OperationReceipt) TableName() string { return "operation_receipt" }

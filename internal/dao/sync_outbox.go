@@ -23,7 +23,7 @@ func enqueueSyncEvent(tx *gorm.DB, receipt *model.OperationReceipt, kind string)
 
 // SQLite isolates resource classes in separate files. Other engines map all
 // four repository keys to the same user schema. Do not create unused files.
-func (d *Dao) visitSyncStores(uid int64, visit func(*gorm.DB) error) error {
+func (d *Dao) visitSyncStores(uid int64, visit func(key string, db *gorm.DB) error) error {
 	suffix := strconv.FormatInt(uid, 10)
 	cfg := d.resolveConfig("user_" + suffix)
 	prefixes := []string{"user_"}
@@ -32,16 +32,19 @@ func (d *Dao) visitSyncStores(uid int64, visit func(*gorm.DB) error) error {
 	}
 	for _, prefix := range prefixes {
 		key := prefix + suffix
-		if cfg.Type == "sqlite" {
-			ext := filepath.Ext(cfg.Path)
-			if _, err := os.Stat(cfg.Path[:len(cfg.Path)-len(ext)] + "_" + key + ext); err != nil {
-				if os.IsNotExist(err) {
-					continue
+		db := d.cachedDB(key)
+		if db == nil {
+			if cfg.Type == "sqlite" {
+				ext := filepath.Ext(cfg.Path)
+				if _, err := os.Stat(cfg.Path[:len(cfg.Path)-len(ext)] + "_" + key + ext); err != nil {
+					if os.IsNotExist(err) {
+						continue
+					}
+					return err
 				}
-				return err
 			}
+			db = d.ResolveDB(key)
 		}
-		db := d.ResolveDB(key)
 		if db == nil {
 			return fmt.Errorf("cannot open sync database %s", key)
 		}
@@ -59,13 +62,15 @@ func (d *Dao) visitSyncStores(uid int64, visit func(*gorm.DB) error) error {
 			return fmt.Errorf("unsupported sync database %s", cfg.Type)
 		}
 		var found int64
-		if err := db.Raw(query, model.SyncOutbox{}.TableName()).Scan(&found).Error; err != nil {
+		if err := d.withRetryCtx(context.Background(), func() error {
+			return db.Raw(query, model.SyncOutbox{}.TableName()).Scan(&found).Error
+		}); err != nil {
 			return err
 		}
 		if found == 0 {
 			continue
 		}
-		if err := visit(db); err != nil {
+		if err := visit(key, db); err != nil {
 			return err
 		}
 	}
@@ -83,7 +88,7 @@ func (d *Dao) RecoverSyncOutbox(flush func(int64, string) error) error {
 	var failures error
 	for _, uid := range users {
 		vaults := map[int64]struct{}{}
-		err := d.visitSyncStores(uid, func(db *gorm.DB) error {
+		err := d.visitSyncStores(uid, func(_ string, db *gorm.DB) error {
 			var ids []int64
 			if err := db.Model(&model.SyncOutbox{}).Distinct("vault_id").Pluck("vault_id", &ids).Error; err != nil {
 				return err
@@ -111,7 +116,8 @@ func (d *Dao) RecoverSyncOutbox(flush func(int64, string) error) error {
 // DrainSyncOutbox runs under the journal's per-vault lock. Delete only after
 // a durable publish. A failed delete is retried before any subsequent publish.
 func (d *Dao) DrainSyncOutbox(uid int64, vault string, publish func(kind, key string, stamp int64) error) error {
-	v, err := NewVaultRepository(d).GetByName(context.Background(), vault, uid)
+	ctx := context.Background()
+	v, err := NewVaultRepository(d).GetByName(ctx, vault, uid)
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil
 	} // First watch may precede vault creation.
@@ -121,17 +127,23 @@ func (d *Dao) DrainSyncOutbox(uid int64, vault string, publish func(kind, key st
 	if v.Name != vault {
 		return fmt.Errorf("non-canonical vault name")
 	}
-	return d.visitSyncStores(uid, func(db *gorm.DB) error {
+	return d.visitSyncStores(uid, func(key string, db *gorm.DB) error {
 		for {
 			var rows []model.SyncOutbox
-			if err := db.Where("vault_id = ?", v.ID).Order("id").Limit(128).Find(&rows).Error; err != nil {
+			if err := d.withRetryCtx(ctx, func() error {
+				rows = nil
+				return db.Where("vault_id = ?", v.ID).Order("id").Limit(128).Find(&rows).Error
+			}); err != nil {
 				return err
 			}
 			for _, row := range rows {
 				if err := publish(row.Kind, row.OperationKey, row.Stamp); err != nil {
 					return err
 				}
-				if err := db.Delete(&row).Error; err != nil {
+				toDelete := row
+				if err := d.executeWriteByKeyWithRetry(ctx, uid, key, func(wdb *gorm.DB) error {
+					return wdb.Delete(&toDelete).Error
+				}); err != nil {
 					return err
 				}
 			}

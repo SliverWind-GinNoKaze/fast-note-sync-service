@@ -99,6 +99,7 @@ var syncDownloadCacheMap sync.Map
 
 const (
 	syncDownloadCacheTTL     = 10 * time.Minute
+	syncDownloadCacheMaxIdle = 24 * time.Hour
 	syncDownloadCompletedTTL = 60 * time.Second
 )
 
@@ -113,7 +114,8 @@ func init() {
 
 // cleanupExpiredDownloadEntries sweeps syncDownloadCacheMap safely under each entry's mutex:
 //   - Completed tombstone entries are removed after syncDownloadCompletedTTL (60s) or once ConnDone closes.
-//   - Active entries bound to a live connection (ConnDone != nil && open) are NEVER evicted by TTL (#498).
+//   - Active entries bound to a live connection (ConnDone != nil && open) are retained across slow pages
+//     beyond the 10m TTL, up to a hard cap of syncDownloadCacheMaxIdle (24h) to prevent unbounded leaks (PR #490).
 //   - Active entries whose bound connection has closed are cleaned up promptly.
 //   - Unbound entries (ConnDone == nil) fall back to syncDownloadCacheTTL (10m).
 func cleanupExpiredDownloadEntries(now time.Time) {
@@ -134,7 +136,7 @@ func cleanupExpiredDownloadEntries(now time.Time) {
 		}
 
 		if connDone != nil {
-			if connClosed {
+			if connClosed || now.Sub(updatedAt) > syncDownloadCacheMaxIdle {
 				syncDownloadCacheMap.Delete(k)
 			}
 			return true
@@ -343,10 +345,12 @@ func prepareSyncPageMessages(ctx context.Context, entry *syncDownloadEntry, page
 
 				if m, ok := pageMsgs[idx].Data.(dto.NoteSyncModifyMessage); ok {
 					m.Content = content
+					m.Revision = computeTextRevision(m.UpdatedTimestamp, m.Mtime, content)
 					pageMsgs[idx].Data = m
 				} else if mPtr, ok := pageMsgs[idx].Data.(*dto.NoteSyncModifyMessage); ok && mPtr != nil {
 					copied := *mPtr
 					copied.Content = content
+					copied.Revision = computeTextRevision(copied.UpdatedTimestamp, copied.Mtime, content)
 					pageMsgs[idx].Data = copied
 				}
 			}()

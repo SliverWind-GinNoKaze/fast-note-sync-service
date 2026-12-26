@@ -22,15 +22,16 @@ const (
 )
 
 type StructureCommitRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Vault         string                 `protobuf:"bytes,1,opt,name=vault,proto3" json:"vault,omitempty"`
-	Path          string                 `protobuf:"bytes,2,opt,name=path,proto3" json:"path,omitempty"`
-	OldPath       string                 `protobuf:"bytes,3,opt,name=oldPath,proto3" json:"oldPath,omitempty"`
-	BaseHash      string                 `protobuf:"bytes,4,opt,name=baseHash,proto3" json:"baseHash,omitempty"`
-	Context       string                 `protobuf:"bytes,5,opt,name=context,proto3" json:"context,omitempty"`
-	ClientOpId    string                 `protobuf:"bytes,6,opt,name=clientOpId,proto3" json:"clientOpId,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	Vault          string                 `protobuf:"bytes,1,opt,name=vault,proto3" json:"vault,omitempty"`
+	Path           string                 `protobuf:"bytes,2,opt,name=path,proto3" json:"path,omitempty"`
+	OldPath        string                 `protobuf:"bytes,3,opt,name=oldPath,proto3" json:"oldPath,omitempty"`
+	BaseHash       string                 `protobuf:"bytes,4,opt,name=baseHash,proto3" json:"baseHash,omitempty"`
+	Context        string                 `protobuf:"bytes,5,opt,name=context,proto3" json:"context,omitempty"`
+	ClientOpId     string                 `protobuf:"bytes,6,opt,name=clientOpId,proto3" json:"clientOpId,omitempty"`
+	TargetBaseHash string                 `protobuf:"bytes,7,opt,name=targetBaseHash,proto3" json:"targetBaseHash,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *StructureCommitRequest) Reset() {
@@ -105,11 +106,18 @@ func (x *StructureCommitRequest) GetClientOpId() string {
 	return ""
 }
 
+func (x *StructureCommitRequest) GetTargetBaseHash() string {
+	if x != nil {
+		return x.TargetBaseHash
+	}
+	return ""
+}
+
 var File_internal_proto_v1_structure_proto protoreflect.FileDescriptor
 
 const file_internal_proto_v1_structure_proto_rawDesc = "" +
 	"\n" +
-	"!internal/proto/v1/structure.proto\x12\bproto.v1\"\xb2\x01\n" +
+	"!internal/proto/v1/structure.proto\x12\bproto.v1\"\xda\x01\n" +
 	"\x16StructureCommitRequest\x12\x14\n" +
 	"\x05vault\x18\x01 \x01(\tR\x05vault\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x18\n" +
@@ -118,7 +126,8 @@ const file_internal_proto_v1_structure_proto_rawDesc = "" +
 	"\acontext\x18\x05 \x01(\tR\acontext\x12\x1e\n" +
 	"\n" +
 	"clientOpId\x18\x06 \x01(\tR\n" +
-	"clientOpIdBBZ@github.com/haierkeys/fast-note-sync-service/internal/proto/v1;v1b\x06proto3"
+	"clientOpId\x12&\n" +
+	"\x0etargetBaseHash\x18\a \x01(\tR\x0etargetBaseHashBBZ@github.com/haierkeys/fast-note-sync-service/internal/proto/v1;v1b\x06proto3"
 
 var (
 	file_internal_proto_v1_structure_proto_rawDescOnce sync.Once

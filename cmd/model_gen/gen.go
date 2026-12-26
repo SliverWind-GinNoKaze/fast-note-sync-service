@@ -2,6 +2,7 @@ package main
 
 // gorm gen configure
 import (
+	"go/format"
 	"os"
 	"reflect"
 	"sort"
@@ -14,6 +15,7 @@ import (
 // manualModels lists handwritten models not present in gorm/gen's query.Query
 // so regenerating model.go never drops their AutoMigrate cases.
 var manualModels = []string{
+	"SettingHistory",
 	"UserOIDCIdentity",
 }
 
@@ -31,6 +33,16 @@ func main() {
 		WithUnitTest:     false,
 		FieldWithTypeTag: false,
 	})
+	source, err := format.Source([]byte(autoMigrateSource()))
+	if err != nil {
+		panic(err)
+	}
+	if err := os.WriteFile(g.OutPath[0:len(g.OutPath)-6]+"/model/model.go", source, os.ModePerm); err != nil {
+		panic(err)
+	}
+}
+
+func autoMigrateSource() string {
 	v := reflect.ValueOf(query.Query{})
 	goContent := `
 package model
@@ -38,8 +50,6 @@ package model
 import (
 	"gorm.io/gorm"
 )
-
-
 
 func AutoMigrate(db *gorm.DB, key string) error {
 	if db == nil {
@@ -77,7 +87,6 @@ func AutoMigrate(db *gorm.DB, key string) error {
 			goContent += strings.ReplaceAll(goContentFunc, "{NAME}", name)
 		}
 		goContent += "\t}\n\treturn nil\n}"
-
-		_ = os.WriteFile(g.OutPath[0:len(g.OutPath)-6]+"/model/model.go", []byte(goContent), os.ModePerm)
 	}
+	return goContent
 }

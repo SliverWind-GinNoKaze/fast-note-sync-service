@@ -118,6 +118,8 @@ func TestMCPNoteList_PaginationAndTotalCount(t *testing.T) {
 	require.NotEmpty(t, res.Content)
 	textContent, ok := res.Content[0].(mcp.TextContent)
 	require.True(t, ok)
+	assert.Contains(t, textContent.Text, "items 51-51 of 125 total")
+	assert.Contains(t, textContent.Text, "More results available: call again with page=3.")
 	assert.Contains(t, textContent.Text, "total: 125")
 	assert.Contains(t, textContent.Text, "page: 2")
 	assert.Contains(t, textContent.Text, "hasMore: true")
@@ -157,7 +159,19 @@ func TestMCPFileList_PaginationAndMaxPageSizeClamp(t *testing.T) {
 	assert.Equal(t, 1, out.Page)
 	assert.Equal(t, 150, out.PageSize)
 	assert.False(t, out.HasMore)
+	require.NotEmpty(t, res.Content)
+	fileText, ok := res.Content[0].(mcp.TextContent)
+	require.True(t, ok)
+	assert.Contains(t, fileText.Text, "items 1-1 of 150 total")
+	assert.NotContains(t, fileText.Text, "More results available")
 	mockFileSvc.AssertExpectations(t)
+}
+
+func TestMCPListSummary_ZeroReturnedPage(t *testing.T) {
+	s := mcpListSummary("notes", 3, 100, 0, 120, false)
+	assert.Contains(t, s, "Found 0 notes on page 3")
+	assert.Contains(t, s, "total: 120")
+	assert.NotContains(t, s, "More results available")
 }
 
 func TestMCPFileRead_EnforcesSizeCap(t *testing.T) {

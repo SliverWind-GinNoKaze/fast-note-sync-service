@@ -85,10 +85,14 @@ func (s *folderService) CommitResourceStructure(ctx context.Context, uid int64, 
 
 func prepareStructure(ctx context.Context, uid int64, p *dto.StructureCommitRequest, v VaultService, k *keyedmutex.KeyedMutex, prefix string) (domain.ResourceCommit, func(), error) {
 	var zero domain.ResourceCommit
-	if !operationID.MatchString(p.ClientOpID) || !noteBase.MatchString(p.BaseHash) || p.BaseHash == "absent" || p.Vault == "" || !validVaultPath(p.Path) || p.Path != util.NormalizePath(p.Path) {
+	_, isTombExpected := domain.ParseTombstoneRevision(p.BaseHash)
+	if !operationID.MatchString(p.ClientOpID) || !noteBase.MatchString(p.BaseHash) || p.BaseHash == "absent" || isTombExpected || !targetBase.MatchString(p.TargetBaseHash) || p.Vault == "" || !validVaultPath(p.Path) || p.Path != util.NormalizePath(p.Path) {
 		return zero, nil, code.ErrorInvalidParams
 	}
-	cmd := domain.ResourceCommit{Path: p.Path, PathHash: util.EncodeHash32(p.Path), OldPath: p.OldPath, OpID: p.ClientOpID, Expected: p.BaseHash}
+	if p.OldPath == "" && p.TargetBaseHash != "" {
+		return zero, nil, code.ErrorInvalidParams
+	}
+	cmd := domain.ResourceCommit{Path: p.Path, PathHash: util.EncodeHash32(p.Path), OldPath: p.OldPath, OpID: p.ClientOpID, Expected: p.BaseHash, TargetExpected: p.TargetBaseHash}
 	oldHash := cmd.PathHash
 	if p.OldPath != "" {
 		oldHash = util.EncodeHash32(p.OldPath)

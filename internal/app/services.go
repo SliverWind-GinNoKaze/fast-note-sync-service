@@ -28,34 +28,21 @@ type Services struct {
 	SyncLogService        service.SyncLogService
 	OIDCService           service.OIDCService
 	HealthService         service.HealthService
+	ServiceConfig         *service.ServiceConfig
 }
 
 // initServices initializes all services
 func initServices(cfg *AppConfig, infra *Infra, repos *Repositories, logger *zap.Logger) *Services {
+	userCfg, appCfg, tokenCfg := cfg.BuildServiceConfig()
 	svcConfig := &service.ServiceConfig{
-		User: service.UserServiceConfig{
-			RegisterIsEnable: cfg.User.RegisterIsEnable,
-			AdminUID:         cfg.User.AdminUID,
-		},
-		Token: service.TokenServiceConfig{
-			WebGUILoginTokenExpiry: cfg.Security.WebGUILoginTokenExpiry,
-			WebGUILoginTokenBindIP: *cfg.Security.WebGUILoginTokenBindIP,
-		},
-		App: service.AppServiceConfig{
-			SoftDeleteRetentionTime: cfg.App.SoftDeleteRetentionTime,
-			HistoryKeepVersions:     cfg.App.HistoryKeepVersions,
-			HistorySaveDelay:        cfg.App.HistorySaveDelay,
-			ShareTokenExpiry:        cfg.Security.ShareTokenExpiry,
-			ShortLink: service.ShortLinkServiceConfig{
-				BaseURL:  cfg.ShortLink.BaseURL,
-				APIKey:   cfg.ShortLink.APIKey,
-				Password: cfg.ShortLink.Password,
-				Cloaking: cfg.ShortLink.Cloaking,
-			},
-		},
+		User:  userCfg,
+		App:   appCfg,
+		Token: tokenCfg,
 	}
 
-	s := &Services{}
+	s := &Services{
+		ServiceConfig: svcConfig,
+	}
 	s.VaultService = service.NewVaultService(
 		repos.VaultRepo,
 		repos.NoteRepo,
@@ -75,6 +62,9 @@ func initServices(cfg *AppConfig, infra *Infra, repos *Repositories, logger *zap
 		hook.SetSettingHistoryRepository(repos.SettingHistoryRepo)
 	}
 	s.StorageService = service.NewStorageService(repos.StorageRepo, &cfg.Storage, &cfg.User)
+	if binder, ok := s.StorageService.(service.ServiceConfigBinder); ok {
+		binder.SetServiceConfig(svcConfig)
+	}
 	s.BackupService = service.NewBackupService(repos.BackupRepo, repos.NoteRepo, repos.FolderRepo, repos.FileRepo, repos.VaultRepo, s.StorageService, &cfg.Storage, cfg.App.TempPath, logger)
 	s.GitSyncService = service.NewGitSyncService(repos.GitSyncRepo, repos.NoteRepo, repos.FolderRepo, repos.FileRepo, repos.VaultRepo, repos.SettingRepo, &cfg.Git, logger)
 
@@ -84,7 +74,10 @@ func initServices(cfg *AppConfig, infra *Infra, repos *Repositories, logger *zap
 
 	s.FolderService = service.NewFolderService(repos.FolderRepo, repos.NoteRepo, repos.FileRepo, s.VaultService, s.BackupService, s.GitSyncService, s.SyncLogService, infra.workerPool, repos.NoteLinkRepo)
 	s.NoteService = service.NewNoteService(repos.UserRepo, repos.NoteRepo, repos.NoteLinkRepo, repos.FileRepo, repos.ShareRepo, repos.NoteHistoryRepo, s.VaultService, s.FolderService, s.BackupService, s.GitSyncService, s.SyncLogService, svcConfig)
-	s.TokenService = service.NewTokenService(repos.AuthTokenRepo, repos.AuthTokenLogRepo, infra.TokenManager, logger, svcConfig.Token)
+	s.TokenService = service.NewTokenService(repos.AuthTokenRepo, repos.AuthTokenLogRepo, infra.TokenManager, logger, tokenCfg)
+	if binder, ok := s.TokenService.(service.ServiceConfigBinder); ok {
+		binder.SetServiceConfig(svcConfig)
+	}
 	if validator, ok := s.TokenService.(service.TokenServiceUserValidator); ok {
 		validator.SetUserRepo(repos.UserRepo)
 	}
@@ -96,7 +89,11 @@ func initServices(cfg *AppConfig, infra *Infra, repos *Repositories, logger *zap
 		hook.SetSettingHistoryRepository(repos.SettingHistoryRepo)
 	}
 	s.SettingHistoryService = service.NewSettingHistoryService(repos.SettingHistoryRepo, repos.SettingRepo, s.VaultService, s.SyncLogService, svcConfig)
-	s.NoteHistoryService = service.NewNoteHistoryService(repos.NoteHistoryRepo, repos.NoteRepo, repos.UserRepo, s.VaultService, s.FolderService, s.NoteService, s.BackupService, s.GitSyncService, logger, &svcConfig.App)
+	noteHistoryAppCfg := appCfg
+	s.NoteHistoryService = service.NewNoteHistoryService(repos.NoteHistoryRepo, repos.NoteRepo, repos.UserRepo, s.VaultService, s.FolderService, s.NoteService, s.BackupService, s.GitSyncService, logger, &noteHistoryAppCfg)
+	if binder, ok := s.NoteHistoryService.(service.ServiceConfigBinder); ok {
+		binder.SetServiceConfig(svcConfig)
+	}
 	s.ConflictService = service.NewConflictService(repos.NoteRepo, s.VaultService, logger)
 	s.ShareService = service.NewShareService(repos.ShareRepo, infra.TokenManager, repos.NoteRepo, repos.FileRepo, repos.VaultRepo, logger, svcConfig)
 	s.NoteLinkService = service.NewNoteLinkService(repos.NoteLinkRepo, repos.NoteRepo, s.VaultService)

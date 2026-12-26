@@ -83,7 +83,8 @@ func (s *folderService) CommitResource(ctx context.Context, uid int64, p *dto.No
 	if err != nil {
 		return res, err
 	}
-	if cmd.Expected != "absent" || cmd.Content != "" || cmd.ContentHash != "" {
+	_, isTomb := domain.ParseTombstoneRevision(cmd.Expected)
+	if (cmd.Expected != "absent" && !isTomb) || cmd.Content != "" || cmd.ContentHash != "" {
 		return res, code.ErrorInvalidParams
 	}
 	repo, ok := s.folderRepo.(domain.ResourceCommitRepository)

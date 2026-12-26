@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/haierkeys/fast-note-sync-service/pkg/code"
@@ -53,8 +54,15 @@ type TokenManagerWithExpiry interface {
 	ShareGenerateWithExpiry(shareID int64, uid int64, resources map[string][]string, expiresAt time.Time) (string, error)
 }
 
+// TokenConfigUpdater allows runtime config hot-reload to update default token expiries
+// race-freely without restarting the server or invalidating active signing keys.
+type TokenConfigUpdater interface {
+	UpdateExpiry(expiry, shareExpiry time.Duration)
+}
+
 // tokenManager implementation of TokenManager interface // tokenManager 实现 TokenManager 接口
 type tokenManager struct {
+	mu     sync.RWMutex
 	config TokenConfig
 }
 
@@ -99,9 +107,33 @@ type ShareEntity struct {
 	ExpiresAt time.Time           `json:"exp"`
 }
 
+// UpdateExpiry updates default user and share token expiry durations race-freely.
+func (t *tokenManager) UpdateExpiry(expiry, shareExpiry time.Duration) {
+	t.mu.Lock()
+	if expiry > 0 {
+		t.config.Expiry = expiry
+	}
+	if shareExpiry > 0 {
+		t.config.ShareExpiry = shareExpiry
+	}
+	t.mu.Unlock()
+}
+
+func (t *tokenManager) defaultExpiry() time.Duration {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.config.Expiry
+}
+
+func (t *tokenManager) defaultShareExpiry() time.Duration {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.config.ShareExpiry
+}
+
 // Generate generates a new JWT Token using the configured default expiry
 func (t *tokenManager) Generate(uid int64, nickname, ip string, tokenID int64, nonce string) (string, error) {
-	return t.GenerateWithExpiry(uid, nickname, ip, tokenID, nonce, t.config.Expiry)
+	return t.GenerateWithExpiry(uid, nickname, ip, tokenID, nonce, t.defaultExpiry())
 }
 
 // GenerateWithExpiry generates a new JWT Token with an explicit expiry duration
@@ -109,7 +141,7 @@ func (t *tokenManager) Generate(uid int64, nickname, ip string, tokenID int64, n
 // Falls back to t.config.Expiry if expiry <= 0.
 func (t *tokenManager) GenerateWithExpiry(uid int64, nickname, _ string, tokenID int64, nonce string, expiry time.Duration) (string, error) {
 	if expiry <= 0 {
-		expiry = t.config.Expiry
+		expiry = t.defaultExpiry()
 	}
 	now := time.Now()
 	claims := &UserEntity{
@@ -157,7 +189,7 @@ func (t *tokenManager) Parse(token string) (*UserEntity, error) {
 // ShareGenerate builds share Token using HMAC-SHA256 (54 characters) with configured ShareExpiry
 // ShareGenerate 构建分享 Token (使用 HMAC-SHA256 算法产生 54 字符)
 func (t *tokenManager) ShareGenerate(shareID int64, uid int64, resources map[string][]string) (string, error) {
-	return t.ShareGenerateWithExpiry(shareID, uid, resources, time.Now().Add(t.config.ShareExpiry))
+	return t.ShareGenerateWithExpiry(shareID, uid, resources, time.Now().Add(t.defaultShareExpiry()))
 }
 
 // ShareGenerateWithExpiry builds a share Token with explicit expiresAt.

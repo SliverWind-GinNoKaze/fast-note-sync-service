@@ -288,12 +288,59 @@ func TestNoteService_ModifyOrCreate_TombstoneArbitrationAndMtimeOnlyDeleteGuard(
 		noteRepo.AssertNotCalled(t, "Update", mock.Anything, mock.Anything, mock.Anything)
 	})
 
-	t.Run("missing client timestamps do not prove staleness", func(t *testing.T) {
+	t.Run("double-zero client timestamps are explicitly rejected as stale", func(t *testing.T) {
 		noteRepo := new(domainmocks.MockNoteRepository)
 		vaultSvc := new(servicemocks.MockVaultService)
 		vaultSvc.On("MustGetID", mock.Anything, int64(1), "v1").Return(int64(10), nil)
 		noteRepo.On("GetAllByPathHash", mock.Anything, pathHash, int64(10), int64(1)).Return(&domain.Note{
-			ID: 7, Action: domain.NoteActionDelete, UpdatedTimestamp: 1700000500000,
+			ID: 7, Path: path, Action: domain.NoteActionDelete, UpdatedTimestamp: 1700000500000,
+		}, nil)
+		svc := newNoteSvc(t, noteRepo, nil, vaultSvc, nil)
+		mode, checkDTO, err := svc.UpdateCheck(context.Background(), 1, &dto.NoteUpdateCheckRequest{
+			Vault: "v1", Path: path, ContentHash: contentHash,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "Delete", mode)
+		require.NotNil(t, checkDTO)
+		assert.Equal(t, string(domain.NoteActionDelete), checkDTO.Action)
+	})
+
+	t.Run("5-minute clock-skew tolerance allows slow-clock recreate within window and rejects older", func(t *testing.T) {
+		deletedAt := int64(1700000500000)
+		noteRepo := new(domainmocks.MockNoteRepository)
+		vaultSvc := new(servicemocks.MockVaultService)
+		vaultSvc.On("MustGetID", mock.Anything, int64(1), "v1").Return(int64(10), nil)
+		noteRepo.On("GetAllByPathHash", mock.Anything, pathHash, int64(10), int64(1)).Return(&domain.Note{
+			ID: 7, Path: path, Action: domain.NoteActionDelete, UpdatedTimestamp: deletedAt,
+		}, nil)
+		svc := newNoteSvc(t, noteRepo, nil, vaultSvc, nil)
+
+		// 3 minutes before deletion -> within 5m tolerance -> allowed to revive
+		modeWithin, _, err := svc.UpdateCheck(context.Background(), 1, &dto.NoteUpdateCheckRequest{
+			Vault: "v1", Path: path, ContentHash: contentHash,
+			Mtime: deletedAt - 3*60*1000,
+			Ctime: deletedAt - 10*60*1000,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "Create", modeWithin)
+
+		// 6 minutes before deletion (both mtime & ctime) -> outside 5m tolerance -> rejected
+		modeOutside, outsideDTO, err := svc.UpdateCheck(context.Background(), 1, &dto.NoteUpdateCheckRequest{
+			Vault: "v1", Path: path, ContentHash: contentHash,
+			Mtime: deletedAt - 6*60*1000,
+			Ctime: deletedAt - 6*60*1000,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "Delete", modeOutside)
+		require.NotNil(t, outsideDTO)
+	})
+
+	t.Run("missing tombstone timestamp does not block create", func(t *testing.T) {
+		noteRepo := new(domainmocks.MockNoteRepository)
+		vaultSvc := new(servicemocks.MockVaultService)
+		vaultSvc.On("MustGetID", mock.Anything, int64(1), "v1").Return(int64(10), nil)
+		noteRepo.On("GetAllByPathHash", mock.Anything, pathHash, int64(10), int64(1)).Return(&domain.Note{
+			ID: 7, Path: path, Action: domain.NoteActionDelete, UpdatedTimestamp: 0,
 		}, nil)
 		svc := newNoteSvc(t, noteRepo, nil, vaultSvc, nil)
 		mode, _, err := svc.UpdateCheck(context.Background(), 1, &dto.NoteUpdateCheckRequest{

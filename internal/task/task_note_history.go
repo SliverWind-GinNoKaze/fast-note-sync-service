@@ -73,7 +73,15 @@ func (t *NoteHistoryTask) cleanup() {
 // getBaseDelay 动态获取配置的基础延迟时间
 func (t *NoteHistoryTask) getBaseDelay() time.Duration {
 	baseDelay := 10 * time.Second
-	if delayStr := t.app.Config().App.HistorySaveDelay; delayStr != "" {
+	var delayStr string
+	if t.app.Services != nil && t.app.Services.ServiceConfig != nil {
+		delayStr = t.app.Services.ServiceConfig.AppConfig().HistorySaveDelay
+	} else {
+		t.app.RLockConfig()
+		delayStr = t.app.Config().App.HistorySaveDelay
+		t.app.RUnlockConfig()
+	}
+	if delayStr != "" {
 		if d, err := util.ParseDuration(delayStr); err == nil && d > 0 {
 			baseDelay = d
 		}

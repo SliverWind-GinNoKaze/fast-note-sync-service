@@ -25,6 +25,7 @@ var (
 	ErrorAuthTokenUARestricted     = NewError(313)
 	ErrorAuthTokenClientRestricted = NewError(314)
 	ErrorAuthTokenScopeRestricted  = NewError(315)
+	ErrorClientVersionTooOld       = NewError(316)
 
 	// --- User Related (400-419) ---
 	ErrorUserRegister            = NewError(400)
@@ -39,9 +40,10 @@ var (
 	ErrorUserPasswordNotMatch    = NewError(409)
 	ErrorUserRegisterIsDisable   = NewError(410)
 	ErrorUserIsNotAdmin          = NewError(411)
-	ErrorUserLocalFSDisabled     = NewError(412)
-	ErrorUserUpdate              = NewError(413)
-	ErrorUserAdminBlock          = NewError(414)
+	ErrorUserLocalFSDisabled        = NewError(412)
+	ErrorUserUpdate                 = NewError(413)
+	ErrorUserAdminBlock             = NewError(414)
+	ErrorUserPasswordLoginIsDisable = NewError(415)
 
 	// --- Vault Related (420-429) ---
 	ErrorVaultNotFound           = NewError(420)

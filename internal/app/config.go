@@ -13,6 +13,7 @@ import (
 
 	"github.com/creasty/defaults"
 	"github.com/haierkeys/fast-note-sync-service/internal/config"
+	"github.com/haierkeys/fast-note-sync-service/internal/service"
 	"github.com/pkg/errors"
 	"gopkg.in/yaml.v3"
 )
@@ -83,6 +84,11 @@ func LoadConfig(f string) (*AppConfig, string, error) {
 	// 仅为默认主库填充 sqlite 类型，使未显式配置的 user-database.type 保持为空以启用继承主库的 Fallback 模式。
 	if c.Database.Type == "" {
 		c.Database.Type = "sqlite"
+	}
+	// Enable vNext commit protocol in hybrid transition mode by default on loaded configs,
+	// while preserving legacy client compatibility unless require-*-commit is explicitly enabled.
+	if c.Server.EnableCommitProtocol == nil {
+		c.Server.EnableCommitProtocol = util.Ptr(true)
 	}
 	c.OAuth.Normalize()
 	if err := c.OAuth.Validate(); err != nil {
@@ -165,4 +171,45 @@ func (c *AppConfig) GetShareTokenExpiry() time.Duration {
 		return expiry
 	}
 	return 30 * 24 * time.Hour
+}
+
+// BuildServiceConfig constructs service-layer sub-configs from AppConfig.
+// BuildServiceConfig 从 AppConfig 构建服务层子配置快照。
+func (c *AppConfig) BuildServiceConfig() (service.UserServiceConfig, service.AppServiceConfig, service.TokenServiceConfig) {
+	bindIP := false
+	if c.Security.WebGUILoginTokenBindIP != nil {
+		bindIP = *c.Security.WebGUILoginTokenBindIP
+	}
+	var historyKeepVersions *int
+	if c.App.HistoryKeepVersions != nil {
+		v := *c.App.HistoryKeepVersions
+		historyKeepVersions = &v
+	}
+	var passwordLoginIsEnable *bool
+	if c.User.PasswordLoginIsEnable != nil {
+		v := *c.User.PasswordLoginIsEnable
+		passwordLoginIsEnable = &v
+	}
+	userCfg := service.UserServiceConfig{
+		PasswordLoginIsEnable: passwordLoginIsEnable,
+		RegisterIsEnable:      c.User.RegisterIsEnable,
+		AdminUID:              c.User.AdminUID,
+	}
+	tokenCfg := service.TokenServiceConfig{
+		WebGUILoginTokenExpiry: c.Security.WebGUILoginTokenExpiry,
+		WebGUILoginTokenBindIP: bindIP,
+	}
+	appCfg := service.AppServiceConfig{
+		SoftDeleteRetentionTime: c.App.SoftDeleteRetentionTime,
+		HistoryKeepVersions:     historyKeepVersions,
+		HistorySaveDelay:        c.App.HistorySaveDelay,
+		ShareTokenExpiry:        c.Security.ShareTokenExpiry,
+		ShortLink: service.ShortLinkServiceConfig{
+			BaseURL:  c.ShortLink.BaseURL,
+			APIKey:   c.ShortLink.APIKey,
+			Password: c.ShortLink.Password,
+			Cloaking: c.ShortLink.Cloaking,
+		},
+	}
+	return userCfg, appCfg, tokenCfg
 }

@@ -18,7 +18,7 @@ func (h *NoteWSHandler) NoteCommit(c *pkgapp.WebsocketClient, msg *pkgapp.WebSoc
 		fail(code.ErrorInvalidParams)
 		return
 	}
-	if cfg := h.App.Config(); cfg == nil || !cfg.Server.RequireNoteCommit {
+	if cfg := h.App.Config(); cfg == nil || !cfg.Server.NoteCommitEnabled() {
 		fail(code.ErrorInvalidParams.WithDetails("NOTE_COMMIT_DISABLED"))
 		return
 	}
@@ -33,12 +33,18 @@ func (h *NoteWSHandler) NoteCommit(c *pkgapp.WebsocketClient, msg *pkgapp.WebSoc
 		return
 	}
 	c.FlushSyncJournal(p.Vault)
-	c.ToResponse(code.Success.WithData(dto.NoteModifyAckMessage{LastTime: n.UpdatedTimestamp, Path: n.Path, PathHash: n.PathHash, ClientOpID: p.ClientOpID}).WithVault(p.Vault).WithContext(p.Context), NoteCommitAck)
+	c.ToResponse(code.Success.WithData(dto.NoteModifyAckMessage{
+		LastTime:   n.UpdatedTimestamp,
+		Path:       n.Path,
+		PathHash:   n.PathHash,
+		ClientOpID: p.ClientOpID,
+		Revision:   n.Revision,
+	}).WithVault(p.Vault).WithContext(p.Context), NoteCommitAck)
 	if replay {
 		return
 	}
 	c.BroadcastCommitted(code.Success.WithData(dto.NoteSyncModifyMessage{
 		Path: n.Path, PathHash: n.PathHash, Content: n.Content, ContentHash: n.ContentHash,
-		Ctime: n.Ctime, Mtime: n.Mtime, UpdatedTimestamp: n.UpdatedTimestamp,
+		Ctime: n.Ctime, Mtime: n.Mtime, UpdatedTimestamp: n.UpdatedTimestamp, Revision: n.Revision,
 	}).WithVault(p.Vault), true, NoteSyncModify)
 }

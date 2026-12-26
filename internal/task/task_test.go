@@ -17,6 +17,7 @@ import (
 	domainmocks "github.com/haierkeys/fast-note-sync-service/internal/domain/mocks"
 	"github.com/haierkeys/fast-note-sync-service/internal/service"
 	svcmocks "github.com/haierkeys/fast-note-sync-service/internal/service/mocks"
+	pkgapp "github.com/haierkeys/fast-note-sync-service/pkg/app"
 	"github.com/haierkeys/fast-note-sync-service/pkg/safe_close"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -384,6 +385,25 @@ func TestCheckVersionTask_FetchCNBVersionCtx_ChecksHTTPStatus(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, releases, 1)
 	assert.Equal(t, "v1.2.3", releases[0].Version)
+}
+
+func TestBuildLinks_AlteredVsUpstream(t *testing.T) {
+	releases := []pkgapp.HistoricalVersion{{Version: "v3.10.0", ChangelogContent: "notes"}}
+
+	svcLink, svcCL, body := buildLinks(releases, true, true, true)
+	assert.Equal(t, AlteredServiceRepoURL+"/releases/tag/3.10.0", svcLink)
+	assert.Equal(t, AlteredServiceRepoURL+"/releases/download/3.10.0/changelog.txt", svcCL)
+	assert.Equal(t, "notes", body)
+
+	plugLink, plugCL, _ := buildLinks(releases, false, true, true)
+	assert.Equal(t, AlteredPluginRepoURL+"/releases/tag/3.10.0", plugLink)
+	assert.Equal(t, AlteredPluginRepoURL+"/releases/download/3.10.0/changelog.txt", plugCL)
+
+	upLink, _, _ := buildLinks(releases, true, true, false)
+	assert.Equal(t, ServiceRepoURL+"/releases/tag/3.10.0", upLink)
+
+	cnbLink, _, _ := buildLinks(releases, true, false, false)
+	assert.Equal(t, CNBServiceURL+"/-/releases/tag/3.10.0", cnbLink)
 }
 
 func TestUpdateSupportTask_FetchSupportRecords_RespectsContext(t *testing.T) {

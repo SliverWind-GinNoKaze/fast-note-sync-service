@@ -42,6 +42,7 @@ var validDBIdentifierRegexp = regexp.MustCompile(`^[a-zA-Z0-9_]+$`)
 
 type dbEntry struct {
 	db       *gorm.DB
+	queueKey string       // canonical write-queue key (for SQLite: physical file path)
 	lastUsed atomic.Int64 // UnixNano timestamp // 纳秒级时间戳
 }
 
@@ -66,12 +67,13 @@ const defaultDBConnMinIdleBeforeEvict = 10 * time.Minute
 // Dao data access object, encapsulates database operations
 // Dao 数据访问对象，封装数据库操作
 type Dao struct {
-	Db       *gorm.DB
-	KeyDb    map[string]*dbEntry
-	ctx      context.Context
-	onceKeys sync.Map
-	opening  singleflight.Group
-	mu       sync.RWMutex // protects concurrent access to KeyDb // 保护 KeyDb 的并发访问
+	Db           *gorm.DB
+	KeyDb        map[string]*dbEntry
+	mainQueueKey string
+	ctx          context.Context
+	onceKeys     sync.Map
+	opening      singleflight.Group
+	mu           sync.RWMutex // protects concurrent access to KeyDb and mainQueueKey // 保护 KeyDb 与 mainQueueKey 的并发访问
 
 	poolSemaphores sync.Map // map[string]*semaphore.Weighted 针对不同配置的并发控制
 
@@ -318,6 +320,7 @@ func (d *Dao) CloseAll() error {
 
 	d.mu.Lock()
 	mainDB := d.Db
+	d.mainQueueKey = ""
 	d.mu.Unlock()
 
 	if mainDB != nil {
@@ -505,8 +508,14 @@ func (d *Dao) openDB(key string) *gorm.DB {
 		}
 	}
 
+	var queueKey string
+	if c.Type == "sqlite" {
+		queueKey = "sqlite:" + sqliteFilePath(c, "")
+	}
+
 	entry := &dbEntry{
-		db: dbNew,
+		db:       dbNew,
+		queueKey: queueKey,
 	}
 	entry.lastUsed.Store(time.Now().UnixNano())
 	d.KeyDb[key] = entry
@@ -653,7 +662,11 @@ func getDialector(c config.DatabaseConfig) gorm.Dialector {
 			panic(err)
 		}
 		dbSlash := "/" + strings.TrimPrefix(filepath.ToSlash(absDb), "/")
-		connStr := "file://" + dbSlash + "?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(10000)"
+		// Set busy_timeout before journal_mode so concurrent opens honor the timeout,
+		// and use _txlock=immediate so write transactions acquire RESERVED locks upfront
+		// (waiting via busy_timeout) instead of starting DEFERRED read snapshots that fail
+		// immediately with SQLITE_BUSY_SNAPSHOT (517) / SQLITE_BUSY (5) upon write upgrade.
+		connStr := "file://" + dbSlash + "?_pragma=busy_timeout(10000)&_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_txlock=immediate"
 		// connStr = "file:///" + dbSlash + "?_foreign_keys=1&_journal_mode=WAL&_synchronous=NORMAL&_busy_timeout=10000&_mutex=no"
 		// connStr := c.Path + "?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(10000)"
 
@@ -663,47 +676,175 @@ func getDialector(c config.DatabaseConfig) gorm.Dialector {
 
 }
 
-// WithRetry encapsulates retry logic for database operations, mainly to solve SQLite "database is locked" issues
-// WithRetry 封装数据库操作的重试逻辑，主要用于解决 SQLite "database is locked" 问题
-func (d *Dao) WithRetry(fn func() error) error {
-	maxRetries := 5
+// IsSQLiteBusyError reports whether err is a transient SQLite lock/busy error
+// such as SQLITE_BUSY (5), SQLITE_BUSY_SNAPSHOT (517), SQLITE_BUSY_RECOVERY (261),
+// or SQLITE_LOCKED (6).
+// IsSQLiteBusyError 判断错误是否为 SQLite 瞬态锁冲突错误（包括 SQLITE_BUSY (5)、
+// SQLITE_BUSY_SNAPSHOT (517)、SQLITE_BUSY_RECOVERY (261) 及 SQLITE_LOCKED (6)）。
+func IsSQLiteBusyError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "database is locked") ||
+		strings.Contains(msg, "database table is locked") ||
+		strings.Contains(msg, "sqlite_busy") ||
+		strings.Contains(msg, "sqlite_locked")
+}
+
+func (d *Dao) withRetryCtx(ctx context.Context, fn func() error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	const maxRetries = 8
 	var err error
 	for i := 0; i < maxRetries; i++ {
 		err = fn()
 		if err == nil {
 			return nil
 		}
-
-		// Check if it's a SQLite lock error
-		// 检查是否为 SQLite 锁定错误
-		errStr := err.Error()
-		if strings.Contains(errStr, "database is locked") || strings.Contains(errStr, "SQLITE_BUSY") {
-			// Exponential backoff or fixed delay // 指数退避或固定延迟
-			time.Sleep(time.Duration(100*(i+1)) * time.Millisecond)
-			continue
+		if !IsSQLiteBusyError(err) {
+			return err
 		}
-		return err // 其他错误直接返回
+		if i == maxRetries-1 {
+			break
+		}
+		backoff := min(time.Duration(25<<i)*time.Millisecond, 500*time.Millisecond)
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
 	}
 	return err
 }
 
-// ExecuteWrite executes write operation (serialized through write queue)
-// ExecuteWrite 执行写操作（通过写队列串行化）
-// Write operations will be executed serially, and write operations of the same user will be processed in FIFO order
-// 写操作会被串行化执行，同一用户的写操作按 FIFO 顺序处理
-// ctx: Context for timeout and cancellation control // ctx: 上下文，用于超时和取消控制
-// uid: User ID, used to determine write queue // uid: 用户 ID，用于确定写队列
-// fn: Write operation function, receiving user database connection // fn: 写操作函数，接收用户数据库连接
-// Return value: Error of the write operation // 返回值: 写操作的错误
-// Note: Write queue manager must be injected via WithWriteQueueManager // 注意: 必须通过 WithWriteQueueManager 注入写队列管理器
-func (d *Dao) ExecuteWrite(ctx context.Context, uid int64, r daoDBCustomKey, fn func(*gorm.DB) error) error {
+// WithRetry encapsulates retry logic for database operations, mainly to solve SQLite "database is locked" issues
+// WithRetry 封装数据库操作的重试逻辑，主要用于解决 SQLite "database is locked" 问题
+func (d *Dao) WithRetry(fn func() error) error {
+	return d.withRetryCtx(context.Background(), fn)
+}
+
+// sqliteFilePath returns the canonical physical SQLite path for a database config and key,
+// matching openDB's multi-file naming convention.
+func sqliteFilePath(cfg config.DatabaseConfig, dbKey string) string {
+	path := cfg.Path
+	if path == "" {
+		path = "storage/database/db.sqlite3"
+	}
+	if path == ":memory:" || strings.HasPrefix(path, "file::memory:") {
+		return path
+	}
+	if dbKey != "" {
+		ext := filepath.Ext(path)
+		path = path[:len(path)-len(ext)] + "_" + dbKey + ext
+	}
+	if abs, err := filepath.Abs(path); err == nil {
+		return filepath.Clean(abs)
+	}
+	return filepath.Clean(path)
+}
+
+// sqliteQueueKeyForDB inspects an already-open SQLite *gorm.DB to identify its actual
+// physical file path (or sql.DB pointer identity for :memory: DBs), so any logical keys
+// targeting the same underlying SQLite database serialize through the same write queue.
+func sqliteQueueKeyForDB(db *gorm.DB, cfg config.DatabaseConfig, dbKey string) string {
+	if db != nil {
+		var rows []struct {
+			Seq  int    `gorm:"column:seq"`
+			Name string `gorm:"column:name"`
+			File string `gorm:"column:file"`
+		}
+		if err := db.Raw("PRAGMA database_list").Scan(&rows).Error; err == nil {
+			for _, row := range rows {
+				if row.Name == "main" {
+					if row.File != "" {
+						if abs, err := filepath.Abs(row.File); err == nil {
+							return "sqlite:" + filepath.Clean(abs)
+						}
+						return "sqlite:" + filepath.Clean(row.File)
+					}
+					if sqlDB, err := db.DB(); err == nil && sqlDB != nil {
+						return fmt.Sprintf("sqlite-mem:%p", sqlDB)
+					}
+				}
+			}
+		}
+	}
+	return "sqlite:" + sqliteFilePath(cfg, dbKey)
+}
+
+// resolveWriteQueueKey maps a logical dbKey to the write-queue key used to serialize writes.
+// For SQLite, writes are serialized per physical database file (or in-memory sql.DB handle),
+// preventing concurrent writers on different logical keys from colliding on the same SQLite file
+// while preserving full parallelism across separate per-user/per-domain SQLite files.
+// For MySQL/PostgreSQL, the logical dbKey is returned unchanged.
+func (d *Dao) resolveWriteQueueKey(dbKey string, cfg config.DatabaseConfig) string {
+	if cfg.Type != "sqlite" {
+		return dbKey
+	}
+
+	if dbKey == "" {
+		d.mu.RLock()
+		cached := d.mainQueueKey
+		mainDB := d.Db
+		d.mu.RUnlock()
+		if cached != "" {
+			return cached
+		}
+		resolved := sqliteQueueKeyForDB(mainDB, cfg, "")
+		if mainDB != nil {
+			d.mu.Lock()
+			if d.mainQueueKey == "" {
+				d.mainQueueKey = resolved
+			}
+			resolved = d.mainQueueKey
+			d.mu.Unlock()
+		}
+		return resolved
+	}
+
+	d.mu.RLock()
+	entry := d.KeyDb[dbKey]
+	var cached string
+	var db *gorm.DB
+	if entry != nil {
+		cached = entry.queueKey
+		db = entry.db
+	}
+	d.mu.RUnlock()
+
+	if cached != "" {
+		return cached
+	}
+	if db != nil {
+		resolved := sqliteQueueKeyForDB(db, cfg, dbKey)
+		d.mu.Lock()
+		if cur := d.KeyDb[dbKey]; cur != nil && cur.db == db {
+			if cur.queueKey == "" {
+				cur.queueKey = resolved
+			}
+			resolved = cur.queueKey
+		}
+		d.mu.Unlock()
+		return resolved
+	}
+
+	return "sqlite:" + sqliteFilePath(cfg, dbKey)
+}
+
+func (d *Dao) executeWriteByKey(ctx context.Context, uid int64, dbKey string, fn func(*gorm.DB) error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	// Track execution inside the queue, even if a waiting caller cancels.
 	run := func(db *gorm.DB) error {
 		done := synccursor.BeginWrite(uid)
 		defer done()
 		return fn(db.WithContext(ctx))
 	}
-	dbKey := r.GetKey(uid)
 	cfg := d.resolveConfig(dbKey)
 
 	// Determine whether to enable write queue
@@ -714,7 +855,8 @@ func (d *Dao) ExecuteWrite(ctx context.Context, uid int64, r daoDBCustomKey, fn 
 		if d.writeQueueMgr == nil {
 			return fmt.Errorf("writeQueueMgr is nil, must inject via WithWriteQueueManager")
 		}
-		return d.writeQueueMgr.Execute(ctx, dbKey, func() error {
+		queueKey := d.resolveWriteQueueKey(dbKey, cfg)
+		return d.writeQueueMgr.Execute(ctx, queueKey, func() error {
 			db := d.ResolveDB(dbKey)
 			if db == nil {
 				return fmt.Errorf("database connection is nil (uid=%d, dbKey=%s)", uid, dbKey)
@@ -753,6 +895,27 @@ func (d *Dao) ExecuteWrite(ctx context.Context, uid int64, r daoDBCustomKey, fn 
 	return run(db)
 }
 
+func (d *Dao) executeWriteByKeyWithRetry(ctx context.Context, uid int64, dbKey string, fn func(*gorm.DB) error) error {
+	return d.executeWriteByKey(ctx, uid, dbKey, func(db *gorm.DB) error {
+		return d.withRetryCtx(ctx, func() error {
+			return fn(db)
+		})
+	})
+}
+
+// ExecuteWrite executes write operation (serialized through write queue)
+// ExecuteWrite 执行写操作（通过写队列串行化）
+// Write operations will be executed serially, and write operations of the same user will be processed in FIFO order
+// 写操作会被串行化执行，同一用户的写操作按 FIFO 顺序处理
+// ctx: Context for timeout and cancellation control // ctx: 上下文，用于超时和取消控制
+// uid: User ID, used to determine write queue // uid: 用户 ID，用于确定写队列
+// fn: Write operation function, receiving user database connection // fn: 写操作函数，接收用户数据库连接
+// Return value: Error of the write operation // 返回值: 写操作的错误
+// Note: Write queue manager must be injected via WithWriteQueueManager // 注意: 必须通过 WithWriteQueueManager 注入写队列管理器
+func (d *Dao) ExecuteWrite(ctx context.Context, uid int64, r daoDBCustomKey, fn func(*gorm.DB) error) error {
+	return d.executeWriteByKey(ctx, uid, r.GetKey(uid), fn)
+}
+
 // ExecuteRead executes read operation (executed directly, not through write queue)
 // ExecuteRead 执行读操作（直接执行，不经过写队列）
 // Read operations do not need serialization and can be executed concurrently
@@ -778,11 +941,7 @@ func (d *Dao) ExecuteRead(ctx context.Context, uid int64, r daoDBCustomKey, fn f
 // fn: Write operation function, receiving user database connection // fn: 写操作函数，接收用户数据库连接
 // Return value: Error of the write operation // 返回值: 写操作的错误
 func (d *Dao) ExecuteWriteWithRetry(ctx context.Context, uid int64, r daoDBCustomKey, fn func(*gorm.DB) error) error {
-	return d.ExecuteWrite(ctx, uid, r, func(db *gorm.DB) error {
-		return d.WithRetry(func() error {
-			return fn(db)
-		})
-	})
+	return d.executeWriteByKeyWithRetry(ctx, uid, r.GetKey(uid), fn)
 }
 
 // getModelDBKey gets the corresponding database connection Key based on model name

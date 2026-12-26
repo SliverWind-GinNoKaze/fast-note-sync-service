@@ -297,4 +297,6 @@ const (
 	FolderCommitRenameAck      = "FolderCommitRenameAck"
 	SettingReceiveCommitDelete = "SettingCommitDelete"
 	SettingCommitDeleteAck     = "SettingCommitDeleteAck"
+	ResourceReceiveHeads       = "ResourceHeads"
+	ResourceHeadsAck           = "ResourceHeadsAck"
 )

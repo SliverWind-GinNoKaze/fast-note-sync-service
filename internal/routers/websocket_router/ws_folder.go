@@ -232,6 +232,7 @@ func (h *FolderWSHandler) doFolderSync(c *pkgapp.WebsocketClient, params *dto.Fo
 						Ctime:            folder.Ctime,
 						Mtime:            folder.Mtime,
 						UpdatedTimestamp: folder.UpdatedTimestamp,
+						Revision:         computeTextRevision(folder.UpdatedTimestamp, folder.Mtime, ""),
 					},
 				})
 				needModifyCount++
@@ -294,6 +295,7 @@ func (h *FolderWSHandler) doFolderSync(c *pkgapp.WebsocketClient, params *dto.Fo
 						Ctime:            folder.Ctime,
 						Mtime:            folder.Mtime,
 						UpdatedTimestamp: folder.UpdatedTimestamp,
+						Revision:         computeTextRevision(folder.UpdatedTimestamp, folder.Mtime, ""),
 					},
 				})
 				needModifyCount++
@@ -343,6 +345,7 @@ func (h *FolderWSHandler) doFolderSync(c *pkgapp.WebsocketClient, params *dto.Fo
 					Ctime:            newFolder.Ctime,
 					Mtime:            newFolder.Mtime,
 					UpdatedTimestamp: newFolder.UpdatedTimestamp,
+					Revision:         computeTextRevision(newFolder.UpdatedTimestamp, newFolder.Mtime, ""),
 				}
 				vaultName := params.Vault
 				safego.Go(h.App.Logger(), func() {
@@ -395,12 +398,14 @@ func (h *FolderWSHandler) FolderSyncPageAck(c *pkgapp.WebsocketClient, msg *pkga
 
 	entry, ok := syncDownloadGet(c.User.UID, params.Context, "folder")
 	if !ok {
-		h.App.Logger().Warn("FolderSyncPageAck: sync download entry not found, sending terminal page",
+		h.App.Logger().Warn("FolderSyncPageAck: sync download entry not found, sending empty FolderSyncEnd",
 			zap.String(logpkg.FieldTraceID, c.TraceID),
 			zap.String("context", params.Context),
 			zap.String("vault", params.Vault),
 			zap.Int("pageIndex", params.PageIndex))
-		sendTerminalSyncPageFunc(c, "folder", params.Vault, params.Context, params.PageIndex+1, h.App.Config().App.SyncDownChunkNum)
+		// Reply with an all-zero FolderSyncEnd carrying vault and context so clients reset pagination
+		// without falsely advancing lastSyncTime or skipping missing pages (PR #492).
+		c.ToResponse(code.Success.WithData(dto.FolderSyncEndMessage{LastTime: 0}).WithVault(params.Vault).WithContext(params.Context), FolderSyncEnd)
 		return
 	}
 
@@ -424,11 +429,13 @@ func (h *FolderWSHandler) FolderModify(c *pkgapp.WebsocketClient, msg *pkgapp.We
 		return
 	}
 
+	folderRev := computeTextRevision(folder.UpdatedTimestamp, folder.Mtime, "")
 	c.ToResponse(code.Success.WithData(dto.FolderModifyAckMessage{
 		LastTime:   folder.UpdatedTimestamp,
 		Path:       folder.Path,
 		PathHash:   folder.PathHash,
 		ClientOpID: params.ClientOpID,
+		Revision:   folderRev,
 	}).WithVault(params.Vault).WithContext(params.Context), string(FolderModifyAck))
 	c.BroadcastResponse(code.Success.WithData(
 		dto.FolderSyncModifyMessage{
@@ -437,6 +444,7 @@ func (h *FolderWSHandler) FolderModify(c *pkgapp.WebsocketClient, msg *pkgapp.We
 			Ctime:            folder.Ctime,
 			Mtime:            folder.Mtime,
 			UpdatedTimestamp: folder.UpdatedTimestamp,
+			Revision:         folderRev,
 		},
 	).WithVault(params.Vault), true, FolderSyncModify)
 }
@@ -464,6 +472,7 @@ func (h *FolderWSHandler) FolderDelete(c *pkgapp.WebsocketClient, msg *pkgapp.We
 		Path:       folder.Path,
 		PathHash:   folder.PathHash,
 		ClientOpID: params.ClientOpID,
+		Revision:   computeTombstoneRevision(folder.UpdatedTimestamp),
 	}).WithVault(params.Vault).WithContext(params.Context), string(FolderDeleteAck))
 	c.BroadcastResponse(code.Success.WithData(
 		dto.FolderSyncDeleteMessage{
@@ -496,11 +505,13 @@ func (h *FolderWSHandler) FolderRename(c *pkgapp.WebsocketClient, msg *pkgapp.We
 		return
 	}
 
+	folderRev := computeTextRevision(newFolder.UpdatedTimestamp, newFolder.Mtime, "")
 	c.ToResponse(code.Success.WithData(dto.FolderRenameAckMessage{
 		LastTime:   newFolder.UpdatedTimestamp,
 		Path:       newFolder.Path,
 		PathHash:   newFolder.PathHash,
 		ClientOpID: params.ClientOpID,
+		Revision:   folderRev,
 	}).WithVault(params.Vault).WithContext(params.Context), string(FolderRenameAck))
 
 	// 如果 oldFolder 为空，说明是新增文件夹
@@ -512,6 +523,7 @@ func (h *FolderWSHandler) FolderRename(c *pkgapp.WebsocketClient, msg *pkgapp.We
 				Ctime:            newFolder.Ctime,
 				Mtime:            newFolder.Mtime,
 				UpdatedTimestamp: newFolder.UpdatedTimestamp,
+				Revision:         folderRev,
 			},
 		).WithVault(params.Vault), true, FolderSyncModify)
 		return
@@ -525,5 +537,6 @@ func (h *FolderWSHandler) FolderRename(c *pkgapp.WebsocketClient, msg *pkgapp.We
 		OldPath:          oldFolder.Path,
 		OldPathHash:      oldFolder.PathHash,
 		UpdatedTimestamp: newFolder.UpdatedTimestamp,
+		Revision:         folderRev,
 	}).WithVault(params.Vault), true, FolderSyncRename)
 }

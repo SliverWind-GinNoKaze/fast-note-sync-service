@@ -56,7 +56,7 @@ func (r *syncLogRepository) db(uid int64) *gorm.DB {
 // Create stores a new sync log entry
 // Create 存储一条新的同步日志
 func (r *syncLogRepository) Create(ctx context.Context, log *domain.SyncLog, uid int64) error {
-	return r.dao.ExecuteWrite(ctx, uid, r, func(db *gorm.DB) error {
+	return r.dao.ExecuteWriteWithRetry(ctx, uid, r, func(db *gorm.DB) error {
 		r.db(uid)
 		m := &model.SyncLog{
 			UID:           log.UID,
@@ -87,7 +87,7 @@ func (r *syncLogRepository) CreateBatch(ctx context.Context, logs []*domain.Sync
 	if len(logs) == 0 {
 		return nil
 	}
-	return r.dao.ExecuteWrite(ctx, uid, r, func(db *gorm.DB) error {
+	return r.dao.ExecuteWriteWithRetry(ctx, uid, r, func(db *gorm.DB) error {
 		r.db(uid)
 		ms := make([]*model.SyncLog, 0, len(logs))
 		for _, log := range logs {

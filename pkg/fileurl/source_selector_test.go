@@ -54,6 +54,10 @@ func TestSourceSelectorExplicitModes(t *testing.T) {
 	s2 := NewSourceSelector(SourceCNB)
 	assert.False(t, s2.IsGitHub())
 	assert.Equal(t, SourceCNB, s2.Mode())
+
+	s3 := NewSourceSelector(" Altered ")
+	assert.True(t, s3.IsGitHub())
+	assert.Equal(t, SourceAltered, s3.Mode())
 }
 
 func TestSourceSelectorSetModeInvalidatesSnapshot(t *testing.T) {

@@ -1,6 +1,7 @@
 package limiter
 
 import (
+	"container/list"
 	"net/url"
 	"path"
 	"strings"
@@ -14,9 +15,11 @@ import (
 const (
 	defaultMaxBuckets = 10000
 	defaultIdleTTL    = 10 * time.Minute
+	keySeparator      = "\x00"
 )
 
 type bucketEntry struct {
+	key        string
 	bucket     *ratelimit.Bucket
 	lastAccess time.Time
 }
@@ -24,11 +27,11 @@ type bucketEntry struct {
 type methodLimiterState struct {
 	mu         sync.Mutex
 	rules      map[string]BucketRule
-	entries    map[string]*bucketEntry
+	entries    map[string]*list.Element
+	order      *list.List
 	maxBuckets int
 	idleTTL    time.Duration
 	now        func() time.Time
-	inserts    uint64
 }
 
 type MethodLimiter struct {
@@ -42,7 +45,8 @@ func NewMethodLimiter() Face {
 		Limiter: l,
 		state: &methodLimiterState{
 			rules:      make(map[string]BucketRule),
-			entries:    make(map[string]*bucketEntry),
+			entries:    make(map[string]*list.Element),
+			order:      list.New(),
 			maxBuckets: defaultMaxBuckets,
 			idleTTL:    defaultIdleTTL,
 			now:        time.Now,
@@ -70,8 +74,9 @@ func normalizePath(raw string) string {
 	return cleaned
 }
 
-// Key returns "<normalizedRoutePath>:<clientIP>" using Gin's matched FullPath when available
-// (falling back to normalized URL.Path) to prevent URL-encoding bypasses and cross-IP DoS (PR #502).
+// Key returns "<normalizedRoutePath>\x00<clientIP>" using Gin's matched FullPath when available
+// (falling back to normalized URL.Path) to prevent URL-encoding bypasses, cross-IP DoS,
+// and ":" delimiter collisions with Gin route params or IPv6 addresses (PR #502).
 func (l MethodLimiter) Key(c *gin.Context) string {
 	routePath := c.FullPath()
 	if routePath == "" && c.Request != nil {
@@ -81,29 +86,17 @@ func (l MethodLimiter) Key(c *gin.Context) string {
 			routePath = normalizePath(c.Request.RequestURI)
 		}
 	}
-	return routePath + ":" + c.ClientIP()
+	return routePath + keySeparator + c.ClientIP()
 }
 
 func (l MethodLimiter) matchRuleLocked(key string) (BucketRule, bool) {
 	if rule, ok := l.state.rules[key]; ok {
 		return rule, true
 	}
-	if idx := strings.IndexByte(key, ':'); idx > 0 {
-		if rule, ok := l.state.rules[key[:idx]]; ok {
+	if routePath, _, hasSep := strings.Cut(key, keySeparator); hasSep {
+		if rule, ok := l.state.rules[routePath]; ok {
 			return rule, true
 		}
-	}
-	// Fallback for route templates containing ":" (e.g. Gin params like /api/note/:id)
-	var matched BucketRule
-	matchedLen := -1
-	for ruleKey, rule := range l.state.rules {
-		if len(ruleKey) > matchedLen && strings.HasPrefix(key, ruleKey+":") {
-			matched = rule
-			matchedLen = len(ruleKey)
-		}
-	}
-	if matchedLen >= 0 {
-		return matched, true
 	}
 	return BucketRule{}, false
 }
@@ -112,27 +105,24 @@ func (l MethodLimiter) evictIdleLocked(now time.Time) {
 	if l.state.idleTTL <= 0 {
 		return
 	}
-	for k, entry := range l.state.entries {
-		if now.Sub(entry.lastAccess) > l.state.idleTTL {
-			delete(l.state.entries, k)
+	for oldest := l.state.order.Back(); oldest != nil; oldest = l.state.order.Back() {
+		entry := oldest.Value.(*bucketEntry)
+		if now.Sub(entry.lastAccess) <= l.state.idleTTL {
+			break
 		}
+		delete(l.state.entries, entry.key)
+		l.state.order.Remove(oldest)
 	}
 }
 
 func (l MethodLimiter) evictOldestLocked() {
-	var oldestKey string
-	var oldestTime time.Time
-	first := true
-	for k, entry := range l.state.entries {
-		if first || entry.lastAccess.Before(oldestTime) {
-			oldestKey = k
-			oldestTime = entry.lastAccess
-			first = false
-		}
+	oldest := l.state.order.Back()
+	if oldest == nil {
+		return
 	}
-	if !first {
-		delete(l.state.entries, oldestKey)
-	}
+	entry := oldest.Value.(*bucketEntry)
+	delete(l.state.entries, entry.key)
+	l.state.order.Remove(oldest)
 }
 
 func (l MethodLimiter) GetBucket(key string) (*ratelimit.Bucket, bool) {
@@ -140,8 +130,10 @@ func (l MethodLimiter) GetBucket(key string) (*ratelimit.Bucket, bool) {
 	defer l.state.mu.Unlock()
 
 	now := l.state.now()
-	if entry, ok := l.state.entries[key]; ok {
+	if elem, ok := l.state.entries[key]; ok {
+		entry := elem.Value.(*bucketEntry)
 		entry.lastAccess = now
+		l.state.order.MoveToFront(elem)
 		return entry.bucket, true
 	}
 
@@ -150,11 +142,8 @@ func (l MethodLimiter) GetBucket(key string) (*ratelimit.Bucket, bool) {
 		return nil, false
 	}
 
-	l.state.inserts++
-	if l.state.inserts%256 == 0 || len(l.state.entries) >= l.state.maxBuckets {
-		l.evictIdleLocked(now)
-	}
-	for l.state.maxBuckets > 0 && len(l.state.entries) >= l.state.maxBuckets {
+	l.evictIdleLocked(now)
+	for l.state.maxBuckets > 0 && l.state.order.Len() >= l.state.maxBuckets {
 		l.evictOldestLocked()
 	}
 
@@ -163,10 +152,12 @@ func (l MethodLimiter) GetBucket(key string) (*ratelimit.Bucket, bool) {
 		rule.Capacity,
 		rule.Quantum,
 	)
-	l.state.entries[key] = &bucketEntry{
+	entry := &bucketEntry{
+		key:        key,
 		bucket:     bucket,
 		lastAccess: now,
 	}
+	l.state.entries[key] = l.state.order.PushFront(entry)
 	return bucket, true
 }
 

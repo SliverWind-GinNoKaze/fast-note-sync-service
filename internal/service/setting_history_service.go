@@ -212,12 +212,12 @@ func recordSettingHistorySnapshot(ctx context.Context, repo domain.SettingHistor
 	}
 	keep := 100
 	if config != nil {
-		if config.App.HistoryKeepVersions != nil {
-			if *config.App.HistoryKeepVersions == 0 {
+		if hv := config.AppConfig().HistoryKeepVersions; hv != nil {
+			if *hv == 0 {
 				return
 			}
-			if *config.App.HistoryKeepVersions > 0 {
-				keep = *config.App.HistoryKeepVersions
+			if *hv > 0 {
+				keep = *hv
 			}
 		}
 	}

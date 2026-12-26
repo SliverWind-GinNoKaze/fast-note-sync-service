@@ -2,7 +2,11 @@ package websocket_router
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
+	"strings"
 
+	"github.com/haierkeys/fast-note-sync-service/internal/app"
 	"github.com/haierkeys/fast-note-sync-service/internal/domain"
 	"github.com/haierkeys/fast-note-sync-service/internal/dto"
 	"github.com/haierkeys/fast-note-sync-service/internal/service"
@@ -12,14 +16,105 @@ import (
 	"github.com/haierkeys/fast-note-sync-service/pkg/util"
 )
 
+func computeTextRevision(lastTime, mtime int64, content string) string {
+	if lastTime <= 0 {
+		return ""
+	}
+	rev, err := domain.ReadNoteRevision(lastTime, mtime, strings.NewReader(content))
+	if err != nil {
+		return ""
+	}
+	return rev
+}
+
+func computeTombstoneRevision(lastTime int64) string {
+	if lastTime <= 0 {
+		return ""
+	}
+	return domain.TombstoneRevision(lastTime)
+}
+
+func computeFileRevision(lastTime, mtime int64, savePath string) string {
+	if lastTime <= 0 || savePath == "" {
+		return ""
+	}
+	file, err := os.Open(savePath)
+	if err != nil {
+		return ""
+	}
+	defer file.Close()
+	rev, err := domain.ReadNoteRevision(lastTime, mtime, file)
+	if err != nil {
+		return ""
+	}
+	return rev
+}
+
+func computeFileDTORevision(a *app.App, uid int64, f *dto.FileDTO) string {
+	if f == nil || f.UpdatedTimestamp <= 0 {
+		return ""
+	}
+	if f.Action == "delete" {
+		if f.ID <= 0 {
+			return ""
+		}
+		return computeTombstoneRevision(f.UpdatedTimestamp)
+	}
+	savePath := f.SavePath
+	if savePath == "" && f.ID > 0 && a != nil && a.Infra != nil && a.Dao != nil {
+		savePath = filepath.Join(a.Dao.GetFileFolderPath(uid, f.ID), "file.dat")
+	}
+	return computeFileRevision(f.UpdatedTimestamp, f.Mtime, savePath)
+}
+
+func computeNoteDTORevision(a *app.App, uid int64, n *dto.NoteDTO) string {
+	if n == nil || n.UpdatedTimestamp <= 0 {
+		return ""
+	}
+	if n.Action == "delete" {
+		if n.ID <= 0 {
+			return ""
+		}
+		return computeTombstoneRevision(n.UpdatedTimestamp)
+	}
+	if n.Content != "" || n.ContentHash == "" || util.EncodeHash32(n.Content) == n.ContentHash {
+		return computeTextRevision(n.UpdatedTimestamp, n.Mtime, n.Content)
+	}
+	if n.ID > 0 && a != nil && a.Infra != nil && a.Dao != nil {
+		raw, err := os.ReadFile(filepath.Join(a.Dao.GetNoteFolderPath(uid, n.ID), "content.txt"))
+		if err != nil {
+			return ""
+		}
+		content := string(raw)
+		if util.EncodeHash32(content) != n.ContentHash {
+			return ""
+		}
+		return computeTextRevision(n.UpdatedTimestamp, n.Mtime, content)
+	}
+	return ""
+}
+
 func (h *WSHandler) resourceFailure(c *pkgapp.WebsocketClient, p *dto.NoteModifyOrCreateRequest, action string, err error) {
 	var failure *code.Code
+	var pre *domain.PreconditionError
 	switch {
 	case errors.Is(err, domain.ErrOperationReused):
 		failure = code.ErrorInvalidParams.WithDetails("OP_ID_REUSED")
+	case errors.As(err, &pre):
+		failure = code.ErrorSyncConflict.WithDetails("REVISION_CHANGED")
+		if action == NoteCommitAck || action == NoteCommitDeleteAck || action == NoteCommitRenameAck {
+			failure = code.ErrorNoteConflict.WithDetails("REVISION_CHANGED")
+		}
+		payload := map[string]any{
+			"path":       p.Path,
+			"clientOpId": p.ClientOpID,
+			"reason":     "REVISION_CHANGED",
+			"conflict":   pre,
+		}
+		failure = failure.WithData(payload)
 	case errors.Is(err, domain.ErrPrecondition):
 		failure = code.ErrorSyncConflict.WithDetails("REVISION_CHANGED")
-		if action == NoteCommitAck {
+		if action == NoteCommitAck || action == NoteCommitDeleteAck || action == NoteCommitRenameAck {
 			failure = code.ErrorNoteConflict.WithDetails("REVISION_CHANGED")
 		}
 	case errors.As(err, &failure):
@@ -36,7 +131,7 @@ func (h *WSHandler) bindResource(c *pkgapp.WebsocketClient, msg *pkgapp.WebSocke
 		h.resourceFailure(c, &p, action, code.ErrorInvalidParams)
 		return nil
 	}
-	if cfg := h.App.Config(); cfg == nil || !cfg.Server.RequireResourceCommit {
+	if cfg := h.App.Config(); cfg == nil || !cfg.Server.ResourceCommitEnabled() {
 		h.resourceFailure(c, &p, action, code.ErrorInvalidParams.WithDetails("RESOURCE_COMMIT_DISABLED"))
 		return nil
 	}
@@ -66,11 +161,11 @@ func (h *SettingWSHandler) SettingCommit(c *pkgapp.WebsocketClient, msg *pkgapp.
 		return
 	}
 	c.FlushSyncJournal(p.Vault)
-	c.ToResponse(code.Success.WithData(dto.SettingModifyAckMessage{LastTime: res.LastTime, Path: p.Path, PathHash: p.PathHash, ClientOpID: p.ClientOpID}).WithVault(p.Vault).WithContext(p.Context), SettingCommitAck)
+	c.ToResponse(code.Success.WithData(dto.SettingModifyAckMessage{LastTime: res.LastTime, Path: p.Path, PathHash: p.PathHash, ClientOpID: p.ClientOpID, Revision: res.Revision}).WithVault(p.Vault).WithContext(p.Context), SettingCommitAck)
 	if res.Replay {
 		return
 	}
-	c.BroadcastCommitted(code.Success.WithData(dto.SettingSyncModifyMessage{Vault: p.Vault, Path: p.Path, PathHash: p.PathHash, Content: p.Content, ContentHash: p.ContentHash, Ctime: p.Ctime, Mtime: p.Mtime, UpdatedTimestamp: res.LastTime}).WithVault(p.Vault), true, SettingSyncModify)
+	c.BroadcastCommitted(code.Success.WithData(dto.SettingSyncModifyMessage{Vault: p.Vault, Path: p.Path, PathHash: p.PathHash, Content: p.Content, ContentHash: p.ContentHash, Ctime: p.Ctime, Mtime: p.Mtime, UpdatedTimestamp: res.LastTime, Revision: res.Revision}).WithVault(p.Vault), true, SettingSyncModify)
 }
 
 func (h *FolderWSHandler) FolderCommit(c *pkgapp.WebsocketClient, msg *pkgapp.WebSocketMessage) {
@@ -85,11 +180,11 @@ func (h *FolderWSHandler) FolderCommit(c *pkgapp.WebsocketClient, msg *pkgapp.We
 		return
 	}
 	c.FlushSyncJournal(p.Vault)
-	c.ToResponse(code.Success.WithData(dto.FolderModifyAckMessage{LastTime: res.LastTime, Path: p.Path, PathHash: p.PathHash, ClientOpID: p.ClientOpID}).WithVault(p.Vault).WithContext(p.Context), FolderCommitAck)
+	c.ToResponse(code.Success.WithData(dto.FolderModifyAckMessage{LastTime: res.LastTime, Path: p.Path, PathHash: p.PathHash, ClientOpID: p.ClientOpID, Revision: res.Revision}).WithVault(p.Vault).WithContext(p.Context), FolderCommitAck)
 	if res.Replay {
 		return
 	}
-	c.BroadcastCommitted(code.Success.WithData(dto.FolderSyncModifyMessage{Path: p.Path, PathHash: p.PathHash, Ctime: p.Ctime, Mtime: p.Mtime, UpdatedTimestamp: res.LastTime}).WithVault(p.Vault), true, FolderSyncModify)
+	c.BroadcastCommitted(code.Success.WithData(dto.FolderSyncModifyMessage{Path: p.Path, PathHash: p.PathHash, Ctime: p.Ctime, Mtime: p.Mtime, UpdatedTimestamp: res.LastTime, Revision: res.Revision}).WithVault(p.Vault), true, FolderSyncModify)
 }
 
 // Session ownership is established before releasing the path reservation.
@@ -127,9 +222,9 @@ func (h *FileWSHandler) finishFileCommit(c *pkgapp.WebsocketClient, p *dto.NoteM
 		return
 	}
 	c.FlushSyncJournal(p.Vault)
-	c.ToResponse(code.Success.WithData(dto.FileUploadAckMessage{LastTime: res.LastTime, Path: p.Path, PathHash: p.PathHash, ClientOpID: p.ClientOpID}).WithVault(p.Vault).WithContext(p.Context), FileCommitAck)
+	c.ToResponse(code.Success.WithData(dto.FileUploadAckMessage{LastTime: res.LastTime, Path: p.Path, PathHash: p.PathHash, ClientOpID: p.ClientOpID, Revision: res.Revision}).WithVault(p.Vault).WithContext(p.Context), FileCommitAck)
 	if res.Replay {
 		return
 	}
-	c.BroadcastCommitted(code.Success.WithData(dto.FileSyncModifyMessage{Path: p.Path, PathHash: p.PathHash, ContentHash: p.ContentHash, Size: size, Ctime: p.Ctime, Mtime: p.Mtime, UpdatedTimestamp: res.LastTime}).WithVault(p.Vault), true, FileSyncUpdate)
+	c.BroadcastCommitted(code.Success.WithData(dto.FileSyncModifyMessage{Path: p.Path, PathHash: p.PathHash, ContentHash: p.ContentHash, Size: size, Ctime: p.Ctime, Mtime: p.Mtime, UpdatedTimestamp: res.LastTime, Revision: res.Revision}).WithVault(p.Vault), true, FileSyncUpdate)
 }

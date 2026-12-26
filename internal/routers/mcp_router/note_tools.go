@@ -67,7 +67,7 @@ func registerNoteTools(srv *mcpsrv.MCPServer, appContainer *app.App, wss *pkgapp
 		total := int64(totalCount)
 		hasMore := int64(page)*int64(pageSize) < total
 
-		resStr := fmt.Sprintf("Found %d notes (total: %d, page: %d, pageSize: %d, hasMore: %t):\n", len(notes), total, page, pageSize, hasMore)
+		resStr := mcpListSummary("notes", page, pageSize, len(notes), total, hasMore)
 		for _, n := range notes {
 			resStr += fmt.Sprintf("- %s (ID: %d, Size: %d, Mtime: %d)\n", n.Path, n.ID, n.Size, n.Mtime)
 		}

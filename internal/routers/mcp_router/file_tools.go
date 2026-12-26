@@ -70,7 +70,7 @@ func registerFileTools(srv *mcpsrv.MCPServer, appContainer *app.App, wss *pkgapp
 		total := int64(totalCount)
 		hasMore := int64(page)*int64(pageSize) < total
 
-		resStr := fmt.Sprintf("Found %d files (total: %d, page: %d, pageSize: %d, hasMore: %t):\n", len(files), total, page, pageSize, hasMore)
+		resStr := mcpListSummary("files", page, pageSize, len(files), total, hasMore)
 		for _, f := range files {
 			resStr += fmt.Sprintf("- %s (Size: %d)\n", f.Path, f.Size)
 		}

@@ -132,6 +132,21 @@ func resolveMCPPageParams(args map[string]interface{}, cfg *app.AppConfig) (int,
 	return page, pageSize
 }
 
+// mcpListSummary builds the human/LLM-friendly header line for note_list and file_list,
+// showing item range ("items X-Y of Z total") and pagination guidance when more pages exist (PR #510).
+func mcpListSummary(kind string, page, pageSize, returned int, total int64, hasMore bool) string {
+	if returned == 0 {
+		return fmt.Sprintf("Found 0 %s on page %d (total: %d, page: %d, pageSize: %d, hasMore: %t).\n", kind, page, total, page, pageSize, hasMore)
+	}
+	first := int64(page-1)*int64(pageSize) + 1
+	last := first + int64(returned) - 1
+	s := fmt.Sprintf("Found %d %s (items %d-%d of %d total; total: %d, page: %d, pageSize: %d, hasMore: %t):\n", returned, kind, first, last, total, total, page, pageSize, hasMore)
+	if hasMore {
+		s += fmt.Sprintf("More results available: call again with page=%d.\n", page+1)
+	}
+	return s
+}
+
 // checkVaultAccess verifies whether the target vault is permitted by the token's vault allowlist.
 // If the token has no vault restriction (vaults == ""), all vaults are allowed.
 // checkVaultAccess 验证目标笔记库是否在 token 的允许列表中。

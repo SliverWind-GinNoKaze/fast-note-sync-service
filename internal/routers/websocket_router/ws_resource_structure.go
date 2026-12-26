@@ -19,7 +19,7 @@ func (h *WSHandler) ResourceStructureCommit(c *pkgapp.WebsocketClient, msg *pkga
 		fail(code.ErrorInvalidParams)
 		return
 	}
-	if cfg := h.App.Config(); cfg == nil || !cfg.Server.RequireResourceCommit {
+	if cfg := h.App.Config(); cfg == nil || !cfg.Server.ResourceCommitEnabled() {
 		fail(code.ErrorInvalidParams.WithDetails("RESOURCE_COMMIT_DISABLED"))
 		return
 	}
@@ -51,25 +51,25 @@ func (h *WSHandler) ResourceStructureCommit(c *pkgapp.WebsocketClient, msg *pkga
 	var action string
 	switch msg.Type {
 	case FileReceiveCommitDelete:
-		data = dto.FileDeleteAckMessage{LastTime: n.LastTime, Path: p.Path, PathHash: hash, ClientOpID: p.ClientOpID}
+		data = dto.FileDeleteAckMessage{LastTime: n.LastTime, Path: p.Path, PathHash: hash, ClientOpID: p.ClientOpID, Revision: n.Revision}
 		action = FileSyncDelete
 		change = dto.FileSyncDeleteMessage{Path: p.Path, PathHash: hash, Ctime: n.Ctime, Mtime: n.Mtime, UpdatedTimestamp: n.LastTime, Size: n.Size}
 	case FileReceiveCommitRename:
-		data = dto.FileRenameAckMessage{LastTime: n.LastTime, Path: p.Path, PathHash: hash, ClientOpID: p.ClientOpID}
+		data = dto.FileRenameAckMessage{LastTime: n.LastTime, Path: p.Path, PathHash: hash, ClientOpID: p.ClientOpID, Revision: n.Revision}
 		action = FileSyncRename
-		change = dto.FileSyncRenameMessage{Path: p.Path, PathHash: hash, Ctime: n.Ctime, Mtime: n.Mtime, UpdatedTimestamp: n.LastTime, OldPath: p.OldPath, OldPathHash: util.EncodeHash32(p.OldPath), Size: n.Size, ContentHash: n.ContentHash}
+		change = dto.FileSyncRenameMessage{Path: p.Path, PathHash: hash, Ctime: n.Ctime, Mtime: n.Mtime, UpdatedTimestamp: n.LastTime, OldPath: p.OldPath, OldPathHash: util.EncodeHash32(p.OldPath), Size: n.Size, ContentHash: n.ContentHash, Revision: n.Revision}
 	case FolderReceiveCommitDelete:
-		data = dto.FolderDeleteAckMessage{LastTime: n.LastTime, Path: p.Path, PathHash: hash, ClientOpID: p.ClientOpID}
+		data = dto.FolderDeleteAckMessage{LastTime: n.LastTime, Path: p.Path, PathHash: hash, ClientOpID: p.ClientOpID, Revision: n.Revision}
 		action = FolderSyncDelete
 		change = dto.FolderSyncDeleteMessage{Path: p.Path, PathHash: hash, Ctime: n.Ctime, Mtime: n.Mtime, UpdatedTimestamp: n.LastTime}
 	case FolderReceiveCommitRename:
-		data = dto.FolderRenameAckMessage{LastTime: n.LastTime, Path: p.Path, PathHash: hash, ClientOpID: p.ClientOpID}
+		data = dto.FolderRenameAckMessage{LastTime: n.LastTime, Path: p.Path, PathHash: hash, ClientOpID: p.ClientOpID, Revision: n.Revision}
 		action = FolderSyncRename
-		change = dto.FolderSyncRenameMessage{Path: p.Path, PathHash: hash, Ctime: n.Ctime, Mtime: n.Mtime, UpdatedTimestamp: n.LastTime, OldPath: p.OldPath, OldPathHash: util.EncodeHash32(p.OldPath)}
+		change = dto.FolderSyncRenameMessage{Path: p.Path, PathHash: hash, Ctime: n.Ctime, Mtime: n.Mtime, UpdatedTimestamp: n.LastTime, OldPath: p.OldPath, OldPathHash: util.EncodeHash32(p.OldPath), Revision: n.Revision}
 	case SettingReceiveCommitDelete:
-		data = dto.SettingDeleteAckMessage{LastTime: n.LastTime, Path: p.Path, PathHash: hash, ClientOpID: p.ClientOpID}
+		data = dto.SettingDeleteAckMessage{LastTime: n.LastTime, Path: p.Path, PathHash: hash, ClientOpID: p.ClientOpID, Revision: n.Revision}
 		action = SettingSyncDelete
-		change = dto.SettingSyncDeleteMessage{Path: p.Path, PathHash: hash, Ctime: n.Ctime, Mtime: n.Mtime, UpdatedTimestamp: n.LastTime}
+		change = dto.SettingSyncDeleteMessage{Path: p.Path, PathHash: hash, Ctime: n.Ctime, Mtime: n.Mtime, UpdatedTimestamp: n.LastTime, Revision: n.Revision}
 	}
 	c.ToResponse(code.Success.WithData(data).WithVault(p.Vault).WithContext(p.Context), ack)
 	if !n.Replay {

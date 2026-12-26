@@ -15,6 +15,7 @@ type DbCleanTask struct {
 	logger                   *zap.Logger
 	retentionDuration        time.Duration
 	syncLogRetentionDuration time.Duration
+	receiptRetentionDuration time.Duration
 	historyKeepVersions      int
 }
 
@@ -167,6 +168,16 @@ func (t *DbCleanTask) Run(ctx context.Context) error {
 						zap.Int64("uid", uid),
 						zap.Error(err))
 				}
+				if t.receiptRetentionDuration > 0 && t.app.Infra != nil && t.app.Dao != nil {
+					receiptCutoff := time.Now().Add(-t.receiptRetentionDuration).UnixMilli()
+					if _, err := t.app.Dao.PruneExpiredReceipts(ctx, uid, receiptCutoff); err != nil {
+						errs = append(errs, err)
+						t.logger.Error("cleanup expired operation receipts failed",
+							zap.String("task", t.Name()),
+							zap.Int64("uid", uid),
+							zap.Error(err))
+					}
+				}
 			}
 		}
 	}
@@ -220,11 +231,24 @@ func NewDbCleanTask(appContainer *app.App) (Task, error) {
 		historyKeepVersions = *hv
 	}
 
+	var receiptDuration time.Duration
+	receiptRetentionStr := appContainer.Config().Server.OperationReceiptRetentionTime
+	if receiptRetentionStr == "" {
+		receiptDuration = 30 * 24 * time.Hour // Default 30d
+	} else if receiptRetentionStr != "0" {
+		if parsed, err := util.ParseDuration(receiptRetentionStr); err == nil && parsed > 0 {
+			receiptDuration = parsed
+		} else {
+			receiptDuration = 30 * 24 * time.Hour
+		}
+	}
+
 	return &DbCleanTask{
 		app:                      appContainer,
 		logger:                   appContainer.Logger(),
 		retentionDuration:        duration,
 		syncLogRetentionDuration: syncLogDuration,
+		receiptRetentionDuration: receiptDuration,
 		historyKeepVersions:      historyKeepVersions,
 	}, nil
 }
