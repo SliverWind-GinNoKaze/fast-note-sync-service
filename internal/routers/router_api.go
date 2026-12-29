@@ -114,7 +114,9 @@ func registerAPIRoutes(r *gin.Engine, appContainer *app.App, wss *pkgapp.Websock
 
 			// Admin check interface
 			// 管理员身份检查接口
+			// Admin capability check and upgrade (upgrade enforces WebGUI session OR full-scope manual admin token)
 			auth.GET("/admin/check", adminControlHandler.CheckAdmin)
+			auth.GET("/admin/upgrade", adminControlHandler.Upgrade)
 
 			// Version source latency probe (auth required: triggers real outbound requests)
 			// 版本源延迟探测（需认证：会触发真实的外部网络请求）
@@ -214,7 +216,6 @@ func registerAPIRoutes(r *gin.Engine, appContainer *app.App, wss *pkgapp.Websock
 				webguiGroup.GET("/admin/config/cloudflare", adminControlHandler.GetCloudflareConfig)
 				webguiGroup.POST("/admin/config/cloudflare", adminControlHandler.UpdateCloudflareConfig)
 				webguiGroup.GET("/admin/systeminfo", adminControlHandler.GetSystemInfo)
-				webguiGroup.GET("/admin/upgrade", adminControlHandler.Upgrade)
 				webguiGroup.GET("/admin/restart", adminControlHandler.Restart)
 				webguiGroup.GET("/admin/gc", adminControlHandler.GC)
 				webguiGroup.GET("/admin/ws_clients", adminControlHandler.GetWSClients)

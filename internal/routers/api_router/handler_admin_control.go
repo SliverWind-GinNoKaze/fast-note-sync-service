@@ -79,6 +79,42 @@ func (h *AdminControlHandler) Config(c *gin.Context) {
 	response.ToResponse(code.Success.WithData(data))
 }
 
+// authorizeUpgradeToken verifies that the caller holds either:
+// 1. A verified WebGUI login session (same rules as RequireWebGUI), or
+// 2. A manual admin API token (IssueType=2) with unrestricted vaults and full content permissions
+//    (same security bar as PluginTokenHandler).
+func authorizeUpgradeToken(c *gin.Context) *code.Code {
+	if gin.Mode() == gin.DebugMode {
+		return nil
+	}
+	issueTypeVal, issueTypeExists := c.Get("token_issue_type")
+	if !issueTypeExists {
+		return nil
+	}
+	issueType, _ := issueTypeVal.(int)
+	clientTypeVal, _ := c.Get("token_client_type")
+	clientType, _ := clientTypeVal.(string)
+
+	if issueType == 1 {
+		if pkgapp.IsWebGUI(c) && pkgapp.MatchWildcard("webgui", clientType) {
+			return nil
+		}
+		return code.ErrorAuthTokenClientRestricted.WithDetails(
+			"Server upgrade requires a WebGUI session or a full-scope manual admin token")
+	}
+
+	if issueType == 2 {
+		if strings.TrimSpace(c.GetString("vaults")) != "" || !scopeHasFullFunctions(c.GetString("scope")) {
+			return code.ErrorAuthTokenScopeRestricted.WithDetails(
+				"Server upgrade requires unrestricted vaults and full permissions, or a WebGUI login session")
+		}
+		return nil
+	}
+
+	return code.ErrorAuthTokenClientRestricted.WithDetails(
+		"Server upgrade requires a WebGUI session or a full-scope manual admin token")
+}
+
 // CheckAdmin checks if current user has admin privileges
 // @Summary Check admin permission
 // @Description Check if the current logged-in user has system admin privileges
@@ -105,19 +141,9 @@ func (h *AdminControlHandler) CheckAdmin(c *gin.Context) {
 		}
 	}
 
-	isWebGUISession := pkgapp.IsWebGUI(c)
-	if isWebGUISession {
-		if issueTypeVal, exists := c.Get("token_issue_type"); exists {
-			issueType, _ := issueTypeVal.(int)
-			clientTypeVal, _ := c.Get("token_client_type")
-			clientType, _ := clientTypeVal.(string)
-			isWebGUISession = issueType == 1 && pkgapp.MatchWildcard("webgui", clientType)
-		}
-	}
-
 	response.ToResponse(code.Success.WithData(dto.AdminCheckResponse{
 		IsAdmin:              isAdmin,
-		UpgradeViaWebGUIOnly: isAdmin && !isWebGUISession,
+		UpgradeViaWebGUIOnly: isAdmin && authorizeUpgradeToken(c) != nil,
 	}))
 }
 
@@ -1222,6 +1248,11 @@ func (h *AdminControlHandler) Upgrade(c *gin.Context) {
 
 	if cfg.User.AdminUID != 0 && uid != int64(cfg.User.AdminUID) {
 		response.ToResponse(code.ErrorUserIsNotAdmin)
+		return
+	}
+
+	if authErr := authorizeUpgradeToken(c); authErr != nil {
+		response.ToResponse(authErr)
 		return
 	}
 

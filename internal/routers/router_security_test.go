@@ -162,7 +162,6 @@ func TestRegisterAPIRoutes_WebGUIRestrictedAdminAndStytchRoutesRejectManualToken
 		method string
 		path   string
 	}{
-		{http.MethodGet, "/api/admin/upgrade?version=2.0.0"},
 		{http.MethodGet, "/api/admin/ws_clients"},
 		{http.MethodDelete, "/api/admin/ws_client/trace-1"},
 		{http.MethodPost, "/api/oauth/stytch/authorize/start"},
@@ -183,24 +182,68 @@ func TestRegisterAPIRoutes_WebGUIRestrictedAdminAndStytchRoutesRejectManualToken
 		})
 	}
 
-	t.Run("GET /api/admin/check reports upgradeViaWebGUIOnly for manual token", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/api/admin/check", nil)
-		req.Header.Set("Authorization", "Bearer "+jwtTok)
-		req.Header.Set("x-client", "webgui")
-		w := httptest.NewRecorder()
-		engine.ServeHTTP(w, req)
+	t.Run("full-scope manual admin token can call /api/admin/upgrade and check reports direct upgrade", func(t *testing.T) {
+		checkReq := httptest.NewRequest(http.MethodGet, "/api/admin/check", nil)
+		checkReq.Header.Set("Authorization", "Bearer "+jwtTok)
+		checkReq.Header.Set("x-client", "webgui")
+		checkW := httptest.NewRecorder()
+		engine.ServeHTTP(checkW, checkReq)
 
-		var res struct {
+		var checkRes struct {
 			Code int `json:"code"`
 			Data struct {
 				IsAdmin              bool `json:"isAdmin"`
 				UpgradeViaWebGUIOnly bool `json:"upgradeViaWebGUIOnly"`
 			} `json:"data"`
 		}
-		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &res))
-		assert.Equal(t, code.Success.Code(), res.Code)
-		assert.True(t, res.Data.IsAdmin)
-		assert.True(t, res.Data.UpgradeViaWebGUIOnly)
+		require.NoError(t, json.Unmarshal(checkW.Body.Bytes(), &checkRes))
+		assert.Equal(t, code.Success.Code(), checkRes.Code)
+		assert.True(t, checkRes.Data.IsAdmin)
+		assert.False(t, checkRes.Data.UpgradeViaWebGUIOnly)
+
+		// Invalid version verifies auth passed and reached Upgrade handler validation without triggering network download
+		upgReq := httptest.NewRequest(http.MethodGet, "/api/admin/upgrade?version=../../invalid", nil)
+		upgReq.Header.Set("Authorization", "Bearer "+jwtTok)
+		upgReq.Header.Set("x-client", "webgui")
+		upgW := httptest.NewRecorder()
+		engine.ServeHTTP(upgW, upgReq)
+
+		var upgRes pkgapp.Res
+		require.NoError(t, json.Unmarshal(upgW.Body.Bytes(), &upgRes))
+		assert.Equal(t, code.ErrorInvalidParams.Code(), upgRes.Code)
+	})
+
+	t.Run("vault-restricted manual admin token is blocked from /api/admin/upgrade and check reports WebGUI-only", func(t *testing.T) {
+		mockTokenSvc.activeToken.Vaults = "vault-a"
+		defer func() { mockTokenSvc.activeToken.Vaults = "" }()
+
+		checkReq := httptest.NewRequest(http.MethodGet, "/api/admin/check", nil)
+		checkReq.Header.Set("Authorization", "Bearer "+jwtTok)
+		checkReq.Header.Set("x-client", "webgui")
+		checkW := httptest.NewRecorder()
+		engine.ServeHTTP(checkW, checkReq)
+
+		var checkRes struct {
+			Code int `json:"code"`
+			Data struct {
+				IsAdmin              bool `json:"isAdmin"`
+				UpgradeViaWebGUIOnly bool `json:"upgradeViaWebGUIOnly"`
+			} `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(checkW.Body.Bytes(), &checkRes))
+		assert.Equal(t, code.Success.Code(), checkRes.Code)
+		assert.True(t, checkRes.Data.IsAdmin)
+		assert.True(t, checkRes.Data.UpgradeViaWebGUIOnly)
+
+		upgReq := httptest.NewRequest(http.MethodGet, "/api/admin/upgrade?version=2.0.0", nil)
+		upgReq.Header.Set("Authorization", "Bearer "+jwtTok)
+		upgReq.Header.Set("x-client", "webgui")
+		upgW := httptest.NewRecorder()
+		engine.ServeHTTP(upgW, upgReq)
+
+		var upgRes pkgapp.Res
+		require.NoError(t, json.Unmarshal(upgW.Body.Bytes(), &upgRes))
+		assert.Equal(t, code.ErrorAuthTokenScopeRestricted.Code(), upgRes.Code)
 	})
 }
 
