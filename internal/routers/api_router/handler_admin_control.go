@@ -142,15 +142,18 @@ func (h *AdminControlHandler) GetConfig(c *gin.Context) {
 	}
 
 	passwordLoginIsEnable := cfg.User.PasswordLoginEnabled()
+	settingHistoryEnabled := cfg.App.SettingHistoryEnabled == nil || *cfg.App.SettingHistoryEnabled
 	data := &dto.AdminConfig{
-		PasswordLoginIsEnable:   &passwordLoginIsEnable,
-		FontSet:                 &cfg.WebGUI.FontSet,
-		RegisterIsEnable:        &cfg.User.RegisterIsEnable,
-		FileChunkSize:           &cfg.App.FileChunkSize,
-		SoftDeleteRetentionTime: &cfg.App.SoftDeleteRetentionTime,
-		UploadSessionTimeout:    &cfg.App.UploadSessionTimeout,
-		HistoryKeepVersions:     cfg.App.HistoryKeepVersions,
-		HistorySaveDelay:        &cfg.App.HistorySaveDelay,
+		PasswordLoginIsEnable:      &passwordLoginIsEnable,
+		FontSet:                    &cfg.WebGUI.FontSet,
+		RegisterIsEnable:           &cfg.User.RegisterIsEnable,
+		FileChunkSize:              &cfg.App.FileChunkSize,
+		SoftDeleteRetentionTime:    &cfg.App.SoftDeleteRetentionTime,
+		UploadSessionTimeout:       &cfg.App.UploadSessionTimeout,
+		HistoryKeepVersions:        cfg.App.HistoryKeepVersions,
+		SettingHistoryEnabled:      &settingHistoryEnabled,
+		SettingHistoryKeepVersions: cfg.App.SettingHistoryKeepVersions,
+		HistorySaveDelay:           &cfg.App.HistorySaveDelay,
 		// DefaultAPIFolder:        &cfg.App.DefaultAPIFolder,
 		AdminUID:                      &cfg.User.AdminUID,
 		AuthTokenKey:                  &cfg.Security.AuthTokenKey,
@@ -240,6 +243,15 @@ func (h *AdminControlHandler) UpdateConfig(c *gin.Context) {
 		logger.Warn("apiRouter.WebGUI.UpdateConfig invalid historyKeepVersions",
 			zap.Int("value", *params.HistoryKeepVersions))
 		response.ToResponse(code.ErrorInvalidParams.WithDetails("historyKeepVersions must be at least 100"))
+		return
+	}
+
+	// Validate settingHistoryKeepVersions cannot be negative (0 means unlimited, >=1 means max kept versions)
+	// 验证 settingHistoryKeepVersions 不能为负数（0 表示无限保留，>=1 表示最多保留版本数）
+	if params.SettingHistoryKeepVersions != nil && *params.SettingHistoryKeepVersions < 0 {
+		logger.Warn("apiRouter.WebGUI.UpdateConfig invalid settingHistoryKeepVersions",
+			zap.Int("value", *params.SettingHistoryKeepVersions))
+		response.ToResponse(code.ErrorInvalidParams.WithDetails("settingHistoryKeepVersions must be at least 0"))
 		return
 	}
 
@@ -361,6 +373,14 @@ func (h *AdminControlHandler) UpdateConfig(c *gin.Context) {
 	if params.HistoryKeepVersions != nil {
 		v := *params.HistoryKeepVersions
 		cfg.App.HistoryKeepVersions = &v
+	}
+	if params.SettingHistoryEnabled != nil {
+		v := *params.SettingHistoryEnabled
+		cfg.App.SettingHistoryEnabled = &v
+	}
+	if params.SettingHistoryKeepVersions != nil {
+		v := *params.SettingHistoryKeepVersions
+		cfg.App.SettingHistoryKeepVersions = &v
 	}
 	if params.HistorySaveDelay != nil {
 		cfg.App.HistorySaveDelay = *params.HistorySaveDelay

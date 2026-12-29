@@ -183,13 +183,58 @@ func (s *settingHistoryService) Restore(ctx context.Context, uid int64, vaultNam
 	}, nil
 }
 
+const defaultSettingHistoryKeepVersions = 8
+
+func isSettingHistoryEnabled(config *ServiceConfig) bool {
+	if config != nil {
+		if enabled := config.AppConfig().SettingHistoryEnabled; enabled != nil {
+			return *enabled
+		}
+	}
+	return true
+}
+
+func settingHistoryKeepVersions(config *ServiceConfig) int {
+	if config != nil {
+		if sv := config.AppConfig().SettingHistoryKeepVersions; sv != nil {
+			if *sv == 0 {
+				return 0
+			}
+			if *sv > 0 {
+				return *sv
+			}
+		}
+	}
+	return defaultSettingHistoryKeepVersions
+}
+
+func settingHistoryHashUnchanged(prevHash, content, newHash string) bool {
+	if prevHash == "" {
+		return false
+	}
+	if prevHash == newHash {
+		return true
+	}
+	return prevHash == util.EncodeHash32(content) || prevHash == util.EncodeHash32Bytes([]byte(content))
+}
+
 func recordSettingHistorySnapshot(ctx context.Context, repo domain.SettingHistoryRepository, config *ServiceConfig, uid int64, setting *domain.Setting, content, contentHash string, size int64, clientType, clientName, clientVersion string) {
-	if repo == nil || setting == nil {
+	if repo == nil || setting == nil || !isSettingHistoryEnabled(config) {
 		return
 	}
-	latest, err := repo.GetLatestVersion(ctx, setting.ID, uid)
-	if err != nil {
-		latest = 0
+	var latest int64
+	if rows, _, err := repo.ListBySettingID(ctx, setting.ID, 1, 1, uid); err == nil && len(rows) > 0 && rows[0] != nil {
+		latest = rows[0].Version
+		// Skip duplicate snapshots when content hash is unchanged (treating UTF-8 and UTF-16 hashes of identical text as equal).
+		// 内容哈希未变化时跳过重复快照（等价看待同一文本的 UTF-8 与 UTF-16 哈希）。
+		if settingHistoryHashUnchanged(rows[0].ContentHash, content, contentHash) {
+			return
+		}
+	} else {
+		latest, err = repo.GetLatestVersion(ctx, setting.ID, uid)
+		if err != nil {
+			latest = 0
+		}
 	}
 	now := time.Now()
 	history := &domain.SettingHistory{
@@ -210,16 +255,9 @@ func recordSettingHistorySnapshot(ctx context.Context, repo domain.SettingHistor
 	if _, err := repo.Create(ctx, history, uid); err != nil {
 		return
 	}
-	keep := 100
-	if config != nil {
-		if hv := config.AppConfig().HistoryKeepVersions; hv != nil {
-			if *hv == 0 {
-				return
-			}
-			if *hv > 0 {
-				keep = *hv
-			}
-		}
+	keep := settingHistoryKeepVersions(config)
+	if keep <= 0 {
+		return
 	}
 	_ = repo.DeleteExcessBySettingID(ctx, setting.ID, keep, uid)
 }

@@ -26,7 +26,9 @@ type AdminConfig struct {
 	FileChunkSize           *string `json:"fileChunkSize,omitempty" form:"fileChunkSize"`                     // File chunk size // 文件分块大小
 	SoftDeleteRetentionTime *string `json:"softDeleteRetentionTime,omitempty" form:"softDeleteRetentionTime"` // Soft delete retention time // 软删除保留时间
 	UploadSessionTimeout    *string `json:"uploadSessionTimeout,omitempty" form:"uploadSessionTimeout"`       // Upload session timeout // 上传会话超时时间
-	HistoryKeepVersions     *int    `json:"historyKeepVersions,omitempty" form:"historyKeepVersions"`         // History versions to keep // 历史版本保留数
+	HistoryKeepVersions        *int    `json:"historyKeepVersions,omitempty" form:"historyKeepVersions"`               // History versions to keep // 历史版本保留数
+	SettingHistoryEnabled      *bool   `json:"settingHistoryEnabled,omitempty" form:"settingHistoryEnabled"`           // Whether setting history is enabled // 是否开启配置历史
+	SettingHistoryKeepVersions *int    `json:"settingHistoryKeepVersions,omitempty" form:"settingHistoryKeepVersions"` // Setting history versions to keep // 配置历史版本保留数
 	HistorySaveDelay        *string `json:"historySaveDelay,omitempty" form:"historySaveDelay"`               // History save delay // 历史保存延迟
 	DefaultAPIFolder        *string `json:"defaultApiFolder,omitempty" form:"defaultApiFolder"`               // Default API folder // 默认 API 目录
 	AdminUID                *int    `json:"adminUid,omitempty" form:"adminUid"`                               // Admin UID // 管理员 UID

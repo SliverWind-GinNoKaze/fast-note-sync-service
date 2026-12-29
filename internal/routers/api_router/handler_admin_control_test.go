@@ -383,6 +383,8 @@ func TestAdminControlHandler_UpdateConfig_HotReloadsRegistrationAndServices(t *t
 		"registerIsEnable": true,
 		"softDeleteRetentionTime": "14d",
 		"historyKeepVersions": 200,
+		"settingHistoryEnabled": false,
+		"settingHistoryKeepVersions": 8,
 		"historySaveDelay": "20s",
 		"shareTokenExpiry": "15d",
 		"webguiLoginTokenExpiry": "48h",
@@ -402,6 +404,10 @@ func TestAdminControlHandler_UpdateConfig_HotReloadsRegistrationAndServices(t *t
 	assert.Equal(t, "14d", appCfg.SoftDeleteRetentionTime)
 	require.NotNil(t, appCfg.HistoryKeepVersions)
 	assert.Equal(t, 200, *appCfg.HistoryKeepVersions)
+	require.NotNil(t, appCfg.SettingHistoryEnabled)
+	assert.False(t, *appCfg.SettingHistoryEnabled)
+	require.NotNil(t, appCfg.SettingHistoryKeepVersions)
+	assert.Equal(t, 8, *appCfg.SettingHistoryKeepVersions)
 	assert.Equal(t, "20s", appCfg.HistorySaveDelay)
 	assert.Equal(t, "15d", appCfg.ShareTokenExpiry)
 

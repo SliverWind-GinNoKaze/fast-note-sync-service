@@ -154,6 +154,21 @@ func (s *settingService) domainToDTO(setting *domain.Setting) *dto.SettingDTO {
 	}
 }
 
+// settingContentHashMatches accepts either the stored hash, UTF-16 EncodeHash32,
+// or UTF-8 byte EncodeHash32Bytes for the same text setting content so legacy
+// byte-hashed SettingSync/SettingModify clients and vNext SettingCommit clients
+// never ping-pong or false-conflict on non-ASCII config files.
+func settingContentHashMatches(storedHash, content, clientHash string) bool {
+	if storedHash == clientHash {
+		return true
+	}
+	if clientHash == "" {
+		return false
+	}
+	return clientHash == util.EncodeHash32(content) ||
+		clientHash == util.EncodeHash32Bytes([]byte(content))
+}
+
 // UpdateCheck checks if configuration needs updating
 // UpdateCheck 检查配置是否需要更新
 func (s *settingService) UpdateCheck(ctx context.Context, uid int64, params *dto.SettingUpdateCheckRequest) (string, *dto.SettingDTO, error) {
@@ -180,7 +195,7 @@ func (s *settingService) UpdateCheck(ctx context.Context, uid int64, params *dto
 
 		// Check if content is consistent
 		// 检查内容是否一致
-		if setting.ContentHash == params.ContentHash {
+		if settingContentHashMatches(setting.ContentHash, setting.Content, params.ContentHash) {
 			// Notify user to update mtime when user mtime is less than server mtime
 			// 当用户 mtime 小于服务端 mtime 时，通知用户更新 mtime
 			if params.Mtime < setting.Mtime {
@@ -237,12 +252,12 @@ func (s *settingService) ModifyOrCreate(ctx context.Context, uid int64, params *
 	if setting != nil {
 		// Check if content is consistent, excluding settings marked as deleted
 		// 检查内容是否一致,排除掉已被标记删除的设置
-		if mtimeCheck && setting.Action != domain.SettingActionDelete && setting.Mtime == params.Mtime && setting.ContentHash == params.ContentHash {
+		if mtimeCheck && setting.Action != domain.SettingActionDelete && setting.Mtime == params.Mtime && settingContentHashMatches(setting.ContentHash, setting.Content, params.ContentHash) {
 			return false, s.domainToDTO(setting), nil
 		}
 		// If content is consistent but modification time is different, only update modification time
 		// 检查内容是否一致但修改时间不同，则只更新修改时间（排除已删除记录）
-		if mtimeCheck && setting.Action != domain.SettingActionDelete && setting.Mtime < params.Mtime && setting.ContentHash == params.ContentHash {
+		if mtimeCheck && setting.Action != domain.SettingActionDelete && setting.Mtime < params.Mtime && settingContentHashMatches(setting.ContentHash, setting.Content, params.ContentHash) {
 			err := s.settingRepo.UpdateActionMtime(ctx, domain.SettingActionModify, params.Mtime, setting.ID, uid)
 			if err != nil {
 				return false, nil, code.ErrorDBQuery.WithDetails(err.Error())

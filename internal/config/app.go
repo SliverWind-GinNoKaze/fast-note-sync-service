@@ -28,6 +28,12 @@ type AppSettings struct {
 	// HistoryKeepVersions number of historical versions to keep, default 100; yaml 显式 0 = 无限保留不清理，nil 才用默认 100
 	// HistoryKeepVersions 历史记录保留版本数，默认 100；yaml 显式 0 = 无限保留不清理，nil 才用默认 100
 	HistoryKeepVersions *int `yaml:"history-keep-versions" default:"100"`
+	// SettingHistoryEnabled whether setting history recording is enabled, default true (nil means enabled)
+	// SettingHistoryEnabled 是否开启配置历史记录（独立于笔记历史），默认开启（nil 视作开启）
+	SettingHistoryEnabled *bool `yaml:"setting-history-enabled" default:"true"`
+	// SettingHistoryKeepVersions number of setting history versions to keep, default 8; yaml 显式 0 = 无限保留不清理，nil 才用默认 8
+	// SettingHistoryKeepVersions 配置历史保留版本数（独立于笔记历史），默认 8；yaml 显式 0 = 无限保留不清理，nil 才用默认 8
+	SettingHistoryKeepVersions *int `yaml:"setting-history-keep-versions" default:"8"`
 	// HistorySaveDelay historical record save delay time, supports format: 10s (seconds), 1m (minutes), default 10s
 	// HistorySaveDelay历史记录保存延迟时间，支持格式：10s（秒）、1m（分钟），默认 10s
 	HistorySaveDelay string `yaml:"history-save-delay" default:"10s"`

@@ -61,6 +61,8 @@ func (c *ServiceConfig) AppConfig() AppServiceConfig {
 	defer c.mu.RUnlock()
 	appCfg := c.App
 	appCfg.HistoryKeepVersions = cloneIntPtr(appCfg.HistoryKeepVersions)
+	appCfg.SettingHistoryEnabled = cloneBoolPtr(appCfg.SettingHistoryEnabled)
+	appCfg.SettingHistoryKeepVersions = cloneIntPtr(appCfg.SettingHistoryKeepVersions)
 	return appCfg
 }
 
@@ -83,6 +85,8 @@ func (c *ServiceConfig) Update(user UserServiceConfig, app AppServiceConfig, tok
 	}
 	user.PasswordLoginIsEnable = cloneBoolPtr(user.PasswordLoginIsEnable)
 	app.HistoryKeepVersions = cloneIntPtr(app.HistoryKeepVersions)
+	app.SettingHistoryEnabled = cloneBoolPtr(app.SettingHistoryEnabled)
+	app.SettingHistoryKeepVersions = cloneIntPtr(app.SettingHistoryKeepVersions)
 	c.mu.Lock()
 	c.User = user
 	c.App = app
@@ -114,9 +118,11 @@ type TokenServiceConfig struct {
 // AppServiceConfig app service configuration
 // AppServiceConfig 应用服务配置
 type AppServiceConfig struct {
-	SoftDeleteRetentionTime string                 // Soft delete retention time (e.g., 7d, 24h, 30m, 0/empty for no cleanup) // 软删除保留时间（支持格式：7d、24h、30m、0 或空表示不自动清理）
-	HistoryKeepVersions     *int                   // History versions to keep; nil = default 100, explicit 0 = keep unlimited (no cleanup) // 历史记录保留版本数；nil=默认100，显式 0=无限保留不清理
-	HistorySaveDelay        string                 // History save delay (e.g., 10s, 1m, default 10s) // 历史记录保存延迟时间（支持格式：10s、1m，默认 10s）
+	SoftDeleteRetentionTime    string                 // Soft delete retention time (e.g., 7d, 24h, 30m, 0/empty for no cleanup) // 软删除保留时间（支持格式：7d、24h、30m、0 或空表示不自动清理）
+	HistoryKeepVersions        *int                   // History versions to keep; nil = default 100, explicit 0 = keep unlimited (no cleanup) // 历史记录保留版本数；nil=默认100，显式 0=无限保留不清理
+	SettingHistoryEnabled      *bool                  // Whether setting history recording is enabled; nil = default true // 是否开启配置历史记录；nil=默认开启
+	SettingHistoryKeepVersions *int                   // Setting history versions to keep; nil = default 8, explicit 0 = keep unlimited (no cleanup) // 配置历史保留版本数；nil=默认8，显式 0=无限保留不清理
+	HistorySaveDelay           string                 // History save delay (e.g., 10s, 1m, default 10s) // 历史记录保存延迟时间（支持格式：10s、1m，默认 10s）
 	ShareTokenExpiry        string                 // Share token expiry // 分享 Token 过期时间
 	ShortLink               ShortLinkServiceConfig // Short link configuration // 短链配置
 }

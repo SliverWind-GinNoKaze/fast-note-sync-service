@@ -11,8 +11,20 @@ import (
 	"github.com/haierkeys/fast-note-sync-service/pkg/convert"
 	"github.com/haierkeys/fast-note-sync-service/pkg/logger"
 	"github.com/haierkeys/fast-note-sync-service/pkg/safego"
+	"github.com/haierkeys/fast-note-sync-service/pkg/util"
 	"go.uber.org/zap"
 )
+
+func settingSyncHashMatches(serverHash, serverContent, clientHash string) bool {
+	if serverHash == clientHash {
+		return true
+	}
+	if clientHash == "" {
+		return false
+	}
+	return clientHash == util.EncodeHash32(serverContent) ||
+		clientHash == util.EncodeHash32Bytes([]byte(serverContent))
+}
 
 // SettingWSHandler WebSocket setting handler
 // SettingWSHandler WebSocket 配置处理器
@@ -493,7 +505,8 @@ func (h *SettingWSHandler) doSettingSync(c *pkgapp.WebsocketClient, params *dto.
 		} else {
 			if cSetting, ok := cSettings[s.PathHash]; ok {
 				delete(cSettingsKeys, s.PathHash)
-				if s.ContentHash == cSetting.ContentHash && s.Mtime == cSetting.Mtime {
+				sameContent := settingSyncHashMatches(s.ContentHash, s.Content, cSetting.ContentHash)
+				if sameContent && s.Mtime == cSetting.Mtime {
 					continue
 				}
 				// 强制覆盖连接端
@@ -516,7 +529,7 @@ func (h *SettingWSHandler) doSettingSync(c *pkgapp.WebsocketClient, params *dto.
 					needModifyCount++
 					continue
 				}
-				if s.ContentHash != cSetting.ContentHash {
+				if !sameContent {
 					if s.Mtime >= cSetting.Mtime {
 						messageQueue = append(messageQueue, dto.WSQueuedMessage{
 							Context: params.Context,

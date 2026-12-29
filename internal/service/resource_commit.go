@@ -49,7 +49,7 @@ func (s *settingService) CommitResource(ctx context.Context, uid int64, p *dto.N
 	if err != nil {
 		return res, err
 	}
-	if cmd.ContentHash != util.EncodeHash32(cmd.Content) {
+	if cmd.ContentHash != util.EncodeHash32(cmd.Content) && cmd.ContentHash != util.EncodeHash32Bytes([]byte(cmd.Content)) {
 		return res, code.ErrorInvalidParams
 	}
 	cmd.Size = int64(len(cmd.Content))

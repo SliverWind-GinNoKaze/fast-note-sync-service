@@ -185,6 +185,16 @@ func (c *AppConfig) BuildServiceConfig() (service.UserServiceConfig, service.App
 		v := *c.App.HistoryKeepVersions
 		historyKeepVersions = &v
 	}
+	var settingHistoryEnabled *bool
+	if c.App.SettingHistoryEnabled != nil {
+		v := *c.App.SettingHistoryEnabled
+		settingHistoryEnabled = &v
+	}
+	var settingHistoryKeepVersions *int
+	if c.App.SettingHistoryKeepVersions != nil {
+		v := *c.App.SettingHistoryKeepVersions
+		settingHistoryKeepVersions = &v
+	}
 	var passwordLoginIsEnable *bool
 	if c.User.PasswordLoginIsEnable != nil {
 		v := *c.User.PasswordLoginIsEnable
@@ -200,9 +210,11 @@ func (c *AppConfig) BuildServiceConfig() (service.UserServiceConfig, service.App
 		WebGUILoginTokenBindIP: bindIP,
 	}
 	appCfg := service.AppServiceConfig{
-		SoftDeleteRetentionTime: c.App.SoftDeleteRetentionTime,
-		HistoryKeepVersions:     historyKeepVersions,
-		HistorySaveDelay:        c.App.HistorySaveDelay,
+		SoftDeleteRetentionTime:    c.App.SoftDeleteRetentionTime,
+		HistoryKeepVersions:        historyKeepVersions,
+		SettingHistoryEnabled:      settingHistoryEnabled,
+		SettingHistoryKeepVersions: settingHistoryKeepVersions,
+		HistorySaveDelay:           c.App.HistorySaveDelay,
 		ShareTokenExpiry:        c.Security.ShareTokenExpiry,
 		ShortLink: service.ShortLinkServiceConfig{
 			BaseURL:  c.ShortLink.BaseURL,

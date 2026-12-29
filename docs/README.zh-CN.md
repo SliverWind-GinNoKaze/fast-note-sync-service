@@ -134,6 +134,22 @@
 
 我们提供多种安装方式，推荐使用 **一键脚本** 或 **Docker**。
 
+### 适用范围与部署前提（含在线容器 / S3 挂载说明）
+
+在各类宿主机或在线容器平台部署前，请先核对以下运行前提：
+
+| 部署形态 | 适用度 | 关键前提 / 注意事项 |
+|---|---|---|
+| **VPS / 家庭 NAS / 树莓派 / 本地 Docker** | ✅ **推荐（开箱即用）** | 默认 SQLite + 本地目录挂载即可稳定运行。 |
+| **带持久卷的在线容器**（Railway / Fly.io / Zeabur / ClawCloud / Sealos 等） | ✅ **完全可用** | **副本数必须固定为 `1`**；挂载持久卷保留 `/fast-note-sync/storage` 与 `/fast-note-sync/config`；平台网关需支持 WebSocket 长连接。 |
+| **无持久卷在线容器 + 挂载 S3 / R2 / OSS 桶**（如 `s3fs` / `rclone mount` / 平台对象存储挂盘） | ⚠️ **有条件可用** | **① 切勿把 SQLite 直接放在 S3/FUSE 上**（缺少 POSIX 锁与 WAL 语义，极易锁库或损坏），**必须外接 MySQL / PostgreSQL**（如 Neon / Supabase / TiDB 等）；<br>**② 附件目录（`storage/uploads`）** 可挂对象存储卷（需留意写后立读一致性与读写延迟）；<br>**③ 临时目录（`storage/temp`）与全文索引** 放容器本地盘，或关闭 Bleve 省内存/IO。 |
+| **纯无状态 FaaS**（Vercel / AWS Lambda / CF Workers 等）或 **多副本集群** | ❌ **不适用** | 服务依赖长连接 WebSocket、进程内写队列与同步会话，不支持短生命周期无状态函数，也不支持多实例水平扩容。 |
+
+> **在线容器与低配环境补充提示**：
+> - **内置 S3 与挂盘 S3 的区别**：配置中的 S3 / R2 / OSS / MinIO / WebDAV 驱动目前用于**定时云备份与单向归档**；若在线容器本身无持久卷，需依赖平台持久卷或外置数据库 + 对象存储挂盘保障运行时数据不丢。
+> - **低内存 / 自动休眠**：256MB–512MB 小内存容器建议在 `config.yaml` 中设置 `app.fts-bleve-enabled: false` 关闭 Bleve 全文索引防 OOM；尽量避免免费容器频繁冷启动/强制休眠导致同步中断。
+> - **反代与 Tunnel**：位于独立反向代理或 Cloudflare Tunnel 后方时，请按需配置 `server.trusted-proxies`；Tunnel 场景可将 `security.webgui-login-token-bind-ip` 设为 `false` 避免登录掉线。
+
 ### 方式一：一键脚本（推荐）
 
 自动检测系统环境并完成安装、服务注册。

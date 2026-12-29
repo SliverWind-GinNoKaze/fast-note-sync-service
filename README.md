@@ -134,6 +134,22 @@ We are continuously improving, and here is our future development roadmap:
 
 We provide multiple installation methods. We highly recommend using the **One-click Script** or **Docker**.
 
+### Supported Environments & Deployment Prerequisites (Online Containers / S3 Buckets)
+
+Before deploying on a host or managed container platform, verify these runtime requirements:
+
+| Deployment Target | Suitability | Key Requirements & Notes |
+|---|---|---|
+| **VPS / Home NAS / Raspberry Pi / Local Docker** | ✅ **Recommended** | Works out of the box with default SQLite and local bind mounts. |
+| **Online Containers with Persistent Volumes** (Railway, Fly.io, Zeabur, ClawCloud, Sealos, etc.) | ✅ **Supported** | **Keep replicas strictly at `1`**; mount persistent storage for `/fast-note-sync/storage` and `/fast-note-sync/config`; ensure the platform gateway supports long-lived WebSocket connections. |
+| **Ephemeral Online Containers + Mounted S3 / R2 / OSS Bucket** (`s3fs`, `rclone mount`, platform bucket mounts) | ⚠️ **Conditional** | **1. Never place SQLite directly on S3/FUSE** (missing POSIX locking & WAL semantics will corrupt or lock the DB) — **use an external MySQL or PostgreSQL database** (e.g., Neon, Supabase, TiDB);<br>**2. Attachment storage (`storage/uploads`)** can be mounted on an S3-backed volume (mind read-after-write consistency and latency);<br>**3. Keep `storage/temp` and search indexes on local disk** (or disable Bleve to save RAM/IO). |
+| **Stateless FaaS** (Vercel, AWS Lambda, CF Workers) or **Multi-replica Clusters** | ❌ **Unsupported** | Relies on long-lived WebSocket sessions, in-process write queues, and single-instance sync state; not compatible with short-lived stateless functions or horizontal multi-instance scaling. |
+
+> **Tips for online containers & constrained instances**:
+> - **Built-in S3 vs. mounted S3**: The built-in S3 / R2 / OSS / MinIO / WebDAV drivers are for **scheduled backups and one-way archival**; runtime persistence on ephemeral containers requires a persistent volume or an external SQL database plus bucket mount.
+> - **Low RAM & auto-sleep**: On 256–512 MB containers, set `app.fts-bleve-enabled: false` in `config.yaml` to avoid OOM from Bleve indexing, and avoid aggressive idle-sleep killing active sync sessions.
+> - **Reverse proxies & Tunnels**: Configure `server.trusted-proxies` when behind an external reverse proxy; with Cloudflare Tunnel, setting `security.webgui-login-token-bind-ip: false` prevents unexpected WebGUI logouts.
+
 ### Method 1: One-click Script (Recommended)
 
 Automatically detects the system environment and completes the installation and service registration.
