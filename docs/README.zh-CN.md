@@ -1,36 +1,40 @@
 [简体中文](README.zh-CN.md) / [English](../README.md) / [日本語](README.ja.md) / [한국어](README.ko.md) / [繁體中文](README.zh-TW.md)
 
-> **Fast Note Sync Service — Altered 分支（`v3.9.0`）**
-> - **新用户**：直接部署本 fork 服务端，搭配配套插件（[`SliverWind-GinNoKaze/obsidian-fast-note-sync`](https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync)）即可开箱使用。
-> - **原 Fast Note Sync 老用户**：可直接从 `3.7.x` 原地升级到 `v3.9.0`，原有数据库、笔记、附件和设备令牌全部保留，持久化变更序号（`sync_journal`）自动启用。
-> - **支持双向版本过渡**：不排除原作者后续恢复更新；如果你觉得原作者版本更合适，无论是升级还是回退到原作者版本，数据结构均保持兼容。
-> - **开放社区贡献**：本 GitHub 仓库完全开放贡献，欢迎提交 Issue 和 PR；更新源支持在配置中设置 `pull-source: "altered"`（本仓库）或切换回上游 `github` / `cnb`。
-> - **设计与实测文档**：[机制设计报告](MECHANISM_DESIGN.md) · [公开测试报告](PUBLIC_TEST_REPORT.md) · [Excalidraw 架构图](architecture/fns-sync-architecture.excalidraw)
-
-<h1 align="center">Fast Note Sync Service（Altered v3.9.0）</h1>
+<h1 align="center">Fast Note Sync Service（Altered v3.10.255）</h1>
 
 <p align="center">
-    <a href="https://github.com/haierkeys/fast-note-sync-service/releases"><img src="https://img.shields.io/github/release/haierkeys/fast-note-sync-service?style=flat-square" alt="release"></a>
-    <a href="https://github.com/haierkeys/fast-note-sync-service/releases"><img src="https://img.shields.io/github/v/tag/haierkeys/fast-note-sync-service?label=release-alpha&style=flat-square" alt="alpha-release"></a>
-    <a href="https://github.com/haierkeys/fast-note-sync-service/blob/master/LICENSE"><img src="https://img.shields.io/github/license/haierkeys/fast-note-sync-service?style=flat-square" alt="license"></a>
-    <img src="https://img.shields.io/badge/Language-Go-00ADD8?style=flat-square" alt="Go">
-</p>
-
-<p align="center">
-  <strong>高性能、低延迟的笔记同步, 在线管理, 远端 REST API 服务平台</strong>
+  <strong>高性能、低延迟的笔记同步、在线管理、远端 REST API 与原生 MCP 服务平台</strong>
   <br>
-  <em>基于 Golang + Websocket + React 构建</em>
+  <em>基于 Golang + WebSocket（Protobuf / JSON）+ React 构建</em>
 </p>
 
 <p align="center">
-  数据提供需配合客户端插件使用：<a href="https://github.com/haierkeys/obsidian-fast-note-sync">Obsidian Fast Note Sync Plugin</a>
+  <a href="https://github.com/SliverWind-GinNoKaze/fast-note-sync-service/releases"><img src="https://img.shields.io/github/release/SliverWind-GinNoKaze/fast-note-sync-service?style=flat-square" alt="release"></a>
+  <a href="../LICENSE"><img src="https://img.shields.io/github/license/SliverWind-GinNoKaze/fast-note-sync-service?style=flat-square" alt="license"></a>
+  <a href="https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync/releases"><img src="https://img.shields.io/badge/配套插件-v3.3.255-16a34a?style=flat-square" alt="Plugin v3.3.255"></a>
+  <img src="https://img.shields.io/badge/Language-Go-00ADD8?style=flat-square" alt="Go">
 </p>
+
+<p align="center">
+  配套客户端插件：<a href="https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync">Fast Note Sync Altered（v3.3.255）</a> · 基于 <a href="https://github.com/haierkeys/fast-note-sync-service">haierkeys/fast-note-sync-service</a> 衍生
+</p>
+
+> **稳定性里程碑（`v3.10.255` + 客户端 `v3.3.255`）**
+>
+> `3.10.255`（服务端）与 `3.3.255`（客户端）是经过全面验收的**稳定性里程碑版本**：已完成全量 Go 单元测试、`-race` 并发竞态检测、跨端 Protobuf 协议联调、多端混沌与日志恢复演练，以及真实浏览器 WebGUI 实测，**当前无已知明显缺陷**。
+
+> **Altered 分支使用与兼容说明**
+> - **新用户**：直接部署本 Altered 服务端（`v3.10.255`），搭配配套插件（[`SliverWind-GinNoKaze/obsidian-fast-note-sync`](https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync) `v3.3.255`）即可开箱使用。
+> - **老用户升级（`3.7.x` / `3.9.x` / `3.10.0`）**：支持原地平滑升级，原有数据库、笔记、附件和设备令牌全部保留；默认开启混合模式（Hybrid），兼容旧版（`<= 3.2.18`）与 vNext（`3.3.x`）客户端共同在线。重大升级前建议先备份配置、数据库与存储目录。
+> - **支持双向版本过渡**：不排除原作者后续恢复更新；如果你觉得原作者版本更合适，数据结构保持兼容。
+> - **开放社区贡献**：本 GitHub 仓库完全开放贡献，欢迎提交 Issue 和 PR；更新源支持配置 `pull-source: "altered"`（本仓库）或切换回上游 `github` / `cnb`。
+> - **协议与实测文档**：[vNext 协议契约](vNext-protocol.md) · [机制设计报告](MECHANISM_DESIGN.md) · [公开测试报告](PUBLIC_TEST_REPORT.md) · [Excalidraw 架构图](architecture/fns-sync-architecture.excalidraw)
 
 <div align="center">
   <div align="center">
     <a href="/docs/images/vault.png"><img src="/docs/images/vault.png" alt="fast-note-sync-service-preview" width="400" /></a>
     <a href="/docs/images/attach.png"><img src="/docs/images/attach.png" alt="fast-note-sync-service-preview" width="400" /></a>
-    </div>
+  </div>
   <div align="center">
     <a href="/docs/images/note.png"><img src="/docs/images/note.png" alt="fast-note-sync-service-preview" width="400" /></a>
     <a href="/docs/images/setting.png"><img src="/docs/images/setting.png" alt="fast-note-sync-service-preview" width="400" /></a>
@@ -39,100 +43,53 @@
 
 ---
 
+## ✨ Altered `v3.10.255` 更新亮点
+
+- **全链路稳定性里程碑**：与客户端 `v3.3.255` 联合通过全量单元与 `-race` 并发测试、跨端 Protobuf 测试、多端混沌与中断恢复演练及真实浏览器 WebGUI 验证，**无已知明显 Bug**。
+- **vNext 条件同步协议（[协议文档](vNext-protocol.md)）**：
+  - 覆盖**笔记、配置、附件、目录**四域的权威版本号与条件提交，内置幂等 `operation_receipt` 断线恢复、结构性冲突检测与结构化冲突快照。
+  - 持久化 `sync_journal` 增量回放、资源头查询（支撑客户端单文件推送与核对），以及日志或分页缓存过期后的安全清单回退。
+  - 默认启用混合过渡模式（`enable-commit-protocol: true`，严格模式按需开启），并支持可选的最低客户端/协议版本门槛（错误码 `316` / 关闭码 `4426`）。
+- **同步上游 WebGUI 并保留分支增强补丁**：
+  - 同步最新上游前端静态资源，新增**俄语（`ru`）**界面语言支持。
+  - 完整适配并保留分支增强补丁：**同步方向控制**、**设备/客户端信息列**与**同步日志关键词搜索**。
+- **独立配置历史控制与非 ASCII 哈希兼容**：
+  - 新增独立于笔记历史的配置历史开关与保留上限：`app.setting-history-enabled`（默认 `true`）与 `app.setting-history-keep-versions`（默认 `8`，`0` 表示无限保留），并同步开放至管理配置接口。
+  - 兼容非 ASCII 字符 `.obsidian` 配置文件的 UTF-8 / UTF-16 哈希计算，避免跨端误判变更或重复同步。
+- **安全与运维增强**：
+  - 支持可选关闭本地密码登录（纯 OIDC 登录场景）、优化反向代理 / Cloudflare Tunnel IP 处理与优雅停机流程。
+
+---
+
 ## 🎯 核心功能
 
 * **🧰 MCP (Model Context Protocol) 原生支持**：
-  * `FNS` 可以作为 MCP 服务端接入 `Cherry Studio`、`Cursor` 等兼容的 AI 客户端，即可让 AI 具备读写私人笔记与附件的能力，且所有变更实时同步到各端。
+  * 同时提供 `StreamableHTTP` 与 `SSE` 传输，可直接接入 `Claude Code`、`Cursor`、`Cherry Studio`、`hermes-agent` 等 AI 客户端读写私人笔记与附件，变更通过 WebSocket 实时同步到各端。
 * **🚀 REST API 支持**：
-  * 提供标准的 REST API 接口，支持通过编程方式（如自动化脚本、AI 助手集成）对 Obsidian 笔记进行增删改查。
-  * 详情请参阅 [RESTful API 文档](/docs/REST_API.md) 或 [OpenAPI 文档](/docs/swagger.yaml)。
+  * 提供标准 RESTful 接口用于自动化脚本或 AI 集成，详见 [RESTful API 文档](REST_API.md) 与 [OpenAPI 文档](swagger.yaml)。
 * **💻 Web 管理面板**：
-  * 内置现代化管理界面，轻松创建用户、生成插件配置、管理仓库及笔记内容。
-  * 支持 WebGUI OIDC 登录。请参阅 [OIDC 登录运行手册](/docs/runbook/OIDC.zh-CN.md)。
-* **🔄 多端笔记同步**：
-  * 支持 **Vault (仓库)** 自动创建。
-  * 支持笔记管理（增、删、改、查），变更毫秒级实时分发至所有在线设备。
-* **🖼️ 附件同步支持**：
-  * 完美支持图片等非笔记文件同步。
-  * 支持大附件 分片上传下载，分片大小可配置，提升同步效率。
-* **⚙️ 配置同步**：
-  * 支持 `.obsidian` 配置文件的同步。
-  * 支持 `PDF` 进度状态同步。
-* **📝 笔记历史**：
-  * 可以在 Web 页面，插件端查看每一个笔记的 历史修改版本。
-  * (需服务端 v1.2+ )
-* **🗑️ 回收站**：
-  * 支持笔记删除后，自动进入回收站。
-  * 支持从回收站恢复笔记。(后续会陆续新增附件恢复功能)
-
-* **🚫 离线同步策略**：
-  * 支持笔记离线编辑自动合并。(需要插件端设置)
-  * 离线删除，重连之后自动补全或删除同步。(需要插件端设置)
-
-* **🔗 分享功能**：
-  * 可以 创建/取消 笔记分享。
-  * 自动解析分享笔记中引用的图片、音视频等附件。
-  * 提供分享访问统计功能。
-  * 可以设置分享笔记的访问密码。
-  * 可以对分享笔记生成短链接。
-* **📂 目录同步**：
-  * 支持文件夹的 创建/重命名/移动/删除 同步。
-
-* **🌳 Git 自动化**：
-  * 当附件和笔记发生变更时，自动更新并推送至远程 Git 仓库。
-  * 任务结束后自动释放系统内存。
-
-* **☁️ 多存储备份与单向镜像同步**：
-  * 适配 S3/OSS/R2/WebDAV/本地 等多种存储协议。
-  * 支持全量/增量 ZIP 定时归档备份。
-  * 支持 Vault 资源单向镜像同步至远程存储。
-  * 自动清理过期备份，支持自定义保留天数。
-
+  * 内置现代化 React 管理界面（支持中、英、日、韩、俄等多语言），可管理用户、一键复制插件配置、按设备/方向/关键词检索同步日志并在线浏览笔记。
+  * 支持 WebGUI OIDC 登录（见 [OIDC 登录运行手册](runbook/OIDC.zh-CN.md)）及可选禁用本地密码登录。
+* **🔄 多端实时同步（Protobuf & JSON）**：
+  * 支持 Vault 自动创建、毫秒级变更广播、上/下行滑动窗口流水线，以及 vNext 条件提交与持久化 `sync_journal` 回放。
+* **🖼️ 附件同步与 📂 目录同步**：
+  * 大附件分片并发上传/下载，完整同步文件夹的创建、重命名、移动与删除。
+* **⚙️ 配置同步与独立配置历史**：
+  * 支持 `.obsidian` 配置文件与 `PDF` 阅读进度同步，提供独立配置历史保留策略与非 ASCII 配置 UTF-8/UTF-16 哈希兼容。
+* **📝 笔记历史与 🗑️ 回收站**：
+  * 在 WebGUI 或客户端查看、对比和恢复笔记与配置的历史版本；删除的笔记自动进入回收站以便找回。
+* **🚫 离线合并与冲突保护**：
+  * 支持服务端三路自动合并与结构化冲突快照，安全处理双端离线编辑与删除。
+* **🔗 笔记分享**：
+  * 支持创建/取消分享、自动解析引用附件、访问统计、访问密码与短链接。
+* **🌳 Git 自动化与 ☁️ 多存储备份 / 单向镜像**：
+  * 变更自动推送至远端 Git 仓库；支持 S3 / OSS / R2 / WebDAV / 本地存储的定时全量/增量 ZIP 归档、单向镜像同步与过期自动清理。
 * **🗄️ 多数据库支持**：
-  * 原生支持 SQLite、MySQL、PostgreSQL 等多种主流数据库，满足从个人到团队的不同部署需求。
+  * 原生支持 SQLite、MySQL 与 PostgreSQL。
 
-## ☕ 开源协议、原作者署名与赞助支持
-
-本项目遵循 **Apache-2.0 开源协议**，基于原作者 [haierkeys/fast-note-sync-service](https://github.com/haierkeys/fast-note-sync-service) 衍生。由于原项目近期不常维护，故发起了这个 Altered 分支：由当前维护者亲自评估并持续优化使用体验，后端服务经过多重并发竞态、大库与极端边界测试，测试报告、机制设计说明及架构图均已全部公开。
-
-### Altered 分支维护者（`SliverWind-GinNoKaze`）
-- **仓库与贡献**：[SliverWind-GinNoKaze/fast-note-sync-service](https://github.com/SliverWind-GinNoKaze/fast-note-sync-service) · 欢迎提交 [Issue / PR](https://github.com/SliverWind-GinNoKaze/fast-note-sync-service/issues)
-- **赞助 / 支持**：*（维护者赞助链接 / 二维码图片待补充）*
-
-### 原作者贡献（`haierkeys`）
-- 感谢原作者 [haierkeys](https://github.com/haierkeys/fast-note-sync-service) 打造了 Fast Note Sync Service 的原始基础：
-
-  | Ko-fi *非中国地区*                                                                               |    | 微信扫码打赏 *中国地区*                        |
-  |--------------------------------------------------------------------------------------------------|----|------------------------------------------------|
-  | [<img src="/docs/images/kofi.png" alt="BuyMeACoffee" height="150">](https://ko-fi.com/haierkeys) | 或 | <img src="/docs/images/wxds.png" height="150"> |
-
-  - 已支持名单：
-    - <a href="https://github.com/haierkeys/fast-note-sync-service/blob/master/docs/Support.zh-CN.md">Support.zh-CN.md</a>
-    - <a href="https://cnb.cool/haierkeys/fast-note-sync-service/-/blob/master/docs/Support.zh-CN.md">Support.zh-CN.md (cnb.cool 镜像库)</a>
-
-## ⏱️ 更新日志
-
-- ♨️ [访问查看更新日志](/docs/CHANGELOG.zh-CN.md)
-
-## 🗺️ 路线图 (Roadmap)
-
-- [ ] 增加 WebSocket `Protobuf` 传输格式的支持, 强化同步传输效率.
-- [ ] 对现有授权机制进行隔离以及优化,  提升整体安全性.
-- [ ] 增加 WebGui 笔记实时更新
-- [ ] 增加客户端 点对点 消息传送(非笔记&附件,类似localsend功能,不支持客户端保存, 可保存到服务端)
-- [ ] 各类帮助文档完善
-- [ ] 更多的内网穿透(中继网关)的支持
-- [ ] 快速部署计划
-  * 只需要提供服务器地址(公网), 账号密码 即可完成 FNS 服务端的部署
-- [ ] 优化现有的离线笔记合并方案, 增加冲突处理机制
-
-我们正在持续改进，以下是未来的开发计划：
-
-> **如果您有改进建议或新想法，欢迎通过提交 issue 与我们分享——我们会认真评估并采纳合适的建议。**
+---
 
 ## 🚀 快速部署
-
-我们提供多种安装方式，推荐使用 **一键脚本** 或 **Docker**。
 
 ### 适用范围与部署前提（含在线容器 / S3 挂载说明）
 
@@ -150,44 +107,24 @@
 > - **低内存 / 自动休眠**：256MB–512MB 小内存容器建议在 `config.yaml` 中设置 `app.fts-bleve-enabled: false` 关闭 Bleve 全文索引防 OOM；尽量避免免费容器频繁冷启动/强制休眠导致同步中断。
 > - **反代与 Tunnel**：位于独立反向代理或 Cloudflare Tunnel 后方时，请按需配置 `server.trusted-proxies`；Tunnel 场景可将 `security.webgui-login-token-bind-ip` 设为 `false` 避免登录掉线。
 
-### 方式一：一键脚本（推荐）
+---
 
-自动检测系统环境并完成安装、服务注册。
+### 方式一：Docker 部署（推荐 Altered 分支使用）
 
-```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/haierkeys/fast-note-sync-service/master/scripts/quest_install.sh)
-```
-
-中国地区可以使用腾讯 `cnb.cool` 镜像源
-```bash
-bash <(curl -fsSL https://cnb.cool/haierkeys/fast-note-sync-service/-/git/raw/master/scripts/quest_install.sh) --cnb
-```
-
-
-**脚本主要行为：**
-
-  * 自动下载适配当前系统的 Release 二进制文件。
-  * 默认安装至 `/opt/fast-note`，并在 `/usr/local/bin/fns` 创建全局快捷命令 `fns`。
-  * 配置并启动 Systemd（Linux）或 Launchd（macOS）服务，实现开机自启。
-  * **管理命令**：`fns [install|uninstall|start|stop|status|update|menu]`
-  * **交互菜单**：直接运行 `fns` 可进入交互菜单，支持安装/升级、服务控制、开机自启配置，以及在 GitHub / CNB 镜像之间切换。
-
------
-
-### 方式二：Docker 部署
+多架构镜像（`linux/amd64`、`linux/arm64`、`linux/arm/v7`）自动发布至 GitHub Container Registry：
 
 #### Docker Run
 
 ```bash
-# 1. 拉取镜像
-docker pull haierkeys/fast-note-sync-service:latest
+# 1. 拉取 Altered 分支镜像
+docker pull ghcr.io/sliverwind-ginnokaze/fast-note-sync-service:latest
 
 # 2. 启动容器
 docker run -tid --name fast-note-sync-service \
     -p 9000:9000 \
     -v /data/fast-note-sync/storage/:/fast-note-sync/storage/ \
     -v /data/fast-note-sync/config/:/fast-note-sync/config/ \
-    haierkeys/fast-note-sync-service:latest
+    ghcr.io/sliverwind-ginnokaze/fast-note-sync-service:latest
 ```
 
 #### Docker Compose
@@ -195,14 +132,13 @@ docker run -tid --name fast-note-sync-service \
 创建 `docker-compose.yaml` 文件：
 
 ```yaml
-version: '3'
 services:
   fast-note-sync-service:
-    image: haierkeys/fast-note-sync-service:latest
+    image: ghcr.io/sliverwind-ginnokaze/fast-note-sync-service:latest
     container_name: fast-note-sync-service
     restart: always
     ports:
-      - "9000:9000"  # RESTful API & WebSocket 端口 其中 /api/user/sync 为 WebSocket 接口地址
+      - "9000:9000"  # RESTful API & WebSocket 端口（/api/user/sync 为 WebSocket 接口地址）
     volumes:
       - ./storage:/fast-note-sync/storage  # 数据存储
       - ./config:/fast-note-sync/config    # 配置文件
@@ -214,68 +150,64 @@ services:
 docker compose up -d
 ```
 
------
+---
 
-### 方式三：手动二进制安装
+### 方式二：手动二进制 / 飞牛 fnOS 应用包安装
 
-从 [Releases](https://github.com/haierkeys/fast-note-sync-service/releases) 下载对应系统的最新版本，解压后运行：
+从 [Altered Releases 页面](https://github.com/SliverWind-GinNoKaze/fast-note-sync-service/releases) 下载对应平台（`darwin` / `linux` / `windows`）的压缩包或 fnOS `.fpk` 安装包，解压后运行：
 
 ```bash
 ./fast-note-sync-service run -c config/config.yaml
 ```
 
+---
+
+### 方式三：上游一键安装脚本（安装原版构建）
+
+> 提示：`scripts/quest_install.sh` 默认拉取上游 `haierkeys/fast-note-sync-service` 发布包；如需运行 Altered `v3.10.255`，请使用上方的 Docker 镜像或 Altered Release 二进制包。
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/haierkeys/fast-note-sync-service/master/scripts/quest_install.sh)
+```
+
+中国大陆地区可使用腾讯 `cnb.cool` 镜像源：
+```bash
+bash <(curl -fsSL https://cnb.cool/haierkeys/fast-note-sync-service/-/git/raw/master/scripts/quest_install.sh) --cnb
+```
+
+脚本安装后的常用管理命令：`fns [install|uninstall|start|stop|status|update|menu]`。
+
+---
+
 ## 📖 使用指南
 
-1.  **访问管理面板**：
-    在浏览器打开 `http://{服务器IP}:9000`。
-2.  **初始化设置**：
-    首次访问需注册账号。*(安全提示：若服务暴露在公网，请在完成首个账号注册后，立即在配置文件 `config.yaml` 中设置 `user.register-is-enable: false` 关闭公开注册，并将 `user.admin-uid` 设置为您的管理员 UID（例如 `1`）；设置 `admin-uid > 0` 后，本地文件系统备份 `localfs` 也将仅限管理员使用。)*
-3.  **配置客户端**：
-    登录管理面板，点击 **“复制 API 配置”**。
-4.  **连接 Obsidian**：
-    打开 Obsidian 插件设置页面，粘贴刚才复制的配置信息即可。
+1. **访问管理面板**：在浏览器打开 `http://{服务器IP}:9000`。
+2. **初始化设置**：首次访问需注册账号。*(安全提示：若服务暴露在公网，请在完成首个账号注册后，立即在 `config.yaml` 中设置 `user.register-is-enable: false` 关闭公开注册，并将 `user.admin-uid` 设置为您的管理员 UID（例如 `1`）；设置 `admin-uid > 0` 后，本地文件系统备份 `localfs` 也将仅限管理员使用。)*
+3. **配置客户端**：登录管理面板，点击 **“复制 API 配置”**。
+4. **连接 Obsidian**：打开 Obsidian 插件初始化向导或设置页面，粘贴刚才复制的配置信息即可。
 
+## ⚙️ 配置说明与反向代理
 
-## ⚙️ 配置说明
+- 默认配置文件为 `config.yaml`（程序会自动在根目录或 `config/` 目录查找），完整示例见 [config/config.yaml](../config/config.yaml)。
+- Nginx 反代配置示例见 [scripts/https-nginx-example.conf](../scripts/https-nginx-example.conf)。
 
-默认配置文件为 `config.yaml`，程序会自动在 **根目录** 或 **config/** 目录下查找。
+---
 
-查看完整配置示例：[config/config.yaml](https://github.com/haierkeys/fast-note-sync-service/blob/master/config/config.yaml)
+## 🧰 MCP（模型上下文协议）支持
 
-## 🌐 Nginx 反代配置示例
-
-查看完整配置示例：[https-nginx-example.conf](https://github.com/haierkeys/fast-note-sync-service/blob/master/scripts/https-nginx-example.conf)
-
-## 🧰 MCP (模型上下文协议) 支持
-
-FNS 现已原生支持 **MCP (Model Context Protocol)**，并同时提供 **SSE** 和 **StreamableHTTP** 两种传输协议。
-
-您可以将 FNS 作为 MCP 服务端直接接入 Cherry Studio、Cursor、Claude Code、hermes-agent 等兼容的 AI 客户端。接入后，AI 即可具备读写私人笔记和附件的能力。同时，所有由 MCP 产生的修改，都会通过 WebSocket 实时同步到您的各个设备终端。
+FNS 原生支持 **MCP (Model Context Protocol)**，同时提供 **StreamableHTTP** 和 **SSE** 两种传输模式，可直接接入 `Claude Code`、`Cursor`、`Cherry Studio`、`hermes-agent` 等 AI 客户端，所有修改均通过 WebSocket 实时同步到各端。
 
 如需使用 Stytch 配置受 OAuth 保护的 MCP 部署，请阅读 [MCP OAuth 与 Stytch 运行手册](runbook/mcp-oauth-stytch.zh-CN.md)。
 
 ### 通用请求头参数
 
-无论使用哪种传输模式，均支持以下请求头：
+- **鉴权 Header**：`Authorization: Bearer <您的 API Token>`（在 WebGUI 的「复制 API 配置」中获取）
+- **可选 Header**：`X-Default-Vault-Name: <笔记库名称>`（工具调用未指定 `vault` 参数时的默认仓库）
+- **可选 Header**：`X-Client: <客户端类型>`、`X-Client-Version: <客户端版本>`、`X-Client-Name: <客户端名称>`
 
-- **鉴权 Header**：`Authorization: Bearer <您的 API Token>`（在 WebGUI 的复制 API 配置中获取）
-- **可选 Header**：`X-Default-Vault-Name: <笔记库名称>`（用于指定 MCP 操作的默认笔记库，若工具调用时未指定 `vault` 参数，则使用此值）
-- **可选 Header**：`X-Client: <客户端类型>`（用于连接 MCP 的客户端类型，如：Cherry Studio / OpenClaw）
-- **可选 Header**：`X-Client-Version: <客户端版本>`（用于连接 MCP 的客户端版本，如：1.1）
-- **可选 Header**：`X-Client-Name: <客户端名称>`（用于连接 MCP 的客户端名称，如：Mac）
+### StreamableHTTP 模式（推荐）
 
----
-
-### 接入配置：StreamableHTTP 模式（推荐）
-
-StreamableHTTP 是 MCP 生态的标准传输协议，单个端点即可完成请求，对防火墙更友好，被较新的 MCP 客户端（如 Claude Code、hermes-agent）原生支持。
-
-- **接口地址**：`http://<您的服务器IP或域名>:<端口>/api/mcp`
-- **请求方式**：`POST`（发送请求/通知）、`GET`（监听服务端推送）、`DELETE`（终止会话）
-
-#### 示例：Claude Code / hermes-agent / Cursor 等
-
-*(注：请将 `<ServerIP>`、`<Port>`、`<Token>` 和 `<VaultName>` 替换为您自己的实际信息)*
+- **接口地址**：`http://<您的服务器IP或域名>:<端口>/api/mcp`（支持 `POST` / `GET` / `DELETE`）
 
 ```json
 {
@@ -296,17 +228,9 @@ StreamableHTTP 是 MCP 生态的标准传输协议，单个端点即可完成请
 }
 ```
 
----
-
-### 接入配置：SSE 模式（向后兼容）
-
-SSE 模式为旧版传输协议，仍完整保留以保持向后兼容，适用于仅支持 SSE 的 MCP 客户端（如 Cherry Studio）。
+### SSE 模式（向后兼容）
 
 - **接口地址**：`http://<您的服务器IP或域名>:<端口>/api/mcp/sse`
-
-#### 示例：Cherry Studio / Cline 等
-
-*(注：请将 `<ServerIP>`、`<Port>`、`<Token>` 和 `<VaultName>` 替换为您自己的实际信息)*
 
 ```json
 {
@@ -327,13 +251,53 @@ SSE 模式为旧版传输协议，仍完整保留以保持向后兼容，适用�
 }
 ```
 
+---
+
+## ⏱️ 更新日志与路线图
+
+- ♨️ [查看上游 / 历史更新日志](CHANGELOG.zh-CN.md) · [Altered 分支 Releases](https://github.com/SliverWind-GinNoKaze/fast-note-sync-service/releases)
+
+### 路线图进度
+- [x] 增加 WebSocket `Protobuf` 传输格式支持，强化同步传输效率。
+- [x] 优化离线笔记合并方案，引入结构化冲突检测与处理机制（vNext 条件提交与冲突快照）。
+- [ ] 进一步隔离并强化授权机制。
+- [ ] 增加 WebGUI 笔记实时更新。
+- [ ] 增加客户端点对点消息传送（类似 LocalSend）。
+- [ ] 持续完善帮助文档、内网穿透与快速部署方案。
+
+> **欢迎通过提交 Issue 或 PR 分享你的改进建议与新想法。**
+
+---
+
 ## 🔗 客户端 & 客户端插件 & 协作项目
 
 * Obsidian Fast Note Sync 插件
-  * [Obsidian Fast Note Sync Plugin](https://github.com/haierkeys/obsidian-fast-note-sync) / [cnb.cool 镜像库](https://cnb.cool/haierkeys/obsidian-fast-note-sync)
+  * [Fast Note Sync Altered（配套分支插件）](https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync)
+  * [Obsidian Fast Note Sync Plugin（原版上游）](https://github.com/haierkeys/obsidian-fast-note-sync) / [cnb.cool 镜像库](https://cnb.cool/haierkeys/obsidian-fast-note-sync)
 * 三方客户端
-  * [FastNodeSync-CLI ](https://github.com/Go1c/FastNodeSync-CLI) 一款基于 Python 和 FNS WebSocket 同步协议实现的双向实时同步的命令行客户端, 适用于无 GUI 的 Linux 服务器环境（如 OpenClaw），实现与 Obsidian 桌面/移动端等价的同步能力。
-  * [go-fast-note-sync](https://github.com/erichll/go-fast-note-sync) 一款基于 Go 和 FNS WebSocket 同步协议的 Go CLI 后台同步守护进程，主要面向 Linux 无头（headless）环境，同时也支持 macOS 和 Windows。
-  * [Fast-note-sync-docker](https://github.com/youpingfang/obsidian-note-sync-docker) 一款基于 Docker ， Python ， FNS WebSocket 同步协议 的 快速容器化部署方案，实现 笔记库和配置文件到远程服务器。
+  * [FastNodeSync-CLI](https://github.com/Go1c/FastNodeSync-CLI) — 基于 Python 的双向实时同步命令行客户端，适用于无 GUI 的 Linux 服务器环境。
+  * [go-fast-note-sync](https://github.com/erichll/go-fast-note-sync) — 基于 Go 的后台同步守护进程，支持无头 Linux、macOS 与 Windows。
+  * [Fast-note-sync-docker](https://github.com/youpingfang/obsidian-note-sync-docker) — 基于 Docker + Python 的容器化仓库与配置同步客户端。
 * 协作项目
-  * [Share to Save](https://github.com/chenxiccc/Obsidian-Share-to-Save) 是一款 Obsidian 插件，将分享的网页 URL 自动下载为 Markdown 笔记。
+  * [Share to Save](https://github.com/chenxiccc/Obsidian-Share-to-Save) — 将分享网页 URL 自动保存为 Markdown 笔记的 Obsidian 插件。
+
+---
+
+## ☕ 开源协议、原作者署名与赞助支持
+
+本项目遵循 **Apache-2.0 开源协议**，基于原作者 [haierkeys/fast-note-sync-service](https://github.com/haierkeys/fast-note-sync-service) 衍生。由于原项目近期不常维护，故发起了这个 Altered 分支：由当前维护者亲自评估并持续优化使用体验，后端服务经过多重并发竞态、大库与极端边界测试，测试报告、机制设计说明及架构图均已全部公开。
+
+### Altered 分支维护者（`SliverWind-GinNoKaze`）
+- **仓库与贡献**：[SliverWind-GinNoKaze/fast-note-sync-service](https://github.com/SliverWind-GinNoKaze/fast-note-sync-service) · 欢迎提交 [Issue / PR](https://github.com/SliverWind-GinNoKaze/fast-note-sync-service/issues)
+- **赞助 / 支持**：*（维护者赞助链接 / 二维码图片待补充）*
+
+### 原作者贡献（`haierkeys`）
+- 感谢原作者 [haierkeys](https://github.com/haierkeys/fast-note-sync-service) 打造了 Fast Note Sync Service 的原始基础：
+
+  | Ko-fi *非中国大陆地区*                                                                               |    | 微信扫码打赏 *中国地区*                        |
+  |--------------------------------------------------------------------------------------------------|----|------------------------------------------------|
+  | [<img src="/docs/images/kofi.png" alt="BuyMeACoffee" height="150">](https://ko-fi.com/haierkeys) | 或 | <img src="/docs/images/wxds.png" alt="微信赞赏" height="150"> |
+
+  - 已支持名单：
+    - <a href="https://github.com/haierkeys/fast-note-sync-service/blob/master/docs/Support.zh-CN.md">Support.zh-CN.md</a>
+    - <a href="https://cnb.cool/haierkeys/fast-note-sync-service/-/blob/master/docs/Support.zh-CN.md">Support.zh-CN.md (cnb.cool 镜像库)</a>
