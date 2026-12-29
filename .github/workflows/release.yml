@@ -480,4 +480,4 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh workflow run build-fnos-fpk.yml -f tag_name="${{ needs.check-version.outputs.release_tag }}"
+          gh workflow run build-fnos-fpk.yml -R "${{ github.repository }}" -f tag_name="${{ needs.check-version.outputs.release_tag }}"

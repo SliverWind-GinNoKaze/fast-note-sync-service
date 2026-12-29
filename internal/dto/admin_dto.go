@@ -14,7 +14,8 @@ type AdminWebGUIConfig struct {
 // AdminCheckResponse Admin check response structure
 // AdminCheckResponse 管理员权限检查响应结构
 type AdminCheckResponse struct {
-	IsAdmin bool `json:"isAdmin"` // Whether have admin privileges // 是否具有管理员权限
+	IsAdmin              bool `json:"isAdmin"`                        // Whether have admin privileges // 是否具有管理员权限
+	UpgradeViaWebGUIOnly bool `json:"upgradeViaWebGUIOnly,omitempty"` // Whether /api/admin/upgrade requires a WebGUI session // 是否仅限通过 WebGUI 发起服务端升级
 }
 
 // AdminConfig Admin configuration structure (admin interface)

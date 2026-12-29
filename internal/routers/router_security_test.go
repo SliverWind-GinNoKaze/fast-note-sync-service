@@ -182,6 +182,26 @@ func TestRegisterAPIRoutes_WebGUIRestrictedAdminAndStytchRoutesRejectManualToken
 			assert.Equal(t, code.ErrorAuthTokenClientRestricted.Code(), res.Code)
 		})
 	}
+
+	t.Run("GET /api/admin/check reports upgradeViaWebGUIOnly for manual token", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/admin/check", nil)
+		req.Header.Set("Authorization", "Bearer "+jwtTok)
+		req.Header.Set("x-client", "webgui")
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, req)
+
+		var res struct {
+			Code int `json:"code"`
+			Data struct {
+				IsAdmin              bool `json:"isAdmin"`
+				UpgradeViaWebGUIOnly bool `json:"upgradeViaWebGUIOnly"`
+			} `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &res))
+		assert.Equal(t, code.Success.Code(), res.Code)
+		assert.True(t, res.Data.IsAdmin)
+		assert.True(t, res.Data.UpgradeViaWebGUIOnly)
+	})
 }
 
 func TestOpenAPIRoute_ReadsSwaggerJSONSource(t *testing.T) {

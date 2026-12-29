@@ -105,8 +105,19 @@ func (h *AdminControlHandler) CheckAdmin(c *gin.Context) {
 		}
 	}
 
+	isWebGUISession := pkgapp.IsWebGUI(c)
+	if isWebGUISession {
+		if issueTypeVal, exists := c.Get("token_issue_type"); exists {
+			issueType, _ := issueTypeVal.(int)
+			clientTypeVal, _ := c.Get("token_client_type")
+			clientType, _ := clientTypeVal.(string)
+			isWebGUISession = issueType == 1 && pkgapp.MatchWildcard("webgui", clientType)
+		}
+	}
+
 	response.ToResponse(code.Success.WithData(dto.AdminCheckResponse{
-		IsAdmin: isAdmin,
+		IsAdmin:              isAdmin,
+		UpgradeViaWebGUIOnly: isAdmin && !isWebGUISession,
 	}))
 }
 
