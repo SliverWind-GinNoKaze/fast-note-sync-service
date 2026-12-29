@@ -708,7 +708,7 @@ func TestNoteService_CleanDuplicateNotes_UsesMetaAndComparesCreateVsModify(t *te
 	userRepo := new(domainmocks.MockUserRepository)
 	vaultSvc := new(servicemocks.MockVaultService)
 
-	// create (newer ts=3000) vs modify (older ts=1000) vs delete (ts=5000) -> must keep create (ID=2)
+	// delete (ts=5000) is strictly newer than create (ts=3000) and modify (ts=1000) -> must keep delete (ID=3) so deleted notes are not resurrected
 	notes := []*domain.Note{
 		{ID: 1, Path: "dup.md", PathHash: "h1", Action: domain.NoteActionModify, UpdatedTimestamp: 1000},
 		{ID: 2, Path: "dup.md", PathHash: "h1", Action: domain.NoteActionCreate, UpdatedTimestamp: 3000},
@@ -719,7 +719,7 @@ func TestNoteService_CleanDuplicateNotes_UsesMetaAndComparesCreateVsModify(t *te
 	vaultSvc.On("List", mock.Anything, int64(1)).Return([]*dto.VaultDTO{{ID: 10}}, nil)
 	noteRepo.On("ListByUpdatedTimestampMeta", mock.Anything, int64(0), int64(10), int64(1)).Return(notes, nil)
 	noteRepo.On("Delete", mock.Anything, int64(1), int64(10), int64(1)).Return(nil)
-	noteRepo.On("Delete", mock.Anything, int64(3), int64(10), int64(1)).Return(nil)
+	noteRepo.On("Delete", mock.Anything, int64(2), int64(10), int64(1)).Return(nil)
 
 	// Also verify WithClient preserves userRepo (no nil panic on CleanDuplicateNotesAll!)
 	svc := service.NewNoteService(userRepo, noteRepo, nil, nil, nil, nil, vaultSvc, nil, nil, nil, nil, nil).

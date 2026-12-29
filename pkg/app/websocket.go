@@ -334,6 +334,34 @@ func (c *WebsocketClient) VersionBlockedError() *VersionGateError {
 	return c.versionBlocked.Load()
 }
 
+// IsClosed reports whether this connection's OnClose lifecycle hook has closed its done channel.
+func (c *WebsocketClient) IsClosed() bool {
+	if c == nil || c.done == nil {
+		return false
+	}
+	select {
+	case <-c.done:
+		return true
+	default:
+		return false
+	}
+}
+
+// safeWriteClose writes a WebSocket close frame under writeMu with a bounded write deadline
+// so half-open sockets cannot block admin kicks, token revocations, or graceful shutdown.
+func (c *WebsocketClient) safeWriteClose(status uint16, reason []byte) {
+	if c == nil || c.conn == nil {
+		return
+	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+
+	if nc := c.conn.NetConn(); nc != nil {
+		_ = nc.SetWriteDeadline(time.Now().Add(WSPingWriteTimeout * time.Second))
+	}
+	_ = c.conn.WriteClose(status, reason)
+}
+
 // CloseVersionBlocked closes a version-gated connection using a non-reconnect close reason
 // compatible with both vNext (pv>=3) and legacy (<=3.2.18) clients.
 func (c *WebsocketClient) CloseVersionBlocked() {
@@ -341,10 +369,10 @@ func (c *WebsocketClient) CloseVersionBlocked() {
 		return
 	}
 	if c.ProtoVersion >= CurrentSyncProtocolVersion {
-		_ = c.conn.WriteClose(WSCloseCodeUpgradeRequired, []byte(WSCloseReasonVersionTooOld))
+		c.safeWriteClose(WSCloseCodeUpgradeRequired, []byte(WSCloseReasonVersionTooOld))
 		return
 	}
-	_ = c.conn.WriteClose(1000, []byte("AuthorizationFaild"))
+	c.safeWriteClose(1000, []byte("AuthorizationFaild"))
 }
 
 // UserID returns the authenticated user's ID string safely, or "Guest" when unauthenticated.
@@ -1004,8 +1032,12 @@ func (c *WebsocketClient) sendBroadcast(content *Res, actionType string, isExclu
 		return jsonBytes
 	}
 
+	vault, _ := content.Vault.(string)
 	var wg sync.WaitGroup
 	for _, uc := range targets {
+		if !uc.canReceiveBroadcast(vault, actionType) {
+			continue
+		}
 		wg.Add(1)
 		safego.Go(wsLogger.Load(), func() {
 			defer wg.Done()
@@ -1033,7 +1065,7 @@ func (c *WebsocketClient) sendBroadcast(content *Res, actionType string, isExclu
 
 			if err != nil {
 				if uc.failCount.Add(1) == 4 {
-					_ = uc.conn.WriteClose(1000, []byte("broadcast failed"))
+					uc.safeWriteClose(1000, []byte("broadcast failed"))
 				}
 			} else {
 				uc.failCount.Store(0)
@@ -1232,7 +1264,7 @@ func (w *WebsocketServer) KickClient(traceID string) bool {
 	}
 
 	if client.conn != nil {
-		client.conn.WriteClose(1000, []byte("kicked by admin"))
+		client.safeWriteClose(1000, []byte("kicked by admin"))
 	}
 	return true
 }
@@ -1824,7 +1856,7 @@ func (w *WebsocketServer) KickToken(uid int64, tokenID int64) {
 	for _, client := range targets {
 		log(LogInfo, "WS KickToken", zap.Int64("uid", uid), zap.Int64("tokenID", tokenID))
 		if client.conn != nil {
-			_ = client.conn.WriteClose(1000, []byte("TokenRotatedOrRevoked"))
+			client.safeWriteClose(1000, []byte("TokenRotatedOrRevoked"))
 		}
 	}
 }
@@ -1846,7 +1878,7 @@ func (w *WebsocketServer) KickUserConnections(uid int64) {
 	for _, client := range targets {
 		log(LogInfo, "WS KickUserConnections", zap.Int64("uid", uid), zap.String("traceID", client.TraceID))
 		if client.conn != nil {
-			_ = client.conn.WriteClose(1000, []byte("UserSessionInvalidated"))
+			client.safeWriteClose(1000, []byte("UserSessionInvalidated"))
 		}
 	}
 }
@@ -1866,7 +1898,7 @@ func (w *WebsocketServer) CloseAllConnections() {
 
 	for _, c := range clients {
 		if c.conn != nil {
-			_ = c.conn.WriteClose(1001, []byte("server shutting down"))
+			c.safeWriteClose(1001, []byte("server shutting down"))
 		}
 	}
 }
@@ -2169,19 +2201,19 @@ func (w *WebsocketServer) OnMessage(conn *gws.Conn, message *gws.Message) {
 		prefix := string(data[:2])
 		payload := data[2:]
 
-		// Create a deep copy of the payload to prevent gws from recycling or reusing the underlying buffer during asynchronous processing
-		// 创建 payload 的深拷贝，防止异步处理时底层缓冲区被 gws 回收或重用
-		payloadCopy := make([]byte, len(payload))
-		copy(payloadCopy, payload)
-
 		if handler, ok := w.binaryHandlers[prefix]; ok {
-			// Enforce authentication before admitting binary frames into the Worker Pool (PR #502)
-			// 处理二进制消息前强制校验认证状态，拒绝未认证帧入池
+			// Enforce authentication before copying payload or admitting binary frames into the Worker Pool (PR #502)
+			// 处理二进制消息前先校验认证状态，避免未认证大帧先发生内存拷贝或入池
 			if c.getUser() == nil {
 				log(LogWarn, "WS OnMessage Binary Unauthenticated", zap.String("prefix", prefix), zap.String("traceID", c.TraceID))
-				c.RespondUploadError(code.ErrorNotUserAuthToken, payloadCopy)
+				c.RespondUploadError(code.ErrorNotUserAuthToken, payload)
 				return
 			}
+
+			// Create a deep copy of the payload to prevent gws from recycling or reusing the underlying buffer during asynchronous processing
+			// 创建 payload 的深拷贝，防止异步处理时底层缓冲区被 gws 回收或重用
+			payloadCopy := make([]byte, len(payload))
+			copy(payloadCopy, payload)
 
 			// Submit task through Worker Pool
 			// 通过 Worker Pool 提交任务
@@ -2213,6 +2245,10 @@ func (w *WebsocketServer) OnMessage(conn *gws.Conn, message *gws.Message) {
 				return
 			}
 		} else if prefix == "pb" {
+			if c.getUser() == nil {
+				log(LogWarn, "WS OnMessage Protobuf Unauthenticated", zap.String("traceID", c.TraceID))
+				return
+			}
 			if !c.UseProtobuf() {
 				log(LogWarn, "WS OnMessage received Protobuf but UseProtobuf is false", zap.String("uid", c.UserID()))
 				return
@@ -2222,6 +2258,8 @@ func (w *WebsocketServer) OnMessage(conn *gws.Conn, message *gws.Message) {
 				return
 			}
 
+			payloadCopy := make([]byte, len(payload))
+			copy(payloadCopy, payload)
 			action, innerPayload, err := w.EnvelopeDecoder(payloadCopy)
 			if err != nil {
 				log(LogError, "WS OnMessage Protobuf Envelope decode failed", zap.Error(err), zap.String("uid", c.UserID()))
@@ -2307,8 +2345,16 @@ func (w *WebsocketServer) BroadcastToUser(uid int64, code *code.Code, action str
 		return
 	}
 
+	vault := ""
+	if code.HaveVault() {
+		vault = code.Vault()
+	}
+
 	var wg sync.WaitGroup
 	for _, uc := range targets {
+		if !uc.canReceiveBroadcast(vault, action) {
+			continue
+		}
 		wg.Add(1)
 		safego.Go(wsLogger.Load(), func() {
 			defer wg.Done()
@@ -2360,7 +2406,7 @@ func (w *WebsocketServer) BroadcastToUser(uid int64, code *code.Code, action str
 
 			if err != nil {
 				if uc.failCount.Add(1) == 4 {
-					_ = uc.conn.WriteClose(1000, []byte("broadcast failed"))
+					uc.safeWriteClose(1000, []byte("broadcast failed"))
 				}
 			} else {
 				uc.failCount.Store(0)

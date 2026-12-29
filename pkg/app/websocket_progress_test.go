@@ -163,18 +163,16 @@ func TestWebsocketProgress_GranularLeastPrivilegeAndVaultScope(t *testing.T) {
 	require.Equal(t, false, authNoCfg["syncSequence"])
 	require.Equal(t, false, authNoCfg["syncReplay"])
 
-	// 4. Per-action receipt permission check:
-	// clientA broadcasts NoteSyncModify in VaultA -> clientFile (file_r only, no note_r) must NOT receive a receipt,
-	// whereas FileSyncUpdate in VaultA DOES include a receipt for clientFile!
+	// 4. Per-action broadcast & receipt permission check:
+	// clientA broadcasts NoteSyncModify in VaultA -> clientFile (file_r only, no note_r) must NOT receive
+	// NoteSyncModify at all (neither plaintext nor receipt), whereas FileSyncUpdate in VaultA DOES arrive with a receipt!
 	clientA.BroadcastResponse(code.Success.WithData(testNotePayload{
 		Path: "secret.md", Content: "hi", UpdatedTimestamp: 100,
 	}).WithVault("VaultA"), true, "NoteSyncModify")
 	select {
 	case raw := <-hFile.textCh:
-		require.True(t, strings.HasPrefix(raw, "NoteSyncModify|"))
-		require.NotContains(t, raw, `"receipt":`, "file_r-only client must not receive NoteSyncModify receipt")
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for NoteSyncModify")
+		t.Fatalf("file_r-only client must not receive NoteSyncModify broadcast, got %s", raw)
+	case <-time.After(150 * time.Millisecond):
 	}
 
 	clientA.BroadcastResponse(code.Success.WithData(testFilePayload{
@@ -188,9 +186,17 @@ func TestWebsocketProgress_GranularLeastPrivilegeAndVaultScope(t *testing.T) {
 		t.Fatal("timed out waiting for FileSyncUpdate")
 	}
 
-	// 5. Dynamic vault revocation via UpdateTokenPermissions immediately blocks download windows.
+	// 5. Dynamic vault revocation via UpdateTokenPermissions immediately blocks download windows and broadcasts.
 	wss.UpdateTokenPermissions(100, 2, "p:ws c:* f:file_r", "VaultOther")
 	require.Nil(t, clientFile.NewDownloadWindow("VaultA", sessID, 16<<20, 1<<20), "revoked vault must be denied immediately")
+	clientA.BroadcastResponse(code.Success.WithData(testFilePayload{
+		Path: "revoked.png", Size: 12, UpdatedTimestamp: 102,
+	}).WithVault("VaultA"), true, "FileSyncUpdate")
+	select {
+	case raw := <-hFile.textCh:
+		t.Fatalf("vault-revoked client must not receive VaultA FileSyncUpdate broadcast, got %s", raw)
+	case <-time.After(150 * time.Millisecond):
+	}
 }
 
 func TestWebsocketProgress_ProtobufSafeReceipts(t *testing.T) {

@@ -636,21 +636,9 @@ func (s *settingService) CleanDuplicateSettings(ctx context.Context, uid int64, 
 				continue
 			}
 
-			// 比较逻辑：create 与 modify 同为活跃态，按 UpdatedTimestamp DESC, ID DESC 决胜
-			isBetter := false
-			sActive := s_.Action != domain.SettingActionDelete
-			bestActive := bestSetting.Action != domain.SettingActionDelete
-			if sActive && !bestActive {
-				isBetter = true
-			} else if sActive == bestActive {
-				if s_.UpdatedTimestamp > bestSetting.UpdatedTimestamp {
-					isBetter = true
-				} else if s_.UpdatedTimestamp == bestSetting.UpdatedTimestamp && s_.ID > bestSetting.ID {
-					isBetter = true
-				}
-			}
-
-			if isBetter {
+			// 严格按 UpdatedTimestamp DESC, ID DESC 保留最新记录，防止较新的软删墓碑被清理导致旧配置复活
+			if s_.UpdatedTimestamp > bestSetting.UpdatedTimestamp ||
+				(s_.UpdatedTimestamp == bestSetting.UpdatedTimestamp && s_.ID > bestSetting.ID) {
 				bestSetting = s_
 			}
 		}

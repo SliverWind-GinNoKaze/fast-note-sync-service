@@ -210,6 +210,14 @@ func requiredFunctionsForPath(cleanPath string, isRead bool) ([]string, bool) {
 		return []string{"vault_r", "note_r"}, false
 	}
 
+	// GET /api/folder/files lists vault attachments and requires file_r rather than note_r.
+	if cleanPath == "/api/folder/files" {
+		if isRead {
+			return []string{"file_r"}, false
+		}
+		return []string{"file_w"}, false
+	}
+
 	var resource string
 	switch {
 	case strings.HasPrefix(cleanPath, "/api/note"),

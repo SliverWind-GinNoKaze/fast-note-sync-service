@@ -467,10 +467,10 @@ func TestNoFound_ReturnsHTTP404WithJSONBody(t *testing.T) {
 func TestProxy_IPv6CFConnectingIPAndTrustedProxyMarker(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
-	t.Run("loopback proxy sets trusted_proxy and handles IPv6 CF-Connecting-IP", func(t *testing.T) {
+	t.Run("loopback proxy sets trusted_proxy and handles IPv6 CF-Connecting-IP when enabled", func(t *testing.T) {
 		router := gin.New()
 		require.NoError(t, router.SetTrustedProxies([]string{"127.0.0.1", "::1"}))
-		router.Use(Proxy(nil))
+		router.Use(Proxy(nil, true))
 
 		var gotRemoteAddr, gotClientIP string
 		var gotGinTrusted, gotCtxTrusted bool
@@ -494,6 +494,30 @@ func TestProxy_IPv6CFConnectingIPAndTrustedProxyMarker(t *testing.T) {
 		assert.Equal(t, "2001:db8::1", gotClientIP)
 		assert.True(t, gotGinTrusted)
 		assert.True(t, gotCtxTrusted)
+	})
+
+	t.Run("loopback proxy ignores CF-Connecting-IP when cloudflare trust is disabled", func(t *testing.T) {
+		router := gin.New()
+		require.NoError(t, router.SetTrustedProxies([]string{"127.0.0.1", "::1"}))
+		router.Use(Proxy(nil, false))
+
+		var gotRemoteAddr, gotClientIP string
+		router.GET("/test", func(c *gin.Context) {
+			gotRemoteAddr = c.Request.RemoteAddr
+			gotClientIP = c.ClientIP()
+			c.Status(http.StatusOK)
+		})
+
+		req := httptest.NewRequest(http.MethodGet, "/test", nil)
+		req.RemoteAddr = "127.0.0.1:54321"
+		req.Header.Set("CF-Connecting-IP", "8.8.8.8")
+		req.Header.Set("X-Forwarded-For", "198.51.100.7")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+
+		require.Equal(t, http.StatusOK, w.Code)
+		assert.Equal(t, "127.0.0.1:54321", gotRemoteAddr)
+		assert.Equal(t, "198.51.100.7", gotClientIP)
 	})
 
 	t.Run("untrusted remote does not set trusted_proxy or accept CF-Connecting-IP", func(t *testing.T) {

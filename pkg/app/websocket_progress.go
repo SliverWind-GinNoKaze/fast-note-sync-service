@@ -104,6 +104,39 @@ func receiptActionPerm(action string) string {
 	}
 }
 
+// broadcastActionPerm maps a broadcast action name to the read permission
+// required for a WebSocket recipient to receive it.
+func broadcastActionPerm(action string) string {
+	switch {
+	case strings.HasPrefix(action, "NoteSync"),
+		strings.HasPrefix(action, "FolderSync"),
+		action == "ShareSyncRefresh":
+		return "note_r"
+	case strings.HasPrefix(action, "FileSync"):
+		return "file_r"
+	case strings.HasPrefix(action, "SettingSync"):
+		return "config_r"
+	default:
+		return ""
+	}
+}
+
+// canReceiveBroadcast reports whether this connection is allowed to receive a
+// broadcast for the given vault and action under its current vault allowlist
+// and 3D-RBAC scope.
+func (c *WebsocketClient) canReceiveBroadcast(vault, action string) bool {
+	if c == nil || c.getUser() == nil {
+		return false
+	}
+	if vault != "" && !c.vaultAllowed(vault) {
+		return false
+	}
+	if !c.hasWSPerm(broadcastActionPerm(action)) {
+		return false
+	}
+	return true
+}
+
 type progressRequest struct {
 	Window   bool   `json:"window"`
 	Replay   bool   `json:"replay"`

@@ -1374,15 +1374,10 @@ func (s *noteService) CleanDuplicateNotes(ctx context.Context, uid int64, vaultI
 			continue
 		}
 
-		// Retention rules:
-		// 保留规则：
-		// 1. Prioritize records with Action != delete (create and modify are both active)
-		// 1. 优先保留 Action != delete 的记录（create 与 modify 同为活跃态）
-		// 2. If multiple active (or deleted) records exist, keep the one with the largest UpdatedTimestamp (latest)
-		// 2. 如果有多个同态记录，保留 UpdatedTimestamp 最大（最新）的一条
-		// 3. If timestamps are identical, keep the record with the largest ID
-		// 3. 如果时间戳一致，保留 ID 最大的记录
-
+		// Retention rules: strictly keep the single latest record (UpdatedTimestamp DESC, ID DESC),
+		// matching CleanDuplicateFolders so newer soft-delete tombstones are never resurrected.
+		// 保留规则：严格按最新操作时间戳（UpdatedTimestamp DESC, ID DESC）保留唯一一条记录，
+		// 与 CleanDuplicateFolders 一致，防止清理时把较新的软删墓碑误删从而复活旧笔记。
 		var bestNote *domain.Note
 		for _, n := range list {
 			if bestNote == nil {
@@ -1390,22 +1385,8 @@ func (s *noteService) CleanDuplicateNotes(ctx context.Context, uid int64, vaultI
 				continue
 			}
 
-			// Comparison logic: create and modify are both active states
-			// 比较逻辑：create 与 modify 同为活跃态，按 UpdatedTimestamp DESC, ID DESC 决胜
-			isBetter := false
-			nActive := n.Action != domain.NoteActionDelete
-			bestActive := bestNote.Action != domain.NoteActionDelete
-			if nActive && !bestActive {
-				isBetter = true
-			} else if nActive == bestActive {
-				if n.UpdatedTimestamp > bestNote.UpdatedTimestamp {
-					isBetter = true
-				} else if n.UpdatedTimestamp == bestNote.UpdatedTimestamp && n.ID > bestNote.ID {
-					isBetter = true
-				}
-			}
-
-			if isBetter {
+			if n.UpdatedTimestamp > bestNote.UpdatedTimestamp ||
+				(n.UpdatedTimestamp == bestNote.UpdatedTimestamp && n.ID > bestNote.ID) {
 				bestNote = n
 			}
 		}

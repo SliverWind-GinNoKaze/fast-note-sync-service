@@ -176,7 +176,7 @@ func TestSettingService_CleanDuplicateSettings_ComparesCreateVsModify(t *testing
 		{ID: 3, PathHash: "h1", Action: domain.SettingActionDelete, UpdatedTimestamp: 9000},
 	}, nil)
 	settingRepo.On("Delete", mock.Anything, int64(1), int64(1)).Return(nil)
-	settingRepo.On("Delete", mock.Anything, int64(3), int64(1)).Return(nil)
+	settingRepo.On("Delete", mock.Anything, int64(2), int64(1)).Return(nil)
 
 	svc := service.NewSettingService(settingRepo, nil, nil, nil)
 	err := svc.CleanDuplicateSettings(ctx, 1, 10)

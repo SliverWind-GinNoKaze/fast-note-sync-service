@@ -355,7 +355,7 @@ func TestFileService_CleanDuplicateFiles_CreateVsModifyAndWithClientUserRepo(t *
 	vaultSvc.On("List", mock.Anything, int64(1)).Return([]*dto.VaultDTO{{ID: 10}}, nil)
 	fileRepo.On("ListByUpdatedTimestamp", mock.Anything, int64(0), int64(10), int64(1)).Return(files, nil)
 	fileRepo.On("Delete", mock.Anything, int64(1), int64(1)).Return(nil)
-	fileRepo.On("Delete", mock.Anything, int64(3), int64(1)).Return(nil)
+	fileRepo.On("Delete", mock.Anything, int64(2), int64(1)).Return(nil)
 
 	// WithClient must preserve userRepo
 	svc := service.NewFileService(userRepo, fileRepo, nil, vaultSvc, nil, nil, nil, nil, nil).

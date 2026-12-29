@@ -45,6 +45,23 @@ func NewShareHandler(app *app.App, wss *pkgapp.WebsocketServer) *ShareHandler {
 // @Param params body dto.ShareCreateRequest true "Share Parameters"
 // @Success 200 {object} pkgapp.Res{data=dto.ShareCreateResponse} "Success"
 // @Router /api/share [post]
+// hasScopePerm checks whether the request's scoped REST token holds the required function permission.
+// Unscoped requests (e.g., direct unit tests or legacy unrestricted tokens) return true.
+func hasShareScopePerm(c *gin.Context, perm string) bool {
+	scope := c.GetString("scope")
+	if scope == "" {
+		return true
+	}
+	clientType := c.GetHeader("x-client")
+	if clientType == "" {
+		clientType = c.Query("client")
+	}
+	if clientType == "" {
+		clientType = c.GetString("token_client_type")
+	}
+	return pkgapp.VerifyPermissions(scope, "rest", clientType, perm)
+}
+
 func (h *ShareHandler) Create(c *gin.Context) {
 	response := pkgapp.NewResponse(c)
 	params := &dto.ShareCreateRequest{}
@@ -59,6 +76,12 @@ func (h *ShareHandler) Create(c *gin.Context) {
 
 	uid := pkgapp.GetUID(c)
 	ctx := c.Request.Context()
+
+	// Sharing non-markdown attachments requires file_w when using a scoped token.
+	if !strings.HasSuffix(strings.ToLower(params.Path), ".md") && !hasShareScopePerm(c, "file_w") {
+		response.ToResponse(code.ErrorAuthTokenScopeRestricted.WithDetails("Permission denied: file_w required to share attachment"))
+		return
+	}
 
 	// Call service layer to generate Token (automatically identify type and resolve associated resources)
 	// 调用服务层生成 Token (自动识别类型及解析关联资源)
@@ -219,6 +242,22 @@ func (h *ShareHandler) Query(c *gin.Context) {
 		return
 	}
 
+	// Determine main ID and type for response
+	var mainID int64
+	var mainType string
+	if ids, ok := share.Resources["note"]; ok && len(ids) > 0 {
+		mainID, _ = strconv.ParseInt(ids[0], 10, 64)
+		mainType = "note"
+	} else if ids, ok := share.Resources["file"]; ok && len(ids) > 0 {
+		mainID, _ = strconv.ParseInt(ids[0], 10, 64)
+		mainType = "file"
+	}
+
+	if mainType == "file" && !hasShareScopePerm(c, "file_r") {
+		response.ToResponse(code.ErrorAuthTokenScopeRestricted.WithDetails("Permission denied: file_r required to query attachment share"))
+		return
+	}
+
 	// Generate Token again with share's authoritative ExpiresAt (#434)
 	var token string
 	if tmWithExpiry, ok := h.App.TokenManager.(pkgapp.TokenManagerWithExpiry); ok {
@@ -229,17 +268,6 @@ func (h *ShareHandler) Query(c *gin.Context) {
 	if err != nil {
 		response.ToResponse(code.Failed.WithDetails(err.Error()))
 		return
-	}
-
-	// Determine main ID and type for response
-	var mainID int64
-	var mainType string
-	if ids, ok := share.Resources["note"]; ok && len(ids) > 0 {
-		mainID, _ = strconv.ParseInt(ids[0], 10, 64)
-		mainType = "note"
-	} else if ids, ok := share.Resources["file"]; ok && len(ids) > 0 {
-		mainID, _ = strconv.ParseInt(ids[0], 10, 64)
-		mainType = "file"
 	}
 
 	response.ToResponse(code.Success.WithData(&dto.ShareCreateResponse{
@@ -440,6 +468,20 @@ func (h *ShareHandler) List(c *gin.Context) {
 			if vaultName != "" && util.VerifyVaultAccess(allowedVaults, vaultName) {
 				filtered = append(filtered, item)
 			}
+		}
+		if len(filtered) != len(items) {
+			count = len(filtered)
+		}
+		items = filtered
+	}
+
+	if !hasShareScopePerm(c, "file_r") {
+		filtered := make([]*dto.ShareListItem, 0, len(items))
+		for _, item := range items {
+			if len(item.Resources["note"]) == 0 && len(item.Resources["file"]) > 0 {
+				continue
+			}
+			filtered = append(filtered, item)
 		}
 		if len(filtered) != len(items) {
 			count = len(filtered)

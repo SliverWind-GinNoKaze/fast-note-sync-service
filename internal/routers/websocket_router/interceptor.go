@@ -389,6 +389,23 @@ func triggerRePush(appContainer *app.App, c *pkgapp.WebsocketClient, msg *pkgapp
 		return
 	}
 
+	var readPerm string
+	switch function {
+	case "note_w":
+		readPerm = "note_r"
+	case "file_w":
+		readPerm = "file_r"
+	case "config_w":
+		readPerm = "config_r"
+	}
+	if readPerm != "" && !pkgapp.VerifyPermissions(c.GetScope(), "ws", c.ClientType(), readPerm) {
+		logger.Debug("WS Trigger RePush skipped: token lacks read permission",
+			zap.String("msgType", msg.Type),
+			zap.String("requiredReadPerm", readPerm),
+			zap.String("uid", c.UserID()))
+		return
+	}
+
 	vault, path, pathHash, _, _, msgCtx, err := ExtractMsgMeta(c.UseProtobuf(), msg.Type, msg.Data)
 	if err != nil || vault == "" || (path == "" && pathHash == "") {
 		logger.Debug("WS Trigger RePush skipped: unable to extract vault/path metadata",

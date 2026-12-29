@@ -1089,21 +1089,9 @@ func (s *fileService) CleanDuplicateFiles(ctx context.Context, uid int64, vaultI
 				continue
 			}
 
-			// 比较逻辑：create 与 modify 同为活跃态，按 UpdatedTimestamp DESC, ID DESC 决胜
-			isBetter := false
-			fActive := f.Action != domain.FileActionDelete
-			bestActive := bestFile.Action != domain.FileActionDelete
-			if fActive && !bestActive {
-				isBetter = true
-			} else if fActive == bestActive {
-				if f.UpdatedTimestamp > bestFile.UpdatedTimestamp {
-					isBetter = true
-				} else if f.UpdatedTimestamp == bestFile.UpdatedTimestamp && f.ID > bestFile.ID {
-					isBetter = true
-				}
-			}
-
-			if isBetter {
+			// 严格按 UpdatedTimestamp DESC, ID DESC 保留最新记录，防止较新的软删墓碑被清理导致旧附件复活
+			if f.UpdatedTimestamp > bestFile.UpdatedTimestamp ||
+				(f.UpdatedTimestamp == bestFile.UpdatedTimestamp && f.ID > bestFile.ID) {
 				bestFile = f
 			}
 		}
