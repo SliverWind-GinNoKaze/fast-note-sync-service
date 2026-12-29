@@ -31,7 +31,8 @@ const labels = {
   'zh-TW': ['搜尋日誌…', '比對'],
   en: ['Search logs…', 'Matches'],
   ja: ['ログを検索…', '一致'],
-  ko: ['로그 검색…', '일치']
+  ko: ['로그 검색…', '일치'],
+  ru: ['Поиск по журналам…', 'Совпадений']
 }
 for (const [locale, [placeholder, matches]] of Object.entries(labels)) {
   const prefix = locale === 'en' ? 'en' : locale
@@ -61,8 +62,8 @@ updateChunk('sync-log-manager', source => {
     )
     // Search input state, debounced applied keyword and match count.
     replaceOnce(
-      '[h,p]=s.useState([]),[y,L]=s.useState(!1),[k,S]=s.useState([]),[C,F]=s.useState(e||"all"),[z,M]=s.useState("all"),[V,A]=s.useState("all"),[P,B]=s.useState(1),[T,$]=s.useState(1),I=s.useCallback(()=>{L(!0),x({vault:"all"===C?void 0:C,type:"all"===z?void 0:z,action:"all"===V?void 0:V,page:P,pageSize:20},e=>{var s;p(e.list||[]);const a=(null==(s=e.pager)?void 0:s.totalRows)||0;$(Math.max(1,Math.ceil(a/20))),L(!1)},()=>{L(!1)})},[x,C,z,V,P]);s.useEffect(()=>{u(e=>S(e))},[u]),s.useEffect(()=>{I()},[I]),s.useEffect(()=>{e&&e!==C?(F(e),B(1)):e||"all"===C||(F("all"),B(1))},[e,C]);',
-      '[h,p]=s.useState([]),[y,L]=s.useState(!1),[k,S]=s.useState([]),[C,F]=s.useState(e||"all"),[z,M]=s.useState("all"),[V,A]=s.useState("all"),[P,B]=s.useState(1),[T,$]=s.useState(1),[kw,setKw]=s.useState(""),[kwA,setKwA]=s.useState(""),[matchTotal,setMatchTotal]=s.useState(0),I=s.useCallback(()=>{L(!0),x({vault:"all"===C?void 0:C,type:"all"===z?void 0:z,action:"all"===V?void 0:V,keyword:kwA||void 0,page:P,pageSize:20},e=>{var s;p(e.list||[]);const a=(null==(s=e.pager)?void 0:s.totalRows)||0;setMatchTotal(a),$(Math.max(1,Math.ceil(a/20))),L(!1)},()=>{L(!1)})},[x,C,z,V,P,kwA]);s.useEffect(()=>{u(e=>S(e))},[u]),s.useEffect(()=>{I()},[I]),s.useEffect(()=>{const t=setTimeout(()=>{setKwA(kw),B(1)},250);return()=>clearTimeout(t)},[kw]),s.useEffect(()=>{e&&e!==C?(F(e),B(1)):e||"all"===C||(F("all"),B(1))},[e,C]);'
+      '[h,p]=s.useState([]),[y,L]=s.useState(!1),[k,S]=s.useState([]),[C,F]=s.useState(e||"all"),[z,E]=s.useState("all"),[M,A]=s.useState("all"),[P,B]=s.useState(1),[T,$]=s.useState(1),I=s.useCallback(()=>{L(!0),x({vault:"all"===C?void 0:C,type:"all"===z?void 0:z,action:"all"===M?void 0:M,page:P,pageSize:20},e=>{var s;p(e.list||[]);const a=(null==(s=e.pager)?void 0:s.totalRows)||0;$(Math.max(1,Math.ceil(a/20))),L(!1)},()=>{L(!1)})},[x,C,z,M,P]);s.useEffect(()=>{u(e=>S(e))},[u]),s.useEffect(()=>{I()},[I]),s.useEffect(()=>{e&&e!==C?(F(e),B(1)):e||"all"===C||(F("all"),B(1))},[e,C]);',
+      '[h,p]=s.useState([]),[y,L]=s.useState(!1),[k,S]=s.useState([]),[C,F]=s.useState(e||"all"),[z,E]=s.useState("all"),[M,A]=s.useState("all"),[P,B]=s.useState(1),[T,$]=s.useState(1),[kw,setKw]=s.useState(""),[kwA,setKwA]=s.useState(""),[matchTotal,setMatchTotal]=s.useState(0),I=s.useCallback(()=>{L(!0),x({vault:"all"===C?void 0:C,type:"all"===z?void 0:z,action:"all"===M?void 0:M,keyword:kwA||void 0,page:P,pageSize:20},e=>{var s;p(e.list||[]);const a=(null==(s=e.pager)?void 0:s.totalRows)||0;setMatchTotal(a),$(Math.max(1,Math.ceil(a/20))),L(!1)},()=>{L(!1)})},[x,C,z,M,P,kwA]);s.useEffect(()=>{u(e=>S(e))},[u]),s.useEffect(()=>{I()},[I]),s.useEffect(()=>{const t=setTimeout(()=>{setKwA(kw),B(1)},250);return()=>clearTimeout(t)},[kw]),s.useEffect(()=>{e&&e!==C?(F(e),B(1)):e||"all"===C||(F("all"),B(1))},[e,C]);'
     )
     // Search box in the toolbar before the vault selector.
     replaceOnce(
@@ -71,8 +72,8 @@ updateChunk('sync-log-manager', source => {
     )
     // Reset filters also clears the keyword.
     replaceOnce(
-      '("all"!==C||"all"!==z||"all"!==V)&&"border-primary/50 text-primary bg-primary/5"),onClick:()=>{F("all"),M("all"),A("all"),B(1)},',
-      '("all"!==C||"all"!==z||"all"!==V||kw)&&"border-primary/50 text-primary bg-primary/5"),onClick:()=>{F("all"),M("all"),A("all"),setKw(""),setKwA(""),B(1)},'
+      '("all"!==C||"all"!==z||"all"!==M)&&"border-primary/50 text-primary bg-primary/5"),onClick:()=>{F("all"),E("all"),A("all"),B(1)},',
+      '("all"!==C||"all"!==z||"all"!==M||kw)&&"border-primary/50 text-primary bg-primary/5"),onClick:()=>{F("all"),E("all"),A("all"),setKw(""),setKwA(""),B(1)},'
     )
   }
   for (const marker of ['ui.syncLog.searchPlaceholder', 'setMatchTotal(a)', 'keyword:kwA||void 0',

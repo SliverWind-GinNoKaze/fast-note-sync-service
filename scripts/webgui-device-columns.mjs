@@ -32,7 +32,8 @@ const labels = {
   'zh-TW': '裝置名稱',
   en: 'Device name',
   ja: 'デバイス名',
-  ko: '기기 이름'
+  ko: '기기 이름',
+  ru: 'Имя устройства'
 }
 for (const [locale, label] of Object.entries(labels)) {
   const prefix = locale === 'en' ? 'en' : locale

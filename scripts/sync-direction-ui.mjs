@@ -30,7 +30,8 @@ const labels = {
   'zh-TW': ['單向拉取', '單向推送', '發起同步', '已請求'],
   en: ['Pull only', 'Push only', 'Request sync', 'Requested'],
   ja: ['プルのみ', 'プッシュのみ', '同期を要求', '要求済み'],
-  ko: ['가져오기만', '보내기만', '동기화 요청', '요청됨']
+  ko: ['가져오기만', '보내기만', '동기화 요청', '요청됨'],
+  ru: ['Только загрузка', 'Только отправка', 'Запрос синхронизации', 'Запрошено']
 }
 for (const [locale, values] of Object.entries(labels)) {
   updateChunk(locale, source => {
