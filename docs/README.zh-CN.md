@@ -1,6 +1,6 @@
 [简体中文](README.zh-CN.md) / [English](../README.md) / [日本語](README.ja.md) / [한국어](README.ko.md) / [繁體中文](README.zh-TW.md)
 
-<h1 align="center">Fast Note Sync Service（Altered v3.10.255）</h1>
+<h1 align="center">Fast Note Sync Service（Altered v3.10.256）</h1>
 
 <p align="center">
   <strong>高性能、低延迟的笔记同步、在线管理、远端 REST API 与原生 MCP 服务平台</strong>
@@ -11,20 +11,20 @@
 <p align="center">
   <a href="https://github.com/SliverWind-GinNoKaze/fast-note-sync-service/releases"><img src="https://img.shields.io/github/release/SliverWind-GinNoKaze/fast-note-sync-service?style=flat-square" alt="release"></a>
   <a href="../LICENSE"><img src="https://img.shields.io/github/license/SliverWind-GinNoKaze/fast-note-sync-service?style=flat-square" alt="license"></a>
-  <a href="https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync/releases"><img src="https://img.shields.io/badge/配套插件-v3.3.255-16a34a?style=flat-square" alt="Plugin v3.3.255"></a>
+  <a href="https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync/releases"><img src="https://img.shields.io/badge/配套插件-v3.3.256-16a34a?style=flat-square" alt="Plugin v3.3.256"></a>
   <img src="https://img.shields.io/badge/Language-Go-00ADD8?style=flat-square" alt="Go">
 </p>
 
 <p align="center">
-  配套客户端插件：<a href="https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync">Fast Note Sync Altered（v3.3.255）</a> · 基于 <a href="https://github.com/haierkeys/fast-note-sync-service">haierkeys/fast-note-sync-service</a> 衍生
+  配套客户端插件：<a href="https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync">Fast Note Sync Altered（v3.3.256）</a> · 基于 <a href="https://github.com/haierkeys/fast-note-sync-service">haierkeys/fast-note-sync-service</a> 衍生
 </p>
 
-> **稳定性里程碑（`v3.10.255` + 客户端 `v3.3.255`）**
+> **稳定性里程碑（`v3.10.256` + 客户端 `v3.3.256`）**
 >
-> `3.10.255`（服务端）与 `3.3.255`（客户端）是经过全面验收的**稳定性里程碑版本**：已完成全量 Go 单元测试、`-race` 并发竞态检测、跨端 Protobuf 协议联调、多端混沌与日志恢复演练，以及真实浏览器 WebGUI 实测，**当前无已知明显缺陷**。
+> `3.10.256`（服务端）与 `3.3.256`（客户端）是经过全面验收的**稳定性里程碑版本**：已完成全量 Go 单元测试、`-race` 并发竞态检测、跨端 Protobuf 协议联调、多端混沌与日志恢复演练，以及真实浏览器 WebGUI 实测，**当前无已知明显缺陷**。
 
 > **Altered 分支使用与兼容说明**
-> - **新用户**：直接部署本 Altered 服务端（`v3.10.255`），搭配配套插件（[`SliverWind-GinNoKaze/obsidian-fast-note-sync`](https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync) `v3.3.255`）即可开箱使用。
+> - **新用户**：直接部署本 Altered 服务端（`v3.10.256`），搭配配套插件（[`SliverWind-GinNoKaze/obsidian-fast-note-sync`](https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync) `v3.3.256`）即可开箱使用。
 > - **老用户升级（`3.7.x` / `3.9.x` / `3.10.0`）**：支持原地平滑升级，原有数据库、笔记、附件和设备令牌全部保留；默认开启混合模式（Hybrid），兼容旧版（`<= 3.2.18`）与 vNext（`3.3.x`）客户端共同在线。重大升级前建议先备份配置、数据库与存储目录。
 > - **支持双向版本过渡**：不排除原作者后续恢复更新；如果你觉得原作者版本更合适，数据结构保持兼容。
 > - **开放社区贡献**：本 GitHub 仓库完全开放贡献，欢迎提交 Issue 和 PR；更新源支持配置 `pull-source: "altered"`（本仓库）或切换回上游 `github` / `cnb`。
@@ -43,9 +43,9 @@
 
 ---
 
-## ✨ Altered `v3.10.255` 更新亮点
+## ✨ Altered `v3.10.256` 更新亮点
 
-- **全链路稳定性里程碑**：与客户端 `v3.3.255` 联合通过全量单元与 `-race` 并发测试、跨端 Protobuf 测试、多端混沌与中断恢复演练及真实浏览器 WebGUI 验证，**无已知明显 Bug**。
+- **全链路稳定性里程碑**：与客户端 `v3.3.256` 联合通过全量单元与 `-race` 并发测试、跨端 Protobuf 测试、多端混沌与中断恢复演练及真实浏览器 WebGUI 验证，**无已知明显 Bug**。
 - **vNext 条件同步协议（[协议文档](vNext-protocol.md)）**：
   - 覆盖**笔记、配置、附件、目录**四域的权威版本号与条件提交，内置幂等 `operation_receipt` 断线恢复、结构性冲突检测与结构化冲突快照。
   - 持久化 `sync_journal` 增量回放、资源头查询（支撑客户端单文件推送与核对），以及日志或分页缓存过期后的安全清单回退。
@@ -164,7 +164,7 @@ docker compose up -d
 
 ### 方式三：上游一键安装脚本（安装原版构建）
 
-> 提示：`scripts/quest_install.sh` 默认拉取上游 `haierkeys/fast-note-sync-service` 发布包；如需运行 Altered `v3.10.255`，请使用上方的 Docker 镜像或 Altered Release 二进制包。
+> 提示：`scripts/quest_install.sh` 默认拉取上游 `haierkeys/fast-note-sync-service` 发布包；如需运行 Altered `v3.10.256`，请使用上方的 Docker 镜像或 Altered Release 二进制包。
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/haierkeys/fast-note-sync-service/master/scripts/quest_install.sh)

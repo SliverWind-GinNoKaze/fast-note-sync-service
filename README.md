@@ -1,6 +1,6 @@
 [简体中文](docs/README.zh-CN.md) / [English](README.md) / [日本語](docs/README.ja.md) / [한국어](docs/README.ko.md) / [繁體中文](docs/README.zh-TW.md)
 
-<h1 align="center">Fast Note Sync Service (Altered v3.10.255)</h1>
+<h1 align="center">Fast Note Sync Service (Altered v3.10.256)</h1>
 
 <p align="center">
   <strong>High-performance, low-latency note synchronization, WebGUI administration, REST API, and native MCP server platform</strong>
@@ -11,20 +11,20 @@
 <p align="center">
   <a href="https://github.com/SliverWind-GinNoKaze/fast-note-sync-service/releases"><img src="https://img.shields.io/github/release/SliverWind-GinNoKaze/fast-note-sync-service?style=flat-square" alt="release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/SliverWind-GinNoKaze/fast-note-sync-service?style=flat-square" alt="license"></a>
-  <a href="https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync/releases"><img src="https://img.shields.io/badge/Companion_Plugin-v3.3.255-16a34a?style=flat-square" alt="Plugin v3.3.255"></a>
+  <a href="https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync/releases"><img src="https://img.shields.io/badge/Companion_Plugin-v3.3.256-16a34a?style=flat-square" alt="Plugin v3.3.256"></a>
   <img src="https://img.shields.io/badge/Language-Go-00ADD8?style=flat-square" alt="Go">
 </p>
 
 <p align="center">
-  Companion plugin: <a href="https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync">Fast Note Sync Altered (v3.3.255)</a> · Derived from <a href="https://github.com/haierkeys/fast-note-sync-service">haierkeys/fast-note-sync-service</a>
+  Companion plugin: <a href="https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync">Fast Note Sync Altered (v3.3.256)</a> · Derived from <a href="https://github.com/haierkeys/fast-note-sync-service">haierkeys/fast-note-sync-service</a>
 </p>
 
-> **Stability Milestone (`v3.10.255` + Client `v3.3.255`)**
+> **Stability Milestone (`v3.10.256` + Client `v3.3.256`)**
 >
-> `3.10.255` (server) and `3.3.255` (client) represent a thoroughly verified **stability milestone** with **no known obvious bugs**, validated across full Go unit tests, `-race` concurrency detection, cross-end Protobuf protocol tests, multi-peer chaos & journal-recovery tests, and live browser WebGUI verification.
+> `3.10.256` (server) and `3.3.256` (client) represent a thoroughly verified **stability milestone** with **no known obvious bugs**, validated across full Go unit tests, `-race` concurrency detection, cross-end Protobuf protocol tests, multi-peer chaos & journal-recovery tests, and live browser WebGUI verification.
 
 > **Altered Fork Quick Guide & Compatibility**
-> - **New users**: Deploy this Altered server (`v3.10.255`) alongside the companion plugin ([`SliverWind-GinNoKaze/obsidian-fast-note-sync`](https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync) `v3.3.255`).
+> - **New users**: Deploy this Altered server (`v3.10.256`) alongside the companion plugin ([`SliverWind-GinNoKaze/obsidian-fast-note-sync`](https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync) `v3.3.256`).
 > - **Upgrading from `3.7.x` / `3.9.x` / `3.10.0`**: In-place upgrades keep your database, notes, attachments, and device tokens intact. Hybrid mode is enabled by default so legacy (`<= 3.2.18`) and vNext (`3.3.x`) clients can coexist smoothly during rollout. Back up your config, database, and storage before major upgrades.
 > - **Two-way transition friendly**: If upstream resumes updates and you prefer the upstream server, your vault and storage layout remain compatible.
 > - **Open to contributions**: GitHub Issues and PRs are welcome. Update checks support `pull-source: "altered"` (this repo) alongside upstream `github` and `cnb`.
@@ -43,9 +43,9 @@
 
 ---
 
-## ✨ What's New in Altered `v3.10.255`
+## ✨ What's New in Altered `v3.10.256`
 
-- **Stability Milestone Verification**: Fully tested end-to-end with client `v3.3.255` via Go unit & `-race` tests, cross-end Protobuf suites, multi-peer chaos & crash-recovery drills, and live browser WebGUI testing — **no known obvious bugs**.
+- **Stability Milestone Verification**: Fully tested end-to-end with client `v3.3.256` via Go unit & `-race` tests, cross-end Protobuf suites, multi-peer chaos & crash-recovery drills, and live browser WebGUI testing — **no known obvious bugs**.
 - **vNext Conditional Sync Protocol ([`docs/vNext-protocol.md`](docs/vNext-protocol.md))**:
   - Authoritative revisions and conditional commits across **notes, settings, attachments, and folders**, with idempotent `operation_receipt` recovery, structural conflict detection, and structured conflict snapshots.
   - Durable `sync_journal` replay, resource-head lookups (powering single-file push & integrity checks), and safe inventory fallback when journal history or page caches expire.
@@ -165,7 +165,7 @@ Download the latest archive (`darwin`, `linux`, `windows`) or fnOS `.fpk` packag
 
 ### Method 3: Upstream One-Click Script (Upstream Builds)
 
-> Note: `scripts/quest_install.sh` targets the upstream `haierkeys/fast-note-sync-service` releases. To run Altered `v3.10.255`, use Docker or the Altered release binaries above.
+> Note: `scripts/quest_install.sh` targets the upstream `haierkeys/fast-note-sync-service` releases. To run Altered `v3.10.256`, use Docker or the Altered release binaries above.
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/haierkeys/fast-note-sync-service/master/scripts/quest_install.sh)
