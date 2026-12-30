@@ -182,6 +182,29 @@ func TestRegisterAPIRoutes_WebGUIRestrictedAdminAndStytchRoutesRejectManualToken
 		})
 	}
 
+	t.Run("progress and cancellation enforce the upgrade token policy", func(t *testing.T) {
+		defer func() { mockTokenSvc.activeToken.Vaults = "" }()
+		for _, test := range []struct {
+			method, path, vaults string
+			want                 int
+		}{
+			{http.MethodGet, "/api/admin/upgrade/status", "", code.Success.Code()},
+			{http.MethodPost, "/api/admin/upgrade/cancel?id=stale", "", code.Failed.Code()},
+			{http.MethodGet, "/api/admin/upgrade/status", "vault-a", code.ErrorAuthTokenScopeRestricted.Code()},
+			{http.MethodPost, "/api/admin/upgrade/cancel?id=stale", "vault-a", code.ErrorAuthTokenScopeRestricted.Code()},
+		} {
+			mockTokenSvc.activeToken.Vaults = test.vaults
+			req := httptest.NewRequest(test.method, test.path, nil)
+			req.Header.Set("Authorization", "Bearer "+jwtTok)
+			req.Header.Set("x-client", "webgui")
+			w := httptest.NewRecorder()
+			engine.ServeHTTP(w, req)
+			var result pkgapp.Res
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &result))
+			assert.Equal(t, test.want, result.Code)
+		}
+	})
+
 	t.Run("full-scope manual admin token can call /api/admin/upgrade and check reports direct upgrade", func(t *testing.T) {
 		checkReq := httptest.NewRequest(http.MethodGet, "/api/admin/check", nil)
 		checkReq.Header.Set("Authorization", "Bearer "+jwtTok)

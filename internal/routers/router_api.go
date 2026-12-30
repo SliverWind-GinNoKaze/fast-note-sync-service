@@ -117,6 +117,8 @@ func registerAPIRoutes(r *gin.Engine, appContainer *app.App, wss *pkgapp.Websock
 			// Admin capability check and upgrade (upgrade enforces WebGUI session OR full-scope manual admin token)
 			auth.GET("/admin/check", adminControlHandler.CheckAdmin)
 			auth.GET("/admin/upgrade", adminControlHandler.Upgrade)
+			auth.GET("/admin/upgrade/status", adminControlHandler.UpgradeStatus)
+			auth.POST("/admin/upgrade/cancel", adminControlHandler.CancelUpgrade)
 
 			// Version source latency probe (auth required: triggers real outbound requests)
 			// 版本源延迟探测（需认证：会触发真实的外部网络请求）

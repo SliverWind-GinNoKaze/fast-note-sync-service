@@ -38,6 +38,7 @@ type App struct {
 	// App-level state and control
 	shutdownCh       chan struct{}
 	UpgradeSignal    chan string
+	Upgrades         UpgradeTracker
 	StartTime        time.Time
 	wg               sync.WaitGroup
 	checkVersionMu   sync.RWMutex
@@ -46,7 +47,7 @@ type App struct {
 	pluginReleases   []pkgapp.HistoricalVersion // Cached filtered plugin releases // 缓存的已过滤插件版本列表
 	supportRecordsMu sync.RWMutex
 	supportRecords   map[string][]pkgapp.SupportRecord
-	configMu         sync.RWMutex                            // Protects live AppConfig reads/writes during runtime config reload // 保护运行时配置热更新时的 AppConfig 读写
+	configMu         sync.RWMutex                           // Protects live AppConfig reads/writes during runtime config reload // 保护运行时配置热更新时的 AppConfig 读写
 	wss              atomic.Pointer[pkgapp.WebsocketServer] // WebSocket server reference // WebSocket 服务器引用
 }
 
@@ -686,12 +687,14 @@ func (a *App) UpdateSupportRecords(lang string, records []pkgapp.SupportRecord) 
 
 // TriggerUpgrade triggers the upgrade process
 // TriggerUpgrade 触发升级流程
-func (a *App) TriggerUpgrade(newBinaryPath string) {
+func (a *App) TriggerUpgrade(newBinaryPath string) bool {
 	a.logger.Info("Triggering upgrade", zap.String("path", newBinaryPath))
 	select {
 	case a.UpgradeSignal <- newBinaryPath:
+		return true
 	default:
 		a.logger.Warn("Upgrade signal already sent")
+		return false
 	}
 }
 

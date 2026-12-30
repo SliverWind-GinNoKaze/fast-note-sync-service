@@ -13,7 +13,6 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -39,8 +38,8 @@ import (
 // 使用 App Container 注入依赖
 type AdminControlHandler struct {
 	*Handler
-	wss       *pkgapp.WebsocketServer
-	upgrading atomic.Bool
+	wss           *pkgapp.WebsocketServer
+	upgradeClient *http.Client
 }
 
 // NewAdminControlHandler creates AdminControlHandler instance
@@ -49,6 +48,11 @@ func NewAdminControlHandler(a *app.App, wss *pkgapp.WebsocketServer) *AdminContr
 	return &AdminControlHandler{
 		Handler: NewHandler(a),
 		wss:     wss,
+		upgradeClient: &http.Client{Transport: &http.Transport{
+			TLSHandshakeTimeout:   30 * time.Second,
+			ResponseHeaderTimeout: 60 * time.Second,
+			IdleConnTimeout:       90 * time.Second,
+		}},
 	}
 }
 
@@ -80,9 +84,9 @@ func (h *AdminControlHandler) Config(c *gin.Context) {
 }
 
 // authorizeUpgradeToken verifies that the caller holds either:
-// 1. A verified WebGUI login session (same rules as RequireWebGUI), or
-// 2. A manual admin API token (IssueType=2) with unrestricted vaults and full content permissions
-//    (same security bar as PluginTokenHandler).
+//  1. A verified WebGUI login session (same rules as RequireWebGUI), or
+//  2. A manual admin API token (IssueType=2) with unrestricted vaults and full content permissions
+//     (same security bar as PluginTokenHandler).
 func authorizeUpgradeToken(c *gin.Context) *code.Code {
 	if gin.Mode() == gin.DebugMode {
 		return nil
@@ -1232,6 +1236,57 @@ func (h *AdminControlHandler) GetSystemInfo(c *gin.Context) {
 	response.ToResponse(code.Success.WithData(data))
 }
 
+func (h *AdminControlHandler) allowUpgrade(c *gin.Context) bool {
+	c.Header("Cache-Control", "no-store")
+	uid := pkgapp.GetUID(c)
+	h.App.RLockConfig()
+	admin := h.App.Config().User.AdminUID
+	h.App.RUnlockConfig()
+	if uid == 0 || (admin != 0 && uid != int64(admin)) {
+		pkgapp.NewResponse(c).ToResponse(code.ErrorUserIsNotAdmin)
+		return false
+	}
+	if authErr := authorizeUpgradeToken(c); authErr != nil {
+		pkgapp.NewResponse(c).ToResponse(authErr)
+		return false
+	}
+	return true
+}
+
+// UpgradeStatus returns a consistent snapshot to all authorized clients.
+// @Summary Get server upgrade progress
+// @Tags System
+// @Produce json
+// @Security UserAuthToken
+// @Success 200 {object} pkgapp.Res{data=app.UpgradeProgress}
+// @Router /api/admin/upgrade/status [get]
+func (h *AdminControlHandler) UpgradeStatus(c *gin.Context) {
+	if h.allowUpgrade(c) {
+		pkgapp.NewResponse(c).ToResponse(code.Success.WithData(h.App.Upgrades.Snapshot()))
+	}
+}
+
+// CancelUpgrade stops only the requested job, never a subsequent one.
+// @Summary Cancel a server upgrade before restart
+// @Tags System
+// @Produce json
+// @Security UserAuthToken
+// @Param id query string true "Upgrade task ID"
+// @Success 200 {object} pkgapp.Res{data=app.UpgradeProgress}
+// @Router /api/admin/upgrade/cancel [post]
+func (h *AdminControlHandler) CancelUpgrade(c *gin.Context) {
+	if !h.allowUpgrade(c) {
+		return
+	}
+	response := pkgapp.NewResponse(c)
+	snapshot, ok := h.App.Upgrades.Cancel(c.Query("id"))
+	if !ok {
+		response.ToResponse(code.Failed.WithDetails("Upgrade is no longer cancellable").WithData(snapshot))
+		return
+	}
+	response.ToResponse(code.Success.WithData(snapshot))
+}
+
 // Upgrade triggers server automatic upgrade
 // @Summary Trigger server upgrade
 // @Description Download latest version and restart server
@@ -1239,41 +1294,17 @@ func (h *AdminControlHandler) GetSystemInfo(c *gin.Context) {
 // @Produce json
 // @Security UserAuthToken
 // @Param version query string true "Version to upgrade (e.g. 2.0.10 or latest)"
-// @Success 200 {object} pkgapp.Res "Success"
+// @Success 200 {object} pkgapp.Res{data=app.UpgradeProgress} "Success"
 // @Router /api/admin/upgrade [get]
 func (h *AdminControlHandler) Upgrade(c *gin.Context) {
+	if !h.allowUpgrade(c) {
+		return
+	}
 	response := pkgapp.NewResponse(c)
-	cfg := h.App.Config()
-	uid := pkgapp.GetUID(c)
-
-	if cfg.User.AdminUID != 0 && uid != int64(cfg.User.AdminUID) {
-		response.ToResponse(code.ErrorUserIsNotAdmin)
-		return
-	}
-
-	if authErr := authorizeUpgradeToken(c); authErr != nil {
-		response.ToResponse(authErr)
-		return
-	}
-
 	var upgradeReq dto.UpgradeRequest
 	if ok, validErrs := pkgapp.BindAndValid(c, &upgradeReq); !ok {
 		response.ToResponse(code.ErrorInvalidParams.WithDetails(validErrs.Errors()...))
 		return
-	}
-
-	// Filter and validate Version parameter
-	// 过滤并验证 Version 参数
-	if upgradeReq.Version != "latest" {
-		v := upgradeReq.Version
-		if !strings.HasPrefix(v, "v") {
-			v = "v" + v
-		}
-		if !semver.IsValid(v) {
-			h.App.Logger().Warn("apiRouter.AdminControl.Upgrade invalid version format", zap.String("version", upgradeReq.Version))
-			response.ToResponse(code.ErrorInvalidParams.WithDetails("invalid version format"))
-			return
-		}
 	}
 
 	checkInfo := h.App.CheckVersion("")
@@ -1281,7 +1312,12 @@ func (h *AdminControlHandler) Upgrade(c *gin.Context) {
 
 	if upgradeReq.Version == "latest" {
 		if !checkInfo.VersionIsNew {
-			response.ToResponse(code.Success.WithDetails("Current version is already up to date"))
+			if active := h.App.Upgrades.Snapshot(); active.Cancellable || active.Phase == "restarting" {
+				response.ToResponse(code.Failed.WithDetails("Upgrade is already in progress").WithData(active))
+				return
+			}
+			h.App.Upgrades.ClearTerminal()
+			response.ToResponse(code.Success.WithDetails("Current version is already up to date").WithData(app.UpgradeProgress{Phase: "current", Version: strings.TrimPrefix(app.Version, "v")}))
 			return
 		}
 		version = checkInfo.VersionNewName
@@ -1290,38 +1326,54 @@ func (h *AdminControlHandler) Upgrade(c *gin.Context) {
 	}
 
 	versionRaw := strings.TrimPrefix(version, "v")
+	if !semver.IsValid("v" + versionRaw) {
+		response.ToResponse(code.ErrorInvalidParams.WithDetails("invalid version format"))
+		return
+	}
+	h.App.RLockConfig()
+	cfg := h.App.Config()
 	pullSource := strings.ToLower(strings.TrimSpace(cfg.App.PullSource))
-	githubAvailable := checkInfo.GithubAvailable
 	tempPathCfg := cfg.App.TempPath
+	h.App.RUnlockConfig()
+	githubAvailable := checkInfo.GithubAvailable
 	if tempPathCfg == "" {
 		tempPathCfg = "storage/temp"
 	}
 
-	// Prepare temp directory synchronously so filesystem permission errors fail fast
-	// 同步准备临时目录，以便权限或路径错误立即反馈
-	tempDir := filepath.Join(tempPathCfg, "upgrade")
-	if err := os.MkdirAll(tempDir, 0755); err != nil {
-		response.ToResponse(code.Failed.WithDetails("Failed to create temp directory: " + err.Error()))
+	// Bind cancellation before the first response, independent of this HTTP connection.
+	// 在首次响应前绑定独立的取消上下文，HTTP 断连不应终止后台任务。
+	upgradeCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	job, ok := h.App.Upgrades.Start(versionRaw, cancel)
+	if !ok {
+		cancel()
+		response.ToResponse(code.Failed.WithDetails("Upgrade is already in progress").WithData(job))
 		return
 	}
-
-	if !h.upgrading.CompareAndSwap(false, true) {
-		response.ToResponse(code.Failed.WithDetails("Upgrade is already in progress"))
+	// Separate directories prevent an old worker from deleting a retry's downloads.
+	// 分离临时目录，防止旧任务清理时误删重试任务的文件。
+	tempDir := filepath.Join(tempPathCfg, "upgrade", job.ID)
+	if err := os.MkdirAll(tempDir, 0700); err != nil {
+		cancel()
+		h.App.Upgrades.Fail(job.ID, "Failed to create temp directory")
+		h.App.Logger().Error("Upgrade prepare temp directory failed", zap.Error(err))
+		response.ToResponse(code.Failed.WithDetails("Failed to create temp directory"))
 		return
 	}
 
 	// Send HTTP response and flush BEFORE starting background download/upgrade (#437),
 	// decoupling binary download from the 60s HTTP request ContextTimeout and ensuring
 	// the client receives confirmation before UpgradeSignal triggers graceful shutdown.
-	response.ToResponse(code.Success.WithDetails("Upgrade started in background, server will restart once download completes..."))
+	response.ToResponse(code.Success.WithDetails("Upgrade started in background, server will restart once download completes...").WithData(job))
 	c.Writer.Flush()
 
 	go func() {
-		defer h.upgrading.Store(false)
-
-		// Service-level context detached from HTTP request timeout, cancelled on server shutdown
-		upgradeCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 		defer cancel()
+		handedOff := false
+		defer func() {
+			if !handedOff {
+				_ = os.RemoveAll(tempDir)
+			}
+		}()
 
 		if shutdownCh := h.App.ShutdownCh(); shutdownCh != nil {
 			go func() {
@@ -1356,14 +1408,13 @@ func (h *AdminControlHandler) Upgrade(c *gin.Context) {
 
 		h.App.Logger().Info("Starting async upgrade download", zap.String("url", downloadURL), zap.String("version", versionRaw))
 
-		_ = os.RemoveAll(tempDir)
-		if err := os.MkdirAll(tempDir, 0755); err != nil {
-			h.App.Logger().Error("Upgrade prepare temp directory failed", zap.Error(err))
-			return
-		}
-
 		tarPath := filepath.Join(tempDir, fileName)
-		if err := h.downloadFile(upgradeCtx, downloadURL, tarPath); err != nil {
+		h.App.Upgrades.Download(job.ID, 0, 0)
+		if err := h.downloadFile(upgradeCtx, downloadURL, tarPath, job.ID); err != nil {
+			h.App.Upgrades.Fail(job.ID, "Upgrade download failed")
+			if errors.Is(err, context.Canceled) {
+				return
+			}
 			h.App.Logger().Error("Upgrade download failed",
 				zap.String("url", downloadURL),
 				zap.Error(err),
@@ -1377,13 +1428,25 @@ func (h *AdminControlHandler) Upgrade(c *gin.Context) {
 		}
 		extractedBinaryPath := filepath.Join(tempDir, binaryName)
 
-		if err := h.extractBinary(tarPath, tempDir, binaryName); err != nil {
+		h.App.Upgrades.Extract(job.ID)
+		if err := h.extractBinary(upgradeCtx, tarPath, tempDir, binaryName); err != nil {
+			h.App.Upgrades.Fail(job.ID, "Upgrade extraction failed")
+			if errors.Is(err, context.Canceled) {
+				return
+			}
 			h.App.Logger().Error("Upgrade extract failed", zap.Error(err))
 			return
 		}
 
 		// Trigger upgrade in App (HTTP response has already been sent and flushed)
-		h.App.TriggerUpgrade(extractedBinaryPath)
+		if upgradeCtx.Err() != nil {
+			h.App.Upgrades.Fail(job.ID, "Upgrade interrupted")
+			return
+		}
+		handedOff = h.App.Upgrades.Handoff(job.ID, extractedBinaryPath)
+		if handedOff && !h.App.TriggerUpgrade(extractedBinaryPath) {
+			h.App.Upgrades.ReplacementFailed(extractedBinaryPath)
+		}
 	}()
 }
 
@@ -1541,21 +1604,34 @@ func (h *AdminControlHandler) KickWSClient(c *gin.Context) {
 	response.ToResponse(code.Success.WithDetails("Client kicked successfully"))
 }
 
-func (h *AdminControlHandler) downloadFile(ctx context.Context, url string, dest string) error {
-	client := &http.Client{
-		Transport: &http.Transport{
-			TLSHandshakeTimeout:   30 * time.Second,
-			ResponseHeaderTimeout: 60 * time.Second,
-			IdleConnTimeout:       90 * time.Second,
-		},
-	}
+// upgradeReader also stops local extraction when cancellation wins the handoff race.
+// 取消任务后同时停止本地解压，避免继续消耗资源。
+type upgradeReader struct {
+	ctx    context.Context
+	src    io.Reader
+	report func(int64)
+	read   int64
+}
 
+func (r *upgradeReader) Read(b []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	n, err := r.src.Read(b)
+	if n > 0 && r.report != nil {
+		r.read += int64(n)
+		r.report(r.read)
+	}
+	return n, err
+}
+
+func (h *AdminControlHandler) downloadFile(ctx context.Context, url, dest, id string) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return fmt.Errorf("create request failed: %w", err)
 	}
 
-	resp, err := client.Do(req)
+	resp, err := h.upgradeClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("download request failed: %w", err)
 	}
@@ -1569,17 +1645,18 @@ func (h *AdminControlHandler) downloadFile(ctx context.Context, url string, dest
 	if err != nil {
 		return fmt.Errorf("create file failed: %w", err)
 	}
-	defer out.Close()
-
-	_, err = io.Copy(out, resp.Body)
+	report := func(n int64) { h.App.Upgrades.Download(id, n, resp.ContentLength) }
+	report(0)
+	_, err = io.Copy(out, &upgradeReader{ctx: ctx, src: resp.Body, report: report})
+	closeErr := out.Close()
 	if err != nil {
 		return fmt.Errorf("save file failed: %w", err)
 	}
 
-	return nil
+	return closeErr
 }
 
-func (h *AdminControlHandler) extractBinary(tarPath string, destDir string, binaryName string) error {
+func (h *AdminControlHandler) extractBinary(ctx context.Context, tarPath string, destDir string, binaryName string) error {
 	f, err := os.Open(tarPath)
 	if err != nil {
 		return err
@@ -1592,7 +1669,7 @@ func (h *AdminControlHandler) extractBinary(tarPath string, destDir string, bina
 	}
 	defer gzr.Close()
 
-	tr := tar.NewReader(gzr)
+	tr := tar.NewReader(&upgradeReader{ctx: ctx, src: gzr})
 
 	for {
 		header, err := tr.Next()
@@ -1606,9 +1683,9 @@ func (h *AdminControlHandler) extractBinary(tarPath string, destDir string, bina
 		// Check if it's the binary we're looking for
 		// Often files in tar.gz are in a subdirectory or have different names
 		// In alpha-release.yml: tar -czvf ... . (contents of build/platform dir)
-		if filepath.Base(header.Name) == binaryName {
+		if header.Typeflag == tar.TypeReg && header.Size > 0 && filepath.Base(header.Name) == binaryName {
 			target := filepath.Join(destDir, binaryName)
-			f, err := os.OpenFile(target, os.O_CREATE|os.O_RDWR, os.FileMode(header.Mode))
+			f, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0700)
 			if err != nil {
 				return err
 			}
@@ -1616,8 +1693,7 @@ func (h *AdminControlHandler) extractBinary(tarPath string, destDir string, bina
 				f.Close()
 				return err
 			}
-			f.Close()
-			return nil
+			return f.Close()
 		}
 	}
 

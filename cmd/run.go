@@ -278,6 +278,7 @@ func init() {
 					currentBinary, err := os.Executable()
 					if err != nil {
 						s.logger.Error("Failed to resolve current executable path, aborting upgrade", zap.Error(err))
+						s.GetApp().Upgrades.ReplacementFailed(newBinaryPath)
 						continue
 					}
 					isRestartOnly := newBinaryPath == currentBinary
@@ -288,6 +289,7 @@ func init() {
 						_ = os.Remove(oldBinary)
 						if err := util.MoveFile(currentBinary, oldBinary); err != nil {
 							s.logger.Error("Failed to backup current binary, keeping current service online", zap.Error(err))
+							s.GetApp().Upgrades.ReplacementFailed(newBinaryPath)
 							continue
 						}
 						if err := util.MoveFile(newBinaryPath, currentBinary); err != nil {
@@ -295,6 +297,7 @@ func init() {
 							if restoreErr := util.MoveFile(oldBinary, currentBinary); restoreErr != nil {
 								s.logger.Error("Failed to restore original binary backup", zap.Error(restoreErr))
 							}
+							s.GetApp().Upgrades.ReplacementFailed(newBinaryPath)
 							continue
 						}
 						if err := os.Chmod(currentBinary, 0755); err != nil {
