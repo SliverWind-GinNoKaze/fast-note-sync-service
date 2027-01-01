@@ -225,7 +225,9 @@ func (m *MigrationManager) Run(ctx context.Context) error {
 	}
 
 	// 2. 执行全库 AutoMigrate（等价于 ExposeAutoMigrate，复用同一个临时 Dao 以便统一释放连接）
-	if err := m.autoMigrateAll(d); err != nil {
+	var review []fieldReview
+	inspect := needsUpgrade && m.canReview() && !appliedVersions["review/"+runningVersion]
+	if err := m.autoMigrateAll(d, inspect, &review); err != nil {
 		return fmt.Errorf("autoMigrateAll: %w", err)
 	}
 
@@ -249,6 +251,8 @@ func (m *MigrationManager) Run(ctx context.Context) error {
 		}
 	}
 
+	m.recordReview(runningVersion, review)
+
 	if executed == 0 {
 		m.logger.Info("database is already up to date")
 	} else {
@@ -269,7 +273,7 @@ func (m *MigrationManager) Run(ctx context.Context) error {
 
 // autoMigrateAll performs AutoMigrate for the main User table and all user tenant databases
 // using the shared temporary Dao so all opened connections are properly closed on exit.
-func (m *MigrationManager) autoMigrateAll(d *dao.Dao) error {
+func (m *MigrationManager) autoMigrateAll(d *dao.Dao, inspect bool, review *[]fieldReview) error {
 	if err := d.AutoMigrate(0, "User"); err != nil {
 		return err
 	}
@@ -278,6 +282,9 @@ func (m *MigrationManager) autoMigrateAll(d *dao.Dao) error {
 		return err
 	}
 	for _, uid := range uids {
+		if inspect {
+			*review = append(*review, m.inspectTenant(d, uid)...)
+		}
 		if err := d.AutoMigrate(uid, ""); err != nil {
 			return err
 		}

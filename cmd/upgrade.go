@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"os"
 
 	internalApp "github.com/haierkeys/fast-note-sync-service/internal/app"
@@ -63,22 +64,30 @@ It is safe to run this command multiple times - already applied migrations will 
 
 		// Execute upgrade
 		// 执行升级
-		if err := upgrade.Execute(
+		manager := upgrade.NewMigrationManager(
 			db,
 			lg,
 			internalApp.Version,
 			&appConfig.Database,
 			&appConfig.UserDatabase,
-		); err != nil {
+		)
+		if err := manager.Run(context.Background()); err != nil {
 			bootstrapLogger.Error("Upgrade failed", zap.Error(err))
 			os.Exit(1)
 		}
 
+		if review, _ := cmd.Flags().GetBool("review-fields"); review {
+			if err := manager.ReviewFields(cmd.Context(), cmd.InOrStdin(), cmd.OutOrStdout()); err != nil {
+				bootstrapLogger.Error("可选整理未完成", zap.Error(err))
+				os.Exit(1)
+			}
+		}
 		bootstrapLogger.Info("Database upgrade completed successfully!")
 	},
 }
 
 func init() {
 	rootCmd.AddCommand(upgradeCmd)
+	upgradeCmd.Flags().Bool("review-fields", false, "停服后查看本次升级的可选整理项目，默认保留现状 (SQLite)")
 	upgradeCmd.Flags().StringP("config", "c", "", "config file path")
 }

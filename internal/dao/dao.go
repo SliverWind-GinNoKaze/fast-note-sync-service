@@ -1111,3 +1111,16 @@ func (d *Dao) ensureMysqlDatabase(c config.DatabaseConfig, dbName string) error 
 
 	return nil
 }
+
+// UpgradeResourceDB uses the same tenant routing as AutoMigrate without
+// migrating the table before the optional upgrade inspection.
+func (d *Dao) UpgradeResourceDB(uid int64, name string) *gorm.DB {
+	if uid <= 0 {
+		return nil
+	}
+	key := d.getModelDBKey(uid, name)
+	if key == "" {
+		return nil
+	}
+	return d.ResolveDB(key)
+}
