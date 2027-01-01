@@ -3,6 +3,8 @@ package websocket_router
 import (
 	"sync"
 	"testing"
+
+	"github.com/haierkeys/fast-note-sync-service/internal/dto"
 )
 
 // TestSyncBatchEntry_MarkBatchReceived_DedupsRetransmit verifies the P1 idempotency fix:
@@ -147,5 +149,20 @@ func TestSettingBatchScopeAndTypedPayload(t *testing.T) {
 	}
 	if collectBatch(entry, key, 0, []string{"again"}, []int(nil), nil) != nil {
 		t.Fatal("duplicate completion")
+	}
+}
+
+func BenchmarkSyncBatchCollection(b *testing.B) {
+	const total = 20
+	items := make([]dto.NoteSyncCheckRequest, 200)
+	b.ReportAllocs()
+	for b.Loop() {
+		for i := 0; i < total; i++ {
+			e, _ := scopedSyncBatch(1122, "bench", "note", total, syncBatchScope{vault: "v"})
+			batch := collectBatch[dto.NoteSyncCheckRequest, dto.NoteSyncDelNote](e, syncBatchKey(1122, "bench", "note"), i, items, nil, nil)
+			if i == total-1 && (batch == nil || len(batch.items) != len(items)*total) {
+				b.Fatal("lost batch items")
+			}
+		}
 	}
 }

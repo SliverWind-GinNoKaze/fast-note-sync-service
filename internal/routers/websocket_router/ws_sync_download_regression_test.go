@@ -109,6 +109,16 @@ func TestDownloadSync_StoreBeforeEnd_And_MissingEntryTerminalPage(t *testing.T) 
 	require.True(t, ok, "download cache entry MUST be stored before NoteSyncEnd is sent")
 	require.NotNil(t, entry.ConnDone, "entry MUST bind connection ConnDone channel")
 
+	// The same user and context can never consume a different vault's page.
+	other, err := json.Marshal(dto.SyncPageAckRequest{Context: syncCtx, Vault: "v2", PageIndex: -1})
+	require.NoError(t, err)
+	noteHandler.NoteSyncPageAck(c, &pkgapp.WebSocketMessage{Type: NoteSyncPageAck, Data: other})
+	reset := h.Capture.nextFrame(t, 2*time.Second)
+	require.Equal(t, NoteSyncEnd, reset.Action)
+	require.Equal(t, "v2", reset.Res.Vault)
+	require.Equal(t, float64(0), reset.Res.Data.(map[string]any)["lastTime"])
+	require.False(t, entry.isCompleted())
+
 	// Pull page 0 (which is also isLast)
 	ackPayload, _ := json.Marshal(dto.SyncPageAckRequest{Context: syncCtx, Vault: "v1", PageIndex: -1})
 	noteHandler.NoteSyncPageAck(c, &pkgapp.WebSocketMessage{Type: NoteSyncPageAck, Data: ackPayload})

@@ -582,27 +582,7 @@ func (h *SettingWSHandler) doSettingSync(c *pkgapp.WebsocketClient, params *dto.
 // SettingSyncPageAck handles WebSocket messages for client page ACK
 // SettingSyncPageAck 处理客户端发来的分页下载 ACK 消息
 func (h *SettingWSHandler) SettingSyncPageAck(c *pkgapp.WebsocketClient, msg *pkgapp.WebSocketMessage) {
-	params := &dto.SyncPageAckRequest{}
-	valid, errs := c.BindAndValidWithAction(msg.Type, msg.Data, params)
-	if !valid {
-		h.respondErrorWithData(c, code.ErrorInvalidParams.WithDetails(errs.ErrorsToString()), errs, errs.MapsToString(), "websocket_router.setting.SettingSyncPageAck.BindAndValid", msg)
-		return
-	}
-
-	entry, ok := syncDownloadGet(c.User.UID, params.Context, "setting")
-	if !ok {
-		h.App.Logger().Warn("SettingSyncPageAck: sync download entry not found, sending empty SettingSyncEnd",
-			zap.String(logger.FieldTraceID, c.TraceID),
-			zap.String("context", params.Context),
-			zap.String("vault", params.Vault),
-			zap.Int("pageIndex", params.PageIndex))
-		// Reply with an all-zero SettingSyncEnd carrying vault and context so clients reset pagination
-		// without falsely advancing lastSyncTime or skipping missing pages (PR #492).
-		c.ToResponse(code.Success.WithData(dto.SettingSyncEndMessage{LastTime: 0}).WithVault(params.Vault).WithContext(params.Context), SettingSyncEnd)
-		return
-	}
-
-	handlePageAck(c, entry, params.PageIndex, "setting", h.App.Logger(), c.TraceID)
+	h.receiveSyncPageAck(c, msg, "setting", SettingSyncEnd, dto.SettingSyncEndMessage{})
 }
 
 // SettingClear handles clear all settings messages

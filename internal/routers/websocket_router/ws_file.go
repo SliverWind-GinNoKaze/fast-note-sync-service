@@ -1260,27 +1260,7 @@ func (h *FileWSHandler) doFileSync(c *pkgapp.WebsocketClient, params *dto.FileSy
 // FileSyncPageAck handles WebSocket messages for client page ACK
 // FileSyncPageAck 处理客户端发来的分页下载 ACK 消息
 func (h *FileWSHandler) FileSyncPageAck(c *pkgapp.WebsocketClient, msg *pkgapp.WebSocketMessage) {
-	params := &dto.SyncPageAckRequest{}
-	valid, errs := c.BindAndValidWithAction(msg.Type, msg.Data, params)
-	if !valid {
-		h.respondErrorWithData(c, code.ErrorInvalidParams.WithDetails(errs.ErrorsToString()), errs, errs.MapsToString(), "websocket_router.file.FileSyncPageAck.BindAndValid", msg)
-		return
-	}
-
-	entry, ok := syncDownloadGet(c.User.UID, params.Context, "file")
-	if !ok {
-		h.App.Logger().Warn("FileSyncPageAck: sync download entry not found, sending empty FileSyncEnd",
-			zap.String(logger.FieldTraceID, c.TraceID),
-			zap.String("context", params.Context),
-			zap.String("vault", params.Vault),
-			zap.Int("pageIndex", params.PageIndex))
-		// Reply with an all-zero FileSyncEnd carrying vault and context so clients reset pagination
-		// without falsely advancing lastSyncTime or skipping missing pages (PR #492).
-		c.ToResponse(code.Success.WithData(dto.FileSyncEndMessage{LastTime: 0}).WithVault(params.Vault).WithContext(params.Context), FileSyncEnd)
-		return
-	}
-
-	handlePageAck(c, entry, params.PageIndex, "file", h.App.Logger(), c.TraceID)
+	h.receiveSyncPageAck(c, msg, "file", FileSyncEnd, dto.FileSyncEndMessage{})
 }
 
 // cleanupSession cleans up discarded upload sessions due to completion or timeout.

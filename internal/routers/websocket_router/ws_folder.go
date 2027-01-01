@@ -310,27 +310,7 @@ func (h *FolderWSHandler) doFolderSync(c *pkgapp.WebsocketClient, params *dto.Fo
 // FolderSyncPageAck handles WebSocket messages for client page ACK
 // FolderSyncPageAck 处理客户端发来的分页下载 ACK 消息
 func (h *FolderWSHandler) FolderSyncPageAck(c *pkgapp.WebsocketClient, msg *pkgapp.WebSocketMessage) {
-	params := &dto.SyncPageAckRequest{}
-	valid, errs := c.BindAndValidWithAction(msg.Type, msg.Data, params)
-	if !valid {
-		h.respondErrorWithData(c, code.ErrorInvalidParams.WithDetails(errs.ErrorsToString()), errs, errs.MapsToString(), "websocket_router.folder.FolderSyncPageAck.BindAndValid", msg)
-		return
-	}
-
-	entry, ok := syncDownloadGet(c.User.UID, params.Context, "folder")
-	if !ok {
-		h.App.Logger().Warn("FolderSyncPageAck: sync download entry not found, sending empty FolderSyncEnd",
-			zap.String(logpkg.FieldTraceID, c.TraceID),
-			zap.String("context", params.Context),
-			zap.String("vault", params.Vault),
-			zap.Int("pageIndex", params.PageIndex))
-		// Reply with an all-zero FolderSyncEnd carrying vault and context so clients reset pagination
-		// without falsely advancing lastSyncTime or skipping missing pages (PR #492).
-		c.ToResponse(code.Success.WithData(dto.FolderSyncEndMessage{LastTime: 0}).WithVault(params.Vault).WithContext(params.Context), FolderSyncEnd)
-		return
-	}
-
-	handlePageAck(c, entry, params.PageIndex, "folder", h.App.Logger(), c.TraceID)
+	h.receiveSyncPageAck(c, msg, "folder", FolderSyncEnd, dto.FolderSyncEndMessage{})
 }
 
 // FolderModify handles folder modification/creation

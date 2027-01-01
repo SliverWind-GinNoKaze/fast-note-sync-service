@@ -38,6 +38,26 @@ func (h *WSHandler) prepareSyncPages(c *pkgapp.WebsocketClient, kind, msgCtx, va
 	})
 }
 
+// A lost cache entry cannot advance the client's checkpoint. The zero
+// SyncEnd uses the resource's wire type for both JSON and Protobuf.
+func (h *WSHandler) receiveSyncPageAck(c *pkgapp.WebsocketClient, msg *pkgapp.WebSocketMessage, kind, endAction string, emptyEnd any) {
+	params := &dto.SyncPageAckRequest{}
+	if valid, errs := c.BindAndValidWithAction(msg.Type, msg.Data, params); !valid {
+		h.respondErrorWithData(c, code.ErrorInvalidParams.WithDetails(errs.ErrorsToString()), errs, errs.MapsToString(),
+			"websocket_router."+kind+"."+msg.Type+".BindAndValid", msg)
+		return
+	}
+	entry, ok := syncDownloadGet(c.User.UID, params.Context, kind)
+	if !ok || entry.Vault != params.Vault {
+		h.App.Logger().Warn("no matching sync page cache, sending empty "+endAction,
+			zap.String(logger.FieldTraceID, c.TraceID), zap.String("context", params.Context),
+			zap.String("vault", params.Vault), zap.Int("pageIndex", params.PageIndex))
+		c.ToResponse(code.Success.WithData(emptyEnd).WithVault(params.Vault).WithContext(params.Context), endAction)
+		return
+	}
+	handlePageAck(c, entry, params.PageIndex, kind, h.App.Logger(), c.TraceID)
+}
+
 // syncDownloadEntry 单个类型的分页下载缓存条目
 // key 格式："{uid}_{context}_{type}"，例如 "1_uuid-xxx_note"、"1_uuid-xxx_file"
 type syncDownloadEntry struct {

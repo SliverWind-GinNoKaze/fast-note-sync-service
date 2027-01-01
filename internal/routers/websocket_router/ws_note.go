@@ -1245,30 +1245,7 @@ func (h *NoteWSHandler) doNoteSync(c *pkgapp.WebsocketClient, params *dto.NoteSy
 // NoteSyncPageAck handles WebSocket messages for client page ACK
 // NoteSyncPageAck 处理客户端发来的分页下载 ACK 消息
 func (h *NoteWSHandler) NoteSyncPageAck(c *pkgapp.WebsocketClient, msg *pkgapp.WebSocketMessage) {
-	params := &dto.SyncPageAckRequest{}
-	valid, errs := c.BindAndValidWithAction(msg.Type, msg.Data, params)
-	if !valid {
-		h.respondErrorWithData(c, code.ErrorInvalidParams.WithDetails(errs.ErrorsToString()), errs, errs.MapsToString(), "websocket_router.note.NoteSyncPageAck.BindAndValid", msg)
-		return
-	}
-
-	entry, ok := syncDownloadGet(c.User.UID, params.Context, "note")
-	if !ok {
-		h.App.Logger().Warn("NoteSyncPageAck: sync download entry not found, sending empty NoteSyncEnd",
-			zap.String(logger.FieldTraceID, c.TraceID),
-			zap.String("context", params.Context),
-			zap.String("vault", params.Vault),
-			zap.Int("pageIndex", params.PageIndex))
-		// When the in-memory pagination cache has expired (e.g., server restart or 24h eviction),
-		// reply with an all-zero NoteSyncEnd carrying vault and context so clients reset pagination
-		// without falsely advancing lastSyncTime or skipping missing pages (PR #492).
-		// 内存态分页缓存失效（服务重启/超时驱逐）时，回一条携带 vault/context 的全 0 NoteSyncEnd，
-		// 避免客户端误判末页推进 lastTime 漏页或陷入 15s 重发死循环。
-		c.ToResponse(code.Success.WithData(dto.NoteSyncEndMessage{LastTime: 0}).WithVault(params.Vault).WithContext(params.Context), NoteSyncEnd)
-		return
-	}
-
-	handlePageAck(c, entry, params.PageIndex, "note", h.App.Logger(), c.TraceID)
+	h.receiveSyncPageAck(c, msg, "note", NoteSyncEnd, dto.NoteSyncEndMessage{})
 }
 
 // UserInfo verifies and retrieves user info

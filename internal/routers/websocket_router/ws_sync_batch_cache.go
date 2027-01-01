@@ -2,6 +2,7 @@ package websocket_router
 
 import (
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -59,7 +60,7 @@ func beginSyncBatch(c *pkgapp.WebsocketClient, msgCtx, kind string, scope syncBa
 // 这样不同用户之间、以及 NoteSync / FileSync / SettingSync / FolderSync 即使共用同一 context 也不会互相污染
 // Single-type batch cache entry. Key format: "{uid}_{context}_{type}" for UID and cross-type isolation.
 type syncBatchEntry struct {
-	payload any            // *syncBatch[T,D], fixed by the resource kind in the cache key
+	payload any            // *syncBatch[[]T,[]D], fixed by the resource kind in the cache key
 	scope   syncBatchScope // Fixed at LoadOrStore, including when batches arrive out of order.
 	mu      sync.Mutex     // 保护并发 append 与完成态切换（Guards concurrent appends & completion state）
 
@@ -93,29 +94,41 @@ type syncBatch[T, D any] struct {
 	deleted, missing []D
 }
 
-// Only the completing goroutine takes ownership. No boxed items or copies
-// of the final slices. The resource kind uniquely selects T and D.
+// Each decoded request owns its slices. Keep their headers until the final
+// batch, then copy each row once in arrival order outside the entry lock.
 func collectBatch[T, D any](e *syncBatchEntry, key string, index int, items []T, deleted, missing []D) *syncBatch[T, D] {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	if e.completed || e.markBatchReceived(index) {
+		e.mu.Unlock()
 		return nil
 	}
 	if e.payload == nil {
-		e.payload = &syncBatch[T, D]{}
+		e.payload = &syncBatch[[]T, []D]{}
 	}
-	batch := e.payload.(*syncBatch[T, D])
-	batch.items = append(batch.items, items...)
-	batch.deleted = append(batch.deleted, deleted...)
-	batch.missing = append(batch.missing, missing...)
+	parts := e.payload.(*syncBatch[[]T, []D])
+	if len(items) > 0 {
+		parts.items = append(parts.items, items)
+	}
+	if len(deleted) > 0 {
+		parts.deleted = append(parts.deleted, deleted)
+	}
+	if len(missing) > 0 {
+		parts.missing = append(parts.missing, missing)
+	}
 	e.UpdatedAt = time.Now()
 	if len(e.ReceivedIndexes) < e.TotalBatches {
+		e.mu.Unlock()
 		return nil
 	}
 	e.completed = true
 	e.payload = nil
 	syncBatchCacheMap.CompareAndDelete(key, e)
-	return batch
+	e.mu.Unlock()
+	return &syncBatch[T, D]{
+		items:   slices.Concat(parts.items...),
+		deleted: slices.Concat(parts.deleted...),
+		missing: slices.Concat(parts.missing...),
+	}
 }
 
 func receiveSyncBatch[T, D any](h *WSHandler, c *pkgapp.WebsocketClient, msgCtx, kind string, ack WebSocketSendAction,
@@ -176,6 +189,9 @@ func syncBatchKey(uid int64, context, typeName string) string {
 
 func scopedSyncBatch(uid int64, context, typeName string, totalBatches int, scope syncBatchScope) (entry *syncBatchEntry, created bool) {
 	key := syncBatchKey(uid, context, typeName)
+	if existing, ok := syncBatchCacheMap.Load(key); ok {
+		return existing.(*syncBatchEntry), false
+	}
 	val, loaded := syncBatchCacheMap.LoadOrStore(key, &syncBatchEntry{
 		scope: scope,
 
