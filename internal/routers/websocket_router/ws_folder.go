@@ -34,69 +34,11 @@ func (h *FolderWSHandler) FolderSync(c *pkgapp.WebsocketClient, msg *pkgapp.WebS
 		return
 	}
 
-	// 分批协议：totalBatches > 1 时归集到缓存，集齐后统一执行差量同步
-	// Batch protocol: accumulate into cache when totalBatches > 1, then run diff sync when all collected
-	entry, created, ok := beginSyncBatch(c, params.Context, "folder",
-		syncBatchScope{vault: params.Vault, direction: params.Direction, lastTime: params.LastTime}, params.BatchIndex, params.TotalBatches)
-	if !ok {
+	if !receiveSyncBatch(h.WSHandler, c, params.Context, "folder", FolderSyncBatchAck,
+		syncBatchScope{vault: params.Vault, lastTime: params.LastTime, direction: params.Direction}, params.BatchIndex, params.TotalBatches,
+		&params.Folders, &params.DelFolders, &params.MissingFolders) {
 		return
 	}
-	if entry != nil {
-		uid := c.User.UID
-		if created {
-			h.App.Logger().Debug("websocket_router.folder.FolderSync: created new batch cache entry",
-				zap.String(logpkg.FieldTraceID, c.TraceID),
-				zap.String("context", params.Context),
-				zap.Int("batchIndex", params.BatchIndex),
-				zap.Int("totalBatches", params.TotalBatches))
-		}
-
-		items := make([]interface{}, len(params.Folders))
-		for i, f := range params.Folders {
-			items[i] = f
-		}
-		delItems := make([]interface{}, len(params.DelFolders))
-		for i, df := range params.DelFolders {
-			delItems[i] = df
-		}
-		missingItems := make([]interface{}, len(params.MissingFolders))
-		for i, mf := range params.MissingFolders {
-			missingItems[i] = mf
-		}
-
-		ready, rawItems, rawDelItems, rawMissingItems := entry.collectBatch(
-			uid, params.Context, "folder", params.BatchIndex, items, delItems, missingItems,
-		)
-
-		// 无条件先回 BatchAck（含集齐的最后一批）
-		c.ToResponse(code.Success.WithData(map[string]interface{}{
-			"context":    params.Context,
-			"batchIndex": params.BatchIndex,
-		}).WithVault(params.Vault).WithContext(params.Context), FolderSyncBatchAck)
-
-		if !ready {
-			return
-		}
-
-		allFolders := make([]dto.FolderSyncCheckRequest, 0, len(rawItems))
-		for _, item := range rawItems {
-			allFolders = append(allFolders, item.(dto.FolderSyncCheckRequest))
-		}
-		params.Folders = allFolders
-
-		allDelFolders := make([]dto.FolderSyncDelFolder, 0, len(rawDelItems))
-		for _, item := range rawDelItems {
-			allDelFolders = append(allDelFolders, item.(dto.FolderSyncDelFolder))
-		}
-		params.DelFolders = allDelFolders
-
-		allMissingFolders := make([]dto.FolderSyncDelFolder, 0, len(rawMissingItems))
-		for _, item := range rawMissingItems {
-			allMissingFolders = append(allMissingFolders, item.(dto.FolderSyncDelFolder))
-		}
-		params.MissingFolders = allMissingFolders
-	}
-
 	h.doFolderSync(c, params)
 }
 
@@ -355,28 +297,7 @@ func (h *FolderWSHandler) doFolderSync(c *pkgapp.WebsocketClient, params *dto.Fo
 		}
 	}
 
-	// Store paginated download entry BEFORE sending FolderSyncEnd to eliminate TOCTOU race (#498)
-	if len(messageQueue) > 0 {
-		pageSize := h.App.Config().App.SyncDownChunkNum
-		if pageSize <= 0 {
-			pageSize = 50 // 默认值防呆
-		}
-		window := 0
-		if c.ProtoVersion >= 2 {
-			window = h.App.Config().App.PipelineWindowDownClamped()
-		}
-		entry := &syncDownloadEntry{
-			UID:          uid,
-			Context:      params.Context,
-			TypeName:     "folder",
-			Vault:        params.Vault,
-			MessageQueue: messageQueue,
-			PageSize:     pageSize,
-			Window:       window,
-			ConnDone:     connDoneChan(c),
-		}
-		syncDownloadStore(uid, params.Context, "folder", entry)
-	}
+	h.prepareSyncPages(c, "folder", params.Context, params.Vault, messageQueue, nil)
 
 	// Send FolderSyncEnd message
 	c.ToResponse(code.Success.WithData(dto.FolderSyncEndMessage{

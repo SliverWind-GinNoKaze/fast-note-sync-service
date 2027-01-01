@@ -16,6 +16,28 @@ import (
 	"go.uber.org/zap"
 )
 
+// Publish all page state before SyncEnd. An immediate PageAck(-1) can
+// otherwise race the download cache registration (#498).
+func (h *WSHandler) prepareSyncPages(c *pkgapp.WebsocketClient, kind, msgCtx, vault string, queue []dto.WSQueuedMessage,
+	fill func(context.Context, int64) (string, error)) {
+	if len(queue) == 0 {
+		return
+	}
+	cfg := h.App.Config().App
+	size := cfg.SyncDownChunkNum
+	if size <= 0 {
+		size = 50
+	}
+	window := 0
+	if c.ProtoVersion >= 2 {
+		window = cfg.PipelineWindowDownClamped()
+	}
+	syncDownloadStore(c.User.UID, msgCtx, kind, &syncDownloadEntry{
+		UID: c.User.UID, Context: msgCtx, TypeName: kind, Vault: vault, MessageQueue: queue,
+		PageSize: size, Window: window, ConnDone: connDoneChan(c), FillContent: fill,
+	})
+}
+
 // syncDownloadEntry 单个类型的分页下载缓存条目
 // key 格式："{uid}_{context}_{type}"，例如 "1_uuid-xxx_note"、"1_uuid-xxx_file"
 type syncDownloadEntry struct {

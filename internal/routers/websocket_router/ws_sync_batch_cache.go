@@ -7,6 +7,8 @@ import (
 
 	pkgapp "github.com/haierkeys/fast-note-sync-service/pkg/app"
 	"github.com/haierkeys/fast-note-sync-service/pkg/code"
+	"github.com/haierkeys/fast-note-sync-service/pkg/logger"
+	"go.uber.org/zap"
 )
 
 const (
@@ -17,6 +19,7 @@ const (
 type syncBatchScope struct {
 	vault, direction string
 	lastTime         int64
+	cover            bool
 }
 
 // A batch arriving out of order must not turn a pull into a write.
@@ -56,16 +59,13 @@ func beginSyncBatch(c *pkgapp.WebsocketClient, msgCtx, kind string, scope syncBa
 // 这样不同用户之间、以及 NoteSync / FileSync / SettingSync / FolderSync 即使共用同一 context 也不会互相污染
 // Single-type batch cache entry. Key format: "{uid}_{context}_{type}" for UID and cross-type isolation.
 type syncBatchEntry struct {
-	scope           syncBatchScope   // Fixed at LoadOrStore, including when batches arrive out of order.
-	mu              sync.Mutex       // 保护并发 append 与完成态切换（Guards concurrent appends & completion state）
-	Items           []interface{}    // 累积的分批数据（Accumulated batch items）
-	ReceivedCount   int              // 已收到批次数（Received batch count）
+	payload any            // *syncBatch[T,D], fixed by the resource kind in the cache key
+	scope   syncBatchScope // Fixed at LoadOrStore, including when batches arrive out of order.
+	mu      sync.Mutex     // 保护并发 append 与完成态切换（Guards concurrent appends & completion state）
+
 	TotalBatches    int              // 期望总批次数（Expected total batches）
 	ReceivedIndexes map[int]struct{} // 已收到的 BatchIndex 集合，用于去重重复上传（Received BatchIndex set, dedups retransmitted batches）
 	completed       bool             // 标记是否已集齐并移交 do*Sync，防止并发重复触发
-
-	DelItems     []interface{} // 删除列表（Delete list）
-	MissingItems []interface{} // 缺失列表（Missing list）
 
 	UpdatedAt time.Time // 最近一次更新时间，用于 TTL 清理（Last update time for TTL cleanup; guarded by mu）
 }
@@ -88,43 +88,56 @@ func (e *syncBatchEntry) markBatchReceived(batchIndex int) (isDuplicate bool) {
 	return false
 }
 
-// collectBatch atomically deduplicates batchIndex, appends batch items, checks whether all
-// batches have arrived, marks completed=true, deletes the entry from syncBatchCacheMap, and
-// returns copied slices ONLY to the single goroutine that completes collection.
-// This eliminates duplicate do*Sync invocations and slice read/write data races under ParallelEnabled.
-func (e *syncBatchEntry) collectBatch(
-	uid int64, ctxKey, typeName string, batchIndex int,
-	items, delItems, missingItems []interface{},
-) (ready bool, allItems, allDelItems, allMissingItems []interface{}) {
+type syncBatch[T, D any] struct {
+	items            []T
+	deleted, missing []D
+}
+
+// Only the completing goroutine takes ownership. No boxed items or copies
+// of the final slices. The resource kind uniquely selects T and D.
+func collectBatch[T, D any](e *syncBatchEntry, key string, index int, items []T, deleted, missing []D) *syncBatch[T, D] {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-
-	if e.completed {
-		return false, nil, nil, nil
+	if e.completed || e.markBatchReceived(index) {
+		return nil
 	}
-
-	if !e.markBatchReceived(batchIndex) {
-		e.Items = append(e.Items, items...)
-		e.DelItems = append(e.DelItems, delItems...)
-		e.MissingItems = append(e.MissingItems, missingItems...)
-		e.ReceivedCount++
-		e.UpdatedAt = time.Now()
+	if e.payload == nil {
+		e.payload = &syncBatch[T, D]{}
 	}
-
-	if e.ReceivedCount < e.TotalBatches {
-		return false, nil, nil, nil
+	batch := e.payload.(*syncBatch[T, D])
+	batch.items = append(batch.items, items...)
+	batch.deleted = append(batch.deleted, deleted...)
+	batch.missing = append(batch.missing, missing...)
+	e.UpdatedAt = time.Now()
+	if len(e.ReceivedIndexes) < e.TotalBatches {
+		return nil
 	}
-
 	e.completed = true
-	syncBatchDelete(uid, ctxKey, typeName)
+	e.payload = nil
+	syncBatchCacheMap.CompareAndDelete(key, e)
+	return batch
+}
 
-	allItems = make([]interface{}, len(e.Items))
-	copy(allItems, e.Items)
-	allDelItems = make([]interface{}, len(e.DelItems))
-	copy(allDelItems, e.DelItems)
-	allMissingItems = make([]interface{}, len(e.MissingItems))
-	copy(allMissingItems, e.MissingItems)
-	return true, allItems, allDelItems, allMissingItems
+func receiveSyncBatch[T, D any](h *WSHandler, c *pkgapp.WebsocketClient, msgCtx, kind string, ack WebSocketSendAction,
+	scope syncBatchScope, index, total int, items *[]T, deleted, missing *[]D) bool {
+	entry, created, ok := beginSyncBatch(c, msgCtx, kind, scope, index, total)
+	if !ok || entry == nil {
+		return ok
+	}
+	if created {
+		h.App.Logger().Debug("created new sync batch cache entry",
+			zap.String(logger.FieldTraceID, c.TraceID), zap.String("kind", kind), zap.String("context", msgCtx),
+			zap.Int("batchIndex", index), zap.Int("totalBatches", total))
+	}
+	batch := collectBatch(entry, syncBatchKey(c.User.UID, msgCtx, kind), index, *items, *deleted, *missing)
+	// The sliding window needs an ACK even for duplicates and the final batch.
+	c.ToResponse(code.Success.WithData(map[string]any{"context": msgCtx, "batchIndex": index}).
+		WithVault(scope.vault).WithContext(msgCtx), ack)
+	if batch == nil {
+		return false
+	}
+	*items, *deleted, *missing = batch.items, batch.deleted, batch.missing
+	return true
 }
 
 // syncBatchCacheMap 全局分批缓存 Map（Global batch cache map）
@@ -148,11 +161,10 @@ func cleanupExpiredBatchEntries(now time.Time) {
 	syncBatchCacheMap.Range(func(k, v interface{}) bool {
 		entry := v.(*syncBatchEntry)
 		entry.mu.Lock()
-		expired := now.Sub(entry.UpdatedAt) > syncBatchCacheTTL
-		entry.mu.Unlock()
-		if expired {
-			syncBatchCacheMap.Delete(k)
+		if now.Sub(entry.UpdatedAt) > syncBatchCacheTTL {
+			syncBatchCacheMap.CompareAndDelete(k, entry)
 		}
+		entry.mu.Unlock()
 		return true
 	})
 }
@@ -162,27 +174,14 @@ func syncBatchKey(uid int64, context, typeName string) string {
 	return fmt.Sprintf("%d_%s_%s", uid, context, typeName)
 }
 
-// syncBatchGetOrCreate 获取或创建指定 uid+context+type 的缓存条目，created 表示本次调用是否新建了条目。
-func syncBatchGetOrCreate(uid int64, context, typeName string, totalBatches int) (entry *syncBatchEntry, created bool) {
-	return scopedSyncBatch(uid, context, typeName, totalBatches, syncBatchScope{})
-}
-
 func scopedSyncBatch(uid int64, context, typeName string, totalBatches int, scope syncBatchScope) (entry *syncBatchEntry, created bool) {
 	key := syncBatchKey(uid, context, typeName)
 	val, loaded := syncBatchCacheMap.LoadOrStore(key, &syncBatchEntry{
-		scope:           scope,
-		Items:           make([]interface{}, 0),
-		DelItems:        make([]interface{}, 0),
-		MissingItems:    make([]interface{}, 0),
+		scope: scope,
+
 		TotalBatches:    totalBatches,
 		ReceivedIndexes: make(map[int]struct{}),
 		UpdatedAt:       time.Now(),
 	})
 	return val.(*syncBatchEntry), !loaded
-}
-
-// syncBatchDelete 清理指定 uid+context+type 的缓存条目
-// Delete the batch cache entry for the given uid + context + type
-func syncBatchDelete(uid int64, context, typeName string) {
-	syncBatchCacheMap.Delete(syncBatchKey(uid, context, typeName))
 }

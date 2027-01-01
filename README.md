@@ -187,6 +187,14 @@ Management commands once installed via script: `fns [install|uninstall|start|sto
 3. **Configure Client**: Log in to the admin panel and click **"Copy API Config"**.
 4. **Connect to Obsidian**: Open the Obsidian plugin Setup Wizard or settings page and paste the configuration you just copied.
 
+## Optional SQLite review after an upgrade
+
+**Keep the current settings if you may need to downgrade.** Normal migrations still run. No client can approve cleanup for the server. SQLite with default table names and automatic migration enabled records eligible differences on upgrade.
+
+After stopping the service, run `fast-note-sync-service upgrade --review-fields` from the original working directory with the same configuration. Review the affected accounts. Enter keeps the existing data and only `YES` followed by Enter approves changes. This choice is specific to the current release.
+
+The review can populate missing path hashes and remove unused, nullable columns only when every value is NULL. Each affected database has its own backup and transaction. Allow enough disk space and protect the private copies under `config/backup-*`. These copies cover only the reviewed databases after normal migrations. Keep a separate full pre-upgrade backup. Restoring an older copy loses later writes. Stop the service and preserve the current database and its logs first. Never mix a restored database with newer WAL or SHM files.
+
 ## ⚙️ Configuration & Reverse Proxy
 
 - The default configuration file is `config.yaml` (searched automatically in the working directory or `config/`). View the complete example: [config/config.yaml](config/config.yaml)

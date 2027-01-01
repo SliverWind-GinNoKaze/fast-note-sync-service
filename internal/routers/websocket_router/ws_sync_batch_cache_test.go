@@ -103,3 +103,49 @@ func TestSyncBatchGetOrCreate_CreatedFlag_S3Regression(t *testing.T) {
 		t.Fatal("call after delete (simulating a late retransmit after doSync collected): expected created=true (orphan rebuild)")
 	}
 }
+
+// syncBatchGetOrCreate 获取或创建指定 uid+context+type 的缓存条目，created 表示本次调用是否新建了条目。
+func syncBatchGetOrCreate(uid int64, context, typeName string, totalBatches int) (entry *syncBatchEntry, created bool) {
+	return scopedSyncBatch(uid, context, typeName, totalBatches, syncBatchScope{})
+}
+
+// syncBatchDelete 清理指定 uid+context+type 的缓存条目
+// Delete the batch cache entry for the given uid + context + type
+func syncBatchDelete(uid int64, context, typeName string) {
+	syncBatchCacheMap.Delete(syncBatchKey(uid, context, typeName))
+}
+
+func TestSettingBatchScopeAndTypedPayload(t *testing.T) {
+	h := newTestWSHarness(t, 709, "p:ws c:* f:*", "", false, 2)
+	const ctx = "setting-round"
+	key := syncBatchKey(709, ctx, "setting")
+	defer syncBatchDelete(709, ctx, "setting")
+	scope := syncBatchScope{vault: "v", lastTime: 3, cover: true}
+	entry, created, ok := beginSyncBatch(h.ServerConn, ctx, "setting", scope, 1, 2)
+	if !created || !ok {
+		t.Fatal("initial batch rejected")
+	}
+	for _, bad := range []syncBatchScope{{vault: "v", lastTime: 3}, {vault: "v", lastTime: 4, cover: true}, {vault: "other", lastTime: 3, cover: true}} {
+		if _, _, ok := beginSyncBatch(h.ServerConn, ctx, "setting", bad, 0, 2); ok {
+			t.Fatal("mixed settings accepted")
+		}
+	}
+	for _, invalid := range [][2]int{{-1, 2}, {2, 2}, {0, 3}} {
+		if _, _, ok := beginSyncBatch(h.ServerConn, ctx, "setting", scope, invalid[0], invalid[1]); ok {
+			t.Fatal("invalid index or total accepted")
+		}
+	}
+	for _, item := range []string{"a", "duplicate"} {
+		if collectBatch(entry, key, 1, []string{item}, []int{2}, []int{3}) != nil {
+			t.Fatal("premature handoff")
+		}
+	}
+	b := collectBatch(entry, key, 0, []string{"b"}, []int{4}, []int{5})
+	if b == nil || len(b.items) != 2 || b.items[0] != "a" || b.items[1] != "b" ||
+		len(b.deleted) != 2 || b.deleted[0] != 2 || b.deleted[1] != 4 || len(b.missing) != 2 || b.missing[0] != 3 || b.missing[1] != 5 {
+		t.Fatalf("incorrect batch: %+v", b)
+	}
+	if collectBatch(entry, key, 0, []string{"again"}, []int(nil), nil) != nil {
+		t.Fatal("duplicate completion")
+	}
+}

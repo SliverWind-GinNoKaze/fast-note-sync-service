@@ -838,72 +838,11 @@ func (h *NoteWSHandler) NoteSync(c *pkgapp.WebsocketClient, msg *pkgapp.WebSocke
 		return
 	}
 
-	// 分批协议快速路径：totalBatches <= 1 时直接执行，无需缓存归集
-	// Fast path: totalBatches <= 1 means single batch, skip cache accumulation
-	entry, created, ok := beginSyncBatch(c, params.Context, "note",
-		syncBatchScope{vault: params.Vault, direction: params.Direction, lastTime: params.LastTime}, params.BatchIndex, params.TotalBatches)
-	if !ok {
+	if !receiveSyncBatch(h.WSHandler, c, params.Context, "note", NoteSyncBatchAck,
+		syncBatchScope{vault: params.Vault, lastTime: params.LastTime, direction: params.Direction}, params.BatchIndex, params.TotalBatches,
+		&params.Notes, &params.DelNotes, &params.MissingNotes) {
 		return
 	}
-	if entry != nil {
-		uid := c.User.UID
-		if created {
-			h.App.Logger().Debug("websocket_router.note.NoteSync: created new batch cache entry",
-				zap.String(logger.FieldTraceID, c.TraceID),
-				zap.String("context", params.Context),
-				zap.Int("batchIndex", params.BatchIndex),
-				zap.Int("totalBatches", params.TotalBatches))
-		}
-
-		items := make([]interface{}, len(params.Notes))
-		for i, n := range params.Notes {
-			items[i] = n
-		}
-		delItems := make([]interface{}, len(params.DelNotes))
-		for i, dn := range params.DelNotes {
-			delItems[i] = dn
-		}
-		missingItems := make([]interface{}, len(params.MissingNotes))
-		for i, mn := range params.MissingNotes {
-			missingItems[i] = mn
-		}
-
-		ready, rawItems, rawDelItems, rawMissingItems := entry.collectBatch(
-			uid, params.Context, "note", params.BatchIndex, items, delItems, missingItems,
-		)
-
-		// 无条件先回 BatchAck（含集齐的最后一批）：旧客户端把多出的最后一批 ack 静默丢弃
-		// （无监听者的 emit，见设计 §2.1 事实4），新客户端窗口协议靠它滑动
-		c.ToResponse(code.Success.WithData(map[string]interface{}{
-			"context":    params.Context,
-			"batchIndex": params.BatchIndex,
-		}).WithVault(params.Vault).WithContext(params.Context), NoteSyncBatchAck)
-
-		if !ready {
-			return
-		}
-
-		allNotes := make([]dto.NoteSyncCheckRequest, 0, len(rawItems))
-		for _, item := range rawItems {
-			allNotes = append(allNotes, item.(dto.NoteSyncCheckRequest))
-		}
-		params.Notes = allNotes
-
-		allDelNotes := make([]dto.NoteSyncDelNote, 0, len(rawDelItems))
-		for _, item := range rawDelItems {
-			allDelNotes = append(allDelNotes, item.(dto.NoteSyncDelNote))
-		}
-		params.DelNotes = allDelNotes
-
-		allMissingNotes := make([]dto.NoteSyncDelNote, 0, len(rawMissingItems))
-		for _, item := range rawMissingItems {
-			allMissingNotes = append(allMissingNotes, item.(dto.NoteSyncDelNote))
-		}
-		params.MissingNotes = allMissingNotes
-	}
-
-	// 执行原有的差量同步核心逻辑（单批次直接进入，多批次集齐后也进入）
-	// Run original differential sync logic (single-batch enters directly; multi-batch enters after all collected)
 	h.doNoteSync(c, params)
 }
 
@@ -1278,40 +1217,17 @@ func (h *NoteWSHandler) doNoteSync(c *pkgapp.WebsocketClient, params *dto.NoteSy
 
 	c.IsFirstSync = true
 
-	// Store paginated download entry BEFORE sending NoteSyncEnd to eliminate TOCTOU race (#498)
-	// 先存入分页下载缓存再发送 NoteSyncEnd，消除客户端秒回 PageAck(-1) 的 TOCTOU 竞态
-	if len(messageQueue) > 0 {
-		pageSize := h.App.Config().App.SyncDownChunkNum
-		if pageSize <= 0 {
-			pageSize = 50 // 默认值防呆
+	downloadUID := c.User.UID
+	h.prepareSyncPages(c, "note", params.Context, params.Vault, messageQueue, func(ctx context.Context, noteID int64) (string, error) {
+		n, err := noteSvc.GetByID(ctx, downloadUID, noteID)
+		if err != nil {
+			return "", err
 		}
-		window := 0
-		if c.ProtoVersion >= 2 {
-			window = h.App.Config().App.PipelineWindowDownClamped()
+		if n == nil {
+			return "", fmt.Errorf("note %d not found", noteID)
 		}
-		uid := c.User.UID
-		entry := &syncDownloadEntry{
-			UID:          uid,
-			Context:      params.Context,
-			TypeName:     "note",
-			Vault:        params.Vault,
-			MessageQueue: messageQueue,
-			PageSize:     pageSize,
-			Window:       window,
-			ConnDone:     connDoneChan(c),
-			FillContent: func(ctx context.Context, noteID int64) (string, error) {
-				n, err := noteSvc.GetByID(ctx, uid, noteID)
-				if err != nil {
-					return "", err
-				}
-				if n == nil {
-					return "", fmt.Errorf("note %d not found", noteID)
-				}
-				return n.Content, nil
-			},
-		}
-		syncDownloadStore(uid, params.Context, "note", entry)
-	}
+		return n.Content, nil
+	})
 
 	// Send NoteSyncEnd message, containing all counts
 	// 发送 NoteSyncEnd 消息，包含所有统计计数

@@ -890,69 +890,11 @@ func (h *FileWSHandler) FileSync(c *pkgapp.WebsocketClient, msg *pkgapp.WebSocke
 		return
 	}
 
-	// 分批协议快速路径：totalBatches <= 1 时直接执行，无需缓存归集
-	// Fast path: totalBatches <= 1 means single batch, skip cache accumulation
-	entry, created, ok := beginSyncBatch(c, params.Context, "file",
-		syncBatchScope{vault: params.Vault, direction: params.Direction, lastTime: params.LastTime}, params.BatchIndex, params.TotalBatches)
-	if !ok {
+	if !receiveSyncBatch(h.WSHandler, c, params.Context, "file", FileSyncBatchAck,
+		syncBatchScope{vault: params.Vault, lastTime: params.LastTime, direction: params.Direction}, params.BatchIndex, params.TotalBatches,
+		&params.Files, &params.DelFiles, &params.MissingFiles) {
 		return
 	}
-	if entry != nil {
-		uid := c.User.UID
-		if created {
-			h.App.Logger().Debug("websocket_router.file.FileSync: created new batch cache entry",
-				zap.String(logger.FieldTraceID, c.TraceID),
-				zap.String("context", params.Context),
-				zap.Int("batchIndex", params.BatchIndex),
-				zap.Int("totalBatches", params.TotalBatches))
-		}
-
-		items := make([]interface{}, len(params.Files))
-		for i, f := range params.Files {
-			items[i] = f
-		}
-		delItems := make([]interface{}, len(params.DelFiles))
-		for i, df := range params.DelFiles {
-			delItems[i] = df
-		}
-		missingItems := make([]interface{}, len(params.MissingFiles))
-		for i, mf := range params.MissingFiles {
-			missingItems[i] = mf
-		}
-
-		ready, rawItems, rawDelItems, rawMissingItems := entry.collectBatch(
-			uid, params.Context, "file", params.BatchIndex, items, delItems, missingItems,
-		)
-
-		// 无条件先回 BatchAck（含集齐的最后一批）
-		c.ToResponse(code.Success.WithData(map[string]interface{}{
-			"context":    params.Context,
-			"batchIndex": params.BatchIndex,
-		}).WithVault(params.Vault).WithContext(params.Context), FileSyncBatchAck)
-
-		if !ready {
-			return
-		}
-
-		allFiles := make([]dto.FileSyncCheckRequest, 0, len(rawItems))
-		for _, item := range rawItems {
-			allFiles = append(allFiles, item.(dto.FileSyncCheckRequest))
-		}
-		params.Files = allFiles
-
-		allDelFiles := make([]dto.FileSyncDelFile, 0, len(rawDelItems))
-		for _, item := range rawDelItems {
-			allDelFiles = append(allDelFiles, item.(dto.FileSyncDelFile))
-		}
-		params.DelFiles = allDelFiles
-
-		allMissingFiles := make([]dto.FileSyncDelFile, 0, len(rawMissingItems))
-		for _, item := range rawMissingItems {
-			allMissingFiles = append(allMissingFiles, item.(dto.FileSyncDelFile))
-		}
-		params.MissingFiles = allMissingFiles
-	}
-
 	h.doFileSync(c, params)
 }
 
@@ -1301,28 +1243,7 @@ func (h *FileWSHandler) doFileSync(c *pkgapp.WebsocketClient, params *dto.FileSy
 		}
 	}
 
-	// Store paginated download entry BEFORE sending FileSyncEnd to eliminate TOCTOU race (#498)
-	if len(messageQueue) > 0 {
-		pageSize := h.App.Config().App.SyncDownChunkNum
-		if pageSize <= 0 {
-			pageSize = 50 // 默认值防呆
-		}
-		window := 0
-		if c.ProtoVersion >= 2 {
-			window = h.App.Config().App.PipelineWindowDownClamped()
-		}
-		entry := &syncDownloadEntry{
-			UID:          c.User.UID,
-			Context:      params.Context,
-			TypeName:     "file",
-			Vault:        params.Vault,
-			MessageQueue: messageQueue,
-			PageSize:     pageSize,
-			Window:       window,
-			ConnDone:     connDoneChan(c),
-		}
-		syncDownloadStore(c.User.UID, params.Context, "file", entry)
-	}
+	h.prepareSyncPages(c, "file", params.Context, params.Vault, messageQueue, nil)
 
 	// Send FileSyncEnd message
 	c.ToResponse(code.Success.WithData(

@@ -260,65 +260,11 @@ func (h *SettingWSHandler) SettingSync(c *pkgapp.WebsocketClient, msg *pkgapp.We
 		return
 	}
 
-	// 分批协议快速路径：totalBatches <= 1 时直接执行，无需缓存归集
-	// Fast path: totalBatches <= 1 means single batch, skip cache accumulation
-	if params.TotalBatches > 1 {
-		uid := c.User.UID
-		entry, created := syncBatchGetOrCreate(uid, params.Context, "setting", params.TotalBatches)
-		if created {
-			h.App.Logger().Debug("websocket_router.setting.SettingSync: created new batch cache entry",
-				zap.String(logger.FieldTraceID, c.TraceID),
-				zap.String("context", params.Context),
-				zap.Int("batchIndex", params.BatchIndex),
-				zap.Int("totalBatches", params.TotalBatches))
-		}
-
-		items := make([]interface{}, len(params.Settings))
-		for i, s := range params.Settings {
-			items[i] = s
-		}
-		delItems := make([]interface{}, len(params.DelSettings))
-		for i, ds := range params.DelSettings {
-			delItems[i] = ds
-		}
-		missingItems := make([]interface{}, len(params.MissingSettings))
-		for i, ms := range params.MissingSettings {
-			missingItems[i] = ms
-		}
-
-		ready, rawItems, rawDelItems, rawMissingItems := entry.collectBatch(
-			uid, params.Context, "setting", params.BatchIndex, items, delItems, missingItems,
-		)
-
-		// 无条件先回 BatchAck（含集齐的最后一批）
-		c.ToResponse(code.Success.WithData(map[string]interface{}{
-			"context":    params.Context,
-			"batchIndex": params.BatchIndex,
-		}).WithVault(params.Vault).WithContext(params.Context), SettingSyncBatchAck)
-
-		if !ready {
-			return
-		}
-
-		allSettings := make([]dto.SettingSyncCheckRequest, 0, len(rawItems))
-		for _, item := range rawItems {
-			allSettings = append(allSettings, item.(dto.SettingSyncCheckRequest))
-		}
-		params.Settings = allSettings
-
-		allDelSettings := make([]dto.SettingSyncDelSetting, 0, len(rawDelItems))
-		for _, item := range rawDelItems {
-			allDelSettings = append(allDelSettings, item.(dto.SettingSyncDelSetting))
-		}
-		params.DelSettings = allDelSettings
-
-		allMissingSettings := make([]dto.SettingSyncDelSetting, 0, len(rawMissingItems))
-		for _, item := range rawMissingItems {
-			allMissingSettings = append(allMissingSettings, item.(dto.SettingSyncDelSetting))
-		}
-		params.MissingSettings = allMissingSettings
+	if !receiveSyncBatch(h.WSHandler, c, params.Context, "setting", SettingSyncBatchAck,
+		syncBatchScope{vault: params.Vault, lastTime: params.LastTime, cover: params.Cover}, params.BatchIndex, params.TotalBatches,
+		&params.Settings, &params.DelSettings, &params.MissingSettings) {
+		return
 	}
-
 	h.doSettingSync(c, params)
 }
 
@@ -619,28 +565,7 @@ func (h *SettingWSHandler) doSettingSync(c *pkgapp.WebsocketClient, params *dto.
 		}
 	}
 
-	// Store paginated download entry BEFORE sending SettingSyncEnd to eliminate TOCTOU race (#498)
-	if len(messageQueue) > 0 {
-		pageSize := h.App.Config().App.SyncDownChunkNum
-		if pageSize <= 0 {
-			pageSize = 50 // 默认值防呆
-		}
-		window := 0
-		if c.ProtoVersion >= 2 {
-			window = h.App.Config().App.PipelineWindowDownClamped()
-		}
-		entry := &syncDownloadEntry{
-			UID:          c.User.UID,
-			Context:      params.Context,
-			TypeName:     "setting",
-			Vault:        params.Vault,
-			MessageQueue: messageQueue,
-			PageSize:     pageSize,
-			Window:       window,
-			ConnDone:     connDoneChan(c),
-		}
-		syncDownloadStore(c.User.UID, params.Context, "setting", entry)
-	}
+	h.prepareSyncPages(c, "setting", params.Context, params.Vault, messageQueue, nil)
 
 	// Send SettingSyncEnd message
 	c.ToResponse(code.Success.WithData(

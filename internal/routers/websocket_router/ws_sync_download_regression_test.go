@@ -53,12 +53,12 @@ func TestDownloadSync_FirstPullRetransmit_NoDeadlock(t *testing.T) {
 }
 
 // TestDownloadSync_StoreBeforeEnd_And_MissingEntrySyncEnd verifies #498 + PR #492:
-// 1. doNoteSync stores the download cache entry BEFORE sending NoteSyncEnd (zero TOCTOU window).
-// 2. When a late duplicate ACK arrives on a completed tombstone entry, the server replies idempotently
-//    with IsLast: true, TotalCount: 0 (sendTerminalSyncPage).
-// 3. When a *SyncPageAck arrives for a truly missing entry (!ok — e.g. server restart or 24h eviction),
-//    the server replies with an all-zero *SyncEnd{LastTime: 0} carrying vault & context (both JSON and
-//    Protobuf) so clients reset pagination without falsely advancing lastSyncTime or skipping pages.
+//  1. doNoteSync stores the download cache entry BEFORE sending NoteSyncEnd (zero TOCTOU window).
+//  2. When a late duplicate ACK arrives on a completed tombstone entry, the server replies idempotently
+//     with IsLast: true, TotalCount: 0 (sendTerminalSyncPage).
+//  3. When a *SyncPageAck arrives for a truly missing entry (!ok — e.g. server restart or 24h eviction),
+//     the server replies with an all-zero *SyncEnd{LastTime: 0} carrying vault & context (both JSON and
+//     Protobuf) so clients reset pagination without falsely advancing lastSyncTime or skipping pages.
 func TestDownloadSync_StoreBeforeEnd_And_MissingEntryTerminalPage(t *testing.T) {
 	mockNoteSvc := new(mocks.MockNoteService)
 	mockVaultSvc := new(mocks.MockVaultService)
@@ -452,7 +452,7 @@ func TestSyncBatch_AtomicCollect_And_UIDIsolation_RaceFree(t *testing.T) {
 	t.Cleanup(func() { syncBatchDelete(503, "ctx-atomic", "note") })
 
 	var readyCount atomic.Int32
-	var collectedItems []interface{}
+	var collectedItems []string
 	var collectMu sync.Mutex
 
 	var wg sync.WaitGroup
@@ -463,11 +463,11 @@ func TestSyncBatch_AtomicCollect_And_UIDIsolation_RaceFree(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				ready, items, _, _ := eRace.collectBatch(503, "ctx-atomic", "note", batchIdx, []interface{}{fmt.Sprintf("item-%d", batchIdx)}, nil, nil)
-				if ready {
+				batch := collectBatch(eRace, syncBatchKey(503, "ctx-atomic", "note"), batchIdx, []string{fmt.Sprintf("item-%d", batchIdx)}, []string(nil), nil)
+				if batch != nil {
 					readyCount.Add(1)
 					collectMu.Lock()
-					collectedItems = items
+					collectedItems = batch.items
 					collectMu.Unlock()
 				}
 			}()
