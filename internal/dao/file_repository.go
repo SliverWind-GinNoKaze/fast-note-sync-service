@@ -639,6 +639,11 @@ func (r *fileRepository) ListByMtime(ctx context.Context, timestamp, vaultID, ui
 // CountSizeSum retrieves total file count and size sum
 // CountSizeSum 获取文件数量和大小总和
 func (r *fileRepository) CountSizeSum(ctx context.Context, vaultID, uid int64) (*domain.CountSizeResult, error) {
+	// A delayed stats update may outlive the DAO that scheduled it.
+	// Check before resolving a user DB, which may otherwise reopen it.
+	if lifetime := r.dao.ctx; lifetime != nil && lifetime.Err() != nil {
+		return nil, lifetime.Err()
+	}
 	u := r.file(uid).File
 
 	result := &struct {

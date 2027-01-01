@@ -81,7 +81,10 @@ func TestDirectionalRound(t *testing.T) {
 			files.On("ListByLastTime", mock.Anything, uid, mock.Anything).Return([]*dto.FileDTO{{Path: "remote", PathHash: hash("remote")}}, nil)
 			folders.On("ListByUpdatedTimestamp", mock.Anything, uid, "v", int64(0)).Return([]*dto.FolderDTO{{Path: "remote", PathHash: hash("remote")}}, nil)
 			for _, kind := range []string{"note", "file", "folder"} {
-				t.Cleanup(func() { syncDownloadDelete(uid, direction, kind); syncBatchDelete(uid, direction, kind) })
+				t.Cleanup(func() {
+					syncDownloadCacheMap.Delete(syncCacheKey{uid, direction, kind, connDoneChan(h.ServerConn)})
+					syncBatchCacheMap.Delete(syncCacheKey{uid, direction, kind, connDoneChan(h.ServerConn)})
+				})
 			}
 			handler := NewNoteWSHandler(a)
 			for i := 1; i >= 0; i-- {
@@ -106,7 +109,7 @@ func TestDirectionalRound(t *testing.T) {
 			NewFileWSHandler(a).doFileSync(h.ServerConn, f)
 			NewFolderWSHandler(a).doFolderSync(h.ServerConn, g)
 			for kind, want := range map[string]string{"note": NoteSyncModify, "file": FileSyncUpdate, "folder": FolderSyncModify} {
-				e, found := syncDownloadGet(uid, direction, kind)
+				e, found := syncDownloadGet(syncCacheKey{uid, direction, kind, connDoneChan(h.ServerConn)})
 				if direction == syncPush {
 					if kind != "note" {
 						require.False(t, found)
@@ -148,7 +151,10 @@ func TestMirrorSourceWins(t *testing.T) {
 			files.On("ListByLastTime", mock.Anything, uid, mock.Anything).Return([]*dto.FileDTO{{Path: "remote", PathHash: hash("remote")}}, nil)
 			folders.On("ListByUpdatedTimestamp", mock.Anything, uid, "v", int64(0)).Return([]*dto.FolderDTO{{Path: "remote", PathHash: hash("remote")}}, nil)
 			for _, kind := range []string{"note", "file", "folder"} {
-				t.Cleanup(func() { syncDownloadDelete(uid, ctx, kind); syncBatchDelete(uid, ctx, kind) })
+				t.Cleanup(func() {
+					syncDownloadCacheMap.Delete(syncCacheKey{uid, ctx, kind, connDoneChan(h.ServerConn)})
+					syncBatchCacheMap.Delete(syncCacheKey{uid, ctx, kind, connDoneChan(h.ServerConn)})
+				})
 			}
 			handler := NewNoteWSHandler(a)
 			for i := 1; i >= 0; i-- {
@@ -176,7 +182,7 @@ func TestMirrorSourceWins(t *testing.T) {
 			NewFileWSHandler(a).doFileSync(h.ServerConn, f)
 			NewFolderWSHandler(a).doFolderSync(h.ServerConn, g)
 			for kind, want := range map[string]string{"note": NoteSyncModify, "file": FileSyncUpdate, "folder": FolderSyncModify} {
-				e, found := syncDownloadGet(uid, ctx, kind)
+				e, found := syncDownloadGet(syncCacheKey{uid, ctx, kind, connDoneChan(h.ServerConn)})
 				if direction == syncPush {
 					if kind != "note" {
 						require.False(t, found)
@@ -198,7 +204,7 @@ func TestMirrorSourceWins(t *testing.T) {
 
 func TestDirectionRejectsInvalidOrMixedBatches(t *testing.T) {
 	h := newTestWSHarness(t, 704, "p:ws c:* f:note_r", "", false, 2)
-	defer syncBatchDelete(704, "round", "note")
+	defer syncBatchCacheMap.Delete(syncCacheKey{704, "round", "note", connDoneChan(h.ServerConn)})
 	for _, d := range []string{"bad", syncPush, syncPull, ""} {
 		_, _, ok := beginSyncBatch(h.ServerConn, "round", "note", syncBatchScope{vault: "v", direction: d}, 0, 2)
 		require.Equal(t, d == syncPull, ok)

@@ -1023,6 +1023,11 @@ func (r *noteRepository) ListContentUnchangedMeta(ctx context.Context, uid int64
 
 // CountSizeSum 获取笔记数量和大小总和
 func (r *noteRepository) CountSizeSum(ctx context.Context, vaultID, uid int64) (*domain.CountSizeResult, error) {
+	// A delayed stats update may outlive the DAO that scheduled it.
+	// Check before resolving a user DB, which may otherwise reopen it.
+	if lifetime := r.dao.ctx; lifetime != nil && lifetime.Err() != nil {
+		return nil, lifetime.Err()
+	}
 	u := r.note(uid).Note
 
 	result := &struct {

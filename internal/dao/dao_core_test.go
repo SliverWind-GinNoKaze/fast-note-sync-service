@@ -233,3 +233,15 @@ func TestDao_SaveContentToFile_AtomicWrite(t *testing.T) {
 	assert.Len(t, entries, 1, "no temporary files should remain after atomic SaveContentToFile")
 	assert.Equal(t, "content.txt", entries[0].Name())
 }
+
+func TestDeferredStatsDoNotOpenUserDBAfterCancellation(t *testing.T) {
+	t.Chdir(t.TempDir())
+	lifetime, cancel := context.WithCancel(t.Context())
+	d := New(nil, lifetime)
+	cancel()
+	_, err := NewNoteRepository(d).CountSizeSum(context.Background(), 9, 83)
+	require.ErrorIs(t, err, context.Canceled)
+	_, err = NewFileRepository(d).CountSizeSum(context.Background(), 9, 83)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Empty(t, d.KeyDb)
+}

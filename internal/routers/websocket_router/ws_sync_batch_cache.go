@@ -1,7 +1,6 @@
 package websocket_router
 
 import (
-	"fmt"
 	"slices"
 	"sync"
 	"time"
@@ -17,10 +16,32 @@ const (
 	syncPush = "push"
 )
 
+// Round IDs are client-generated. Two devices on one account can choose
+// the same ID. Use the connection lifetime channel, without retaining its socket.
+type syncCacheKey struct {
+	uid           int64
+	context, kind string
+	done          <-chan struct{}
+}
+
+func roundKey(c *pkgapp.WebsocketClient, ctx, kind string) syncCacheKey {
+	return syncCacheKey{c.User.UID, ctx, kind, connDoneChan(c)}
+}
+
+func connectionClosed(done <-chan struct{}) bool {
+	select {
+	case <-done:
+		return true
+	default:
+		return false
+	}
+}
+
 type syncBatchScope struct {
 	vault, direction string
 	lastTime         int64
 	cover            bool
+	retryACK         bool
 }
 
 // A batch arriving out of order must not turn a pull into a write.
@@ -42,24 +63,28 @@ func beginSyncBatch(c *pkgapp.WebsocketClient, msgCtx, kind string, scope syncBa
 	default:
 		return reject(code.ErrorInvalidParams.WithDetails("Invalid sync direction"))
 	}
-	if total <= 1 {
-		return nil, false, true
-	}
-	if index < 0 || index >= total {
+	key := roundKey(c, msgCtx, kind)
+	if total < 0 || index < 0 || index >= max(total, 1) {
 		return reject(code.ErrorInvalidParams.WithDetails("Invalid sync batch index"))
 	}
-	entry, created := scopedSyncBatch(c.User.UID, msgCtx, kind, total, scope)
+	if total <= 1 {
+		if msgCtx != "" {
+			if _, pending := syncBatchCacheMap.Load(key); pending {
+				return reject(code.ErrorInvalidParams.WithDetails("Inconsistent sync batch parameters"))
+			}
+		}
+		return nil, false, true
+	}
+	scope.retryACK = c.ProtoVersion >= 2 && msgCtx != "" && key.done != nil
+	entry, created := scopedSyncBatch(key, total, scope)
 	if entry.scope != scope || entry.TotalBatches != total {
 		return reject(code.ErrorInvalidParams.WithDetails("Inconsistent sync batch parameters"))
 	}
 	return entry, created, true
 }
 
-// syncBatchEntry 单个类型的分批缓存条目
-// key 格式："{uid}_{context}_{type}"，例如 "1_uuid-xxx_note"、"1_uuid-xxx_file"
-// 这样不同用户之间、以及 NoteSync / FileSync / SettingSync / FolderSync 即使共用同一 context 也不会互相污染
-// Single-type batch cache entry. Key format: "{uid}_{context}_{type}" for UID and cross-type isolation.
 type syncBatchEntry struct {
+	key     syncCacheKey
 	payload any            // *syncBatch[[]T,[]D], fixed by the resource kind in the cache key
 	scope   syncBatchScope // Fixed at LoadOrStore, including when batches arrive out of order.
 	mu      sync.Mutex     // 保护并发 append 与完成态切换（Guards concurrent appends & completion state）
@@ -96,7 +121,7 @@ type syncBatch[T, D any] struct {
 
 // Each decoded request owns its slices. Keep their headers until the final
 // batch, then copy each row once in arrival order outside the entry lock.
-func collectBatch[T, D any](e *syncBatchEntry, key string, index int, items []T, deleted, missing []D) *syncBatch[T, D] {
+func collectBatch[T, D any](e *syncBatchEntry, index int, items []T, deleted, missing []D) *syncBatch[T, D] {
 	e.mu.Lock()
 	if e.completed || e.markBatchReceived(index) {
 		e.mu.Unlock()
@@ -122,7 +147,12 @@ func collectBatch[T, D any](e *syncBatchEntry, key string, index int, items []T,
 	}
 	e.completed = true
 	e.payload = nil
-	syncBatchCacheMap.CompareAndDelete(key, e)
+	e.ReceivedIndexes = nil
+	// Late retransmissions on the same socket get another ACK, never a
+	// second diff. Contextless legacy requests cannot identify a new round.
+	if !e.scope.retryACK {
+		syncBatchCacheMap.CompareAndDelete(e.key, e)
+	}
 	e.mu.Unlock()
 	return &syncBatch[T, D]{
 		items:   slices.Concat(parts.items...),
@@ -142,7 +172,7 @@ func receiveSyncBatch[T, D any](h *WSHandler, c *pkgapp.WebsocketClient, msgCtx,
 			zap.String(logger.FieldTraceID, c.TraceID), zap.String("kind", kind), zap.String("context", msgCtx),
 			zap.Int("batchIndex", index), zap.Int("totalBatches", total))
 	}
-	batch := collectBatch(entry, syncBatchKey(c.User.UID, msgCtx, kind), index, *items, *deleted, *missing)
+	batch := collectBatch(entry, index, *items, *deleted, *missing)
 	// The sliding window needs an ACK even for duplicates and the final batch.
 	c.ToResponse(code.Success.WithData(map[string]any{"context": msgCtx, "batchIndex": index}).
 		WithVault(scope.vault).WithContext(msgCtx), ack)
@@ -174,7 +204,11 @@ func cleanupExpiredBatchEntries(now time.Time) {
 	syncBatchCacheMap.Range(func(k, v interface{}) bool {
 		entry := v.(*syncBatchEntry)
 		entry.mu.Lock()
-		if now.Sub(entry.UpdatedAt) > syncBatchCacheTTL {
+		ttl := syncBatchCacheTTL
+		if entry.completed {
+			ttl = syncDownloadCompletedTTL
+		}
+		if connectionClosed(entry.key.done) || now.Sub(entry.UpdatedAt) > ttl {
 			syncBatchCacheMap.CompareAndDelete(k, entry)
 		}
 		entry.mu.Unlock()
@@ -182,22 +216,13 @@ func cleanupExpiredBatchEntries(now time.Time) {
 	})
 }
 
-// syncBatchKey 构造缓存 key（Build cache key from uid + context + type name）
-func syncBatchKey(uid int64, context, typeName string) string {
-	return fmt.Sprintf("%d_%s_%s", uid, context, typeName)
-}
-
-func scopedSyncBatch(uid int64, context, typeName string, totalBatches int, scope syncBatchScope) (entry *syncBatchEntry, created bool) {
-	key := syncBatchKey(uid, context, typeName)
-	if existing, ok := syncBatchCacheMap.Load(key); ok {
-		return existing.(*syncBatchEntry), false
+func scopedSyncBatch(key syncCacheKey, totalBatches int, scope syncBatchScope) (*syncBatchEntry, bool) {
+	if v, found := syncBatchCacheMap.Load(key); found {
+		return v.(*syncBatchEntry), false
 	}
 	val, loaded := syncBatchCacheMap.LoadOrStore(key, &syncBatchEntry{
-		scope: scope,
-
-		TotalBatches:    totalBatches,
-		ReceivedIndexes: make(map[int]struct{}),
-		UpdatedAt:       time.Now(),
+		key: key, scope: scope, TotalBatches: totalBatches,
+		ReceivedIndexes: make(map[int]struct{}), UpdatedAt: time.Now(),
 	})
 	return val.(*syncBatchEntry), !loaded
 }

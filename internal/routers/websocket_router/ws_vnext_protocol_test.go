@@ -32,15 +32,24 @@ import (
 	"gorm.io/gorm"
 )
 
+func fixtureVault(uid int64) *mocks.MockVaultService {
+	v := new(mocks.MockVaultService)
+	v.On("MustGetID", mock.Anything, uid, "v").Return(int64(9), nil)
+	v.On("GetOrCreate", mock.Anything, uid, "v").Return(&domain.Vault{ID: 9, Name: "v"}, nil)
+	for _, op := range []string{"UpdateNoteStats", "UpdateFileStats"} {
+		v.On(op, mock.Anything, mock.Anything, mock.Anything, int64(9), uid).Return(nil).Maybe()
+	}
+	return v
+}
+
 func setupVNextWSFixture(t *testing.T, uid int64, useProtobuf bool, scope, vaults string) (*app.App, *dao.Dao, *testWSHarness) {
 	t.Helper()
 	t.Chdir(t.TempDir())
-	ctx := context.Background()
 	require.NoError(t, os.MkdirAll("storage/database", 0755))
 	cfg := &config.DatabaseConfig{Type: "sqlite", Path: "storage/database/test.db", EnableWriteQueue: util.Ptr(false)}
 	mainDB, err := gorm.Open(sqlite.Open(cfg.Path), &gorm.Config{})
 	require.NoError(t, err)
-	d := dao.New(mainDB, ctx, dao.WithConfig(cfg), dao.WithUserDatabaseConfig(cfg), dao.WithLogger(zap.NewNop()), dao.WithBleveManager(dao.NewBleveManager(util.Ptr(false), nil, zap.NewNop())))
+	d := dao.New(mainDB, t.Context(), dao.WithConfig(cfg), dao.WithUserDatabaseConfig(cfg), dao.WithLogger(zap.NewNop()), dao.WithBleveManager(dao.NewBleveManager(util.Ptr(false), nil, zap.NewNop())))
 	t.Cleanup(func() { _ = d.CloseAll() })
 	require.NoError(t, mainDB.AutoMigrate(&model.User{}))
 	require.NoError(t, mainDB.Create(&model.User{UID: uid}).Error)
@@ -48,9 +57,7 @@ func setupVNextWSFixture(t *testing.T, uid int64, useProtobuf bool, scope, vault
 	require.NoError(t, vdb.AutoMigrate(&model.Vault{}))
 	require.NoError(t, vdb.Create(&model.Vault{ID: 9, Vault: "v"}).Error)
 
-	v := new(mocks.MockVaultService)
-	v.On("MustGetID", mock.Anything, uid, "v").Return(int64(9), nil)
-	v.On("GetOrCreate", mock.Anything, uid, "v").Return(&domain.Vault{ID: 9, Name: "v"}, nil)
+	v := fixtureVault(uid)
 
 	notes := dao.NewNoteRepository(d)
 	settings := dao.NewSettingRepository(d)
@@ -507,7 +514,6 @@ func TestVNext_InterceptorVersionGateAndResourceHeadsRBAC(t *testing.T) {
 // SQLITE_BUSY (5) or SQLITE_BUSY_SNAPSHOT (517) failures.
 func TestVNext_ConcurrentNoteAndSettingCommits_NoSQLiteBusy(t *testing.T) {
 	t.Chdir(t.TempDir())
-	ctx := context.Background()
 	const uid int64 = 83
 	require.NoError(t, os.MkdirAll("storage/database", 0755))
 
@@ -520,7 +526,7 @@ func TestVNext_ConcurrentNoteAndSettingCommits_NoSQLiteBusy(t *testing.T) {
 	require.NoError(t, err)
 	wqCfg := writequeue.Config{QueueCapacity: 1000, WriteTimeout: 30 * time.Second, IdleTimeout: 10 * time.Minute}
 	wqm := writequeue.New(&wqCfg, zap.NewNop())
-	d := dao.New(mainDB, ctx,
+	d := dao.New(mainDB, t.Context(),
 		dao.WithConfig(cfg),
 		dao.WithLogger(zap.NewNop()),
 		dao.WithWriteQueueManager(wqm),
@@ -538,9 +544,7 @@ func TestVNext_ConcurrentNoteAndSettingCommits_NoSQLiteBusy(t *testing.T) {
 	require.NoError(t, vdb.AutoMigrate(&model.Vault{}))
 	require.NoError(t, vdb.Create(&model.Vault{ID: 9, Vault: "v"}).Error)
 
-	v := new(mocks.MockVaultService)
-	v.On("MustGetID", mock.Anything, uid, "v").Return(int64(9), nil)
-	v.On("GetOrCreate", mock.Anything, uid, "v").Return(&domain.Vault{ID: 9, Name: "v"}, nil)
+	v := fixtureVault(uid)
 
 	a := newTestAppWithServices(&app.Services{
 		VaultService:   v,
