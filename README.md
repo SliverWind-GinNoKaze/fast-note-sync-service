@@ -1,6 +1,6 @@
 [简体中文](docs/README.zh-CN.md) / [English](README.md) / [日本語](docs/README.ja.md) / [한국어](docs/README.ko.md) / [繁體中文](docs/README.zh-TW.md)
 
-<h1 align="center">Fast Note Sync Service (Altered v3.10.256)</h1>
+<h1 align="center">Fast Note Sync Service (Altered v4.0.0 · next development build)</h1>
 
 <p align="center">
   <strong>High-performance, low-latency note synchronization, WebGUI administration, REST API, and native MCP server platform</strong>

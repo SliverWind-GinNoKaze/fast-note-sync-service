@@ -1,6 +1,6 @@
 [简体中文](README.zh-CN.md) / [English](../README.md) / [日本語](README.ja.md) / [한국어](README.ko.md) / [繁體中文](README.zh-TW.md)
 
-<h1 align="center">Fast Note Sync Service（Altered v3.10.256）</h1>
+<h1 align="center">Fast Note Sync Service（Altered v4.0.0 · next 开发版）</h1>
 
 <p align="center">
   <strong>高性能、低延迟的笔记同步、在线管理、远端 REST API 与原生 MCP 服务平台</strong>
