@@ -8,9 +8,8 @@ import (
 	"github.com/haierkeys/fast-note-sync-service/internal/synccursor"
 	pkgapp "github.com/haierkeys/fast-note-sync-service/pkg/app"
 	"github.com/haierkeys/fast-note-sync-service/pkg/code"
-	"github.com/haierkeys/fast-note-sync-service/pkg/convert"
+	pkgjson "github.com/haierkeys/fast-note-sync-service/pkg/json"
 	"github.com/haierkeys/fast-note-sync-service/pkg/logger"
-	"github.com/haierkeys/fast-note-sync-service/pkg/safego"
 	"github.com/haierkeys/fast-note-sync-service/pkg/util"
 	"go.uber.org/zap"
 )
@@ -42,212 +41,23 @@ func NewSettingWSHandler(a *app.App) *SettingWSHandler {
 	}
 }
 
-// SettingModify handles setting modification messages
-// SettingModify 处理配置修改消息
+// SettingModify rejects legacy unconditional WS setting writes in favor of SettingCommit.
 func (h *SettingWSHandler) SettingModify(c *pkgapp.WebsocketClient, msg *pkgapp.WebSocketMessage) {
-	params := &dto.SettingModifyOrCreateRequest{}
-	valid, errs := c.BindAndValidWithAction(msg.Type, msg.Data, params)
-	if !valid {
-		h.respondErrorWithData(c, code.ErrorInvalidParams.WithDetails(errs.ErrorsToString()), errs, errs.MapsToString(), "websocket_router.setting.SettingModify.BindAndValid", msg)
-		return
-	}
-	params.Path, params.PathHash = normalizePathAndHash(params.Path, params.PathHash)
-
-	ctx := c.Context()
-
-	pkgapp.NoteModifyLog(c.TraceID, c.User.UID, "SettingModify", params.Path, params.Vault)
-
-	h.App.VaultService.GetOrCreate(ctx, c.User.UID, params.Vault)
-
-	settingSvc := h.App.GetSettingService(c.ClientType(), c.ClientName(), c.ClientVersion())
-
-	checkParams := convert.StructAssign(params, &dto.SettingUpdateCheckRequest{}).(*dto.SettingUpdateCheckRequest)
-	updateMode, settingCheck, err := settingSvc.UpdateCheck(ctx, c.User.UID, checkParams)
-	if err != nil {
-		h.respondError(c, code.ErrorSettingModifyOrCreateFailed, err, "websocket_router.setting.SettingModify.UpdateCheck", msg)
-		return
-	}
-
-	switch updateMode {
-	case "UpdateContent", "Create":
-		_, setting, err := settingSvc.ModifyOrCreate(ctx, c.User.UID, params, true)
-		if err != nil {
-			h.respondError(c, code.ErrorSettingModifyOrCreateFailed, err, "websocket_router.setting.SettingModify.ModifyOrCreate", msg)
-			return
-		}
-
-		settingRev := computeTextRevision(setting.UpdatedTimestamp, setting.Mtime, setting.Content)
-		c.ToResponse(code.Success.WithData(dto.SettingModifyAckMessage{
-			LastTime:   setting.UpdatedTimestamp,
-			Path:       setting.Path,
-			PathHash:   setting.PathHash,
-			ClientOpID: params.ClientOpID,
-			Revision:   settingRev,
-		}).WithVault(params.Vault).WithContext(params.Context), string(SettingModifyAck))
-		c.BroadcastResponse(code.Success.WithData(
-			dto.SettingSyncModifyMessage{
-				Vault:            params.Vault,
-				Path:             setting.Path,
-				PathHash:         setting.PathHash,
-				Content:          setting.Content,
-				ContentHash:      setting.ContentHash,
-				Ctime:            setting.Ctime,
-				Mtime:            setting.Mtime,
-				UpdatedTimestamp: setting.UpdatedTimestamp,
-				Revision:         settingRev,
-			},
-		).WithVault(params.Vault), true, SettingSyncModify)
-		return
-
-	case "UpdateMtime":
-		if settingCheck == nil {
-			c.ToResponse(code.SuccessNoUpdate.WithData(dto.SettingModifyAckMessage{
-				LastTime:   params.Mtime,
-				Path:       params.Path,
-				PathHash:   params.PathHash,
-				ClientOpID: params.ClientOpID,
-			}).WithVault(params.Vault).WithContext(params.Context), string(SettingModifyAck))
-			return
-		}
-		c.ToResponse(code.Success.WithData(dto.SettingModifyAckMessage{
-			LastTime:   settingCheck.UpdatedTimestamp,
-			Path:       settingCheck.Path,
-			PathHash:   settingCheck.PathHash,
-			ClientOpID: params.ClientOpID,
-			Revision:   computeTextRevision(settingCheck.UpdatedTimestamp, settingCheck.Mtime, settingCheck.Content),
-		}).WithVault(params.Vault).WithContext(params.Context), string(SettingModifyAck))
-		return
-	default:
-		// Use server's settingCheck.UpdatedTimestamp rather than client's params.Mtime
-		lastTime := params.Mtime
-		var settingRev string
-		if settingCheck != nil {
-			lastTime = settingCheck.UpdatedTimestamp
-			if checkParams.Mtime <= settingCheck.Mtime {
-				settingRev = computeTextRevision(settingCheck.UpdatedTimestamp, settingCheck.Mtime, settingCheck.Content)
-			}
-		}
-		c.ToResponse(code.SuccessNoUpdate.WithData(dto.SettingModifyAckMessage{
-			LastTime:   lastTime,
-			Path:       params.Path,
-			PathHash:   params.PathHash,
-			ClientOpID: params.ClientOpID,
-			Revision:   settingRev,
-		}).WithVault(params.Vault).WithContext(params.Context), string(SettingModifyAck))
-		return
-	}
+	h.rejectLegacyWrite(c, SettingReceiveModify, msg, "COMMIT_REQUIRED")
 }
 
-// SettingModifyCheck checks the necessity of setting modification
-// SettingModifyCheck 检查配置修改必要性
+// SettingModifyCheck formerly wrote mtimes even for read-only tokens.
 func (h *SettingWSHandler) SettingModifyCheck(c *pkgapp.WebsocketClient, msg *pkgapp.WebSocketMessage) {
-	params := &dto.SettingUpdateCheckRequest{}
-	valid, errs := c.BindAndValidWithAction(msg.Type, msg.Data, params)
-	if !valid {
-		h.respondErrorWithData(c, code.ErrorInvalidParams.WithDetails(errs.ErrorsToString()), errs, errs.MapsToString(), "websocket_router.setting.SettingModifyCheck.BindAndValid", msg)
-		return
-	}
-	params.Path, params.PathHash = normalizePathAndHash(params.Path, params.PathHash)
-	msgCtx, _, _ := extractMsgMeta(c.UseProtobuf(), msg.Type, msg.Data)
-	withMeta := func(resp *code.Code) *code.Code {
-		resp = resp.WithVault(params.Vault)
-		if msgCtx != "" {
-			resp = resp.WithContext(msgCtx)
-		}
-		return resp
-	}
-
-	ctx := c.Context()
-
-	pkgapp.NoteModifyLog(c.TraceID, c.User.UID, "SettingModifyCheck", params.Path, params.Vault)
-
-	h.App.VaultService.GetOrCreate(ctx, c.User.UID, params.Vault)
-
-	settingSvc := h.App.GetSettingService(c.ClientType(), c.ClientName(), c.ClientVersion())
-
-	updateMode, settingCheck, err := settingSvc.UpdateCheck(ctx, c.User.UID, params)
-	if err != nil {
-		h.respondError(c, code.ErrorSettingUpdateCheckFailed, err, "websocket_router.setting.SettingModifyCheck.UpdateCheck", msg)
-		return
-	}
-
-	switch updateMode {
-	case "UpdateContent", "Create":
-		// Use params.Path instead of settingCheck (which is nil on Create, #504)
-		c.ToResponse(withMeta(code.Success.WithData(
-			dto.SettingSyncNeedUploadMessage{
-				Path: params.Path,
-			},
-		)), SettingSyncNeedUpload)
-		return
-	case "UpdateMtime":
-		if settingCheck == nil {
-			c.ToResponse(withMeta(code.SuccessNoUpdate))
-			return
-		}
-		c.ToResponse(withMeta(code.Success.WithData(
-			dto.SettingSyncMtimeMessage{
-				Path:             settingCheck.Path,
-				Ctime:            settingCheck.Ctime,
-				Mtime:            settingCheck.Mtime,
-				UpdatedTimestamp: settingCheck.UpdatedTimestamp,
-				Revision:         computeTextRevision(settingCheck.UpdatedTimestamp, settingCheck.Mtime, settingCheck.Content),
-			},
-		)), SettingSyncMtime)
-		return
-	default:
-		c.ToResponse(withMeta(code.SuccessNoUpdate))
-		return
-	}
+	h.rejectLegacyWrite(c, SettingReceiveCheck, msg, "COMMIT_REQUIRED")
 }
 
-// SettingDelete handles setting deletion messages
-// SettingDelete 处理配置删除消息
+// SettingDelete rejects legacy unconditional WS setting deletes in favor of SettingCommitDelete.
 func (h *SettingWSHandler) SettingDelete(c *pkgapp.WebsocketClient, msg *pkgapp.WebSocketMessage) {
-	params := &dto.SettingDeleteRequest{}
-	valid, errs := c.BindAndValidWithAction(msg.Type, msg.Data, params)
-	if !valid {
-		h.respondErrorWithData(c, code.ErrorInvalidParams.WithDetails(errs.ErrorsToString()), errs, errs.MapsToString(), "websocket_router.setting.SettingDelete.BindAndValid", msg)
-		return
-	}
-	params.Path, params.PathHash = normalizePathAndHash(params.Path, params.PathHash)
-
-	ctx := c.Context()
-
-	pkgapp.NoteModifyLog(c.TraceID, c.User.UID, "SettingDelete", params.Path, params.Vault)
-
-	h.App.VaultService.GetOrCreate(ctx, c.User.UID, params.Vault)
-
-	settingSvc := h.App.GetSettingService(c.ClientType(), c.ClientName(), c.ClientVersion())
-
-	setting, err := settingSvc.Delete(ctx, c.User.UID, params)
-	if err != nil {
-		h.respondError(c, code.ErrorSettingDeleteFailed, err, "websocket_router.setting.SettingDelete.Delete", msg)
-		return
-	}
-
-	settingDelRev := computeTombstoneRevision(setting.UpdatedTimestamp)
-	c.ToResponse(code.Success.WithData(dto.SettingDeleteAckMessage{
-		LastTime:   setting.UpdatedTimestamp,
-		Path:       setting.Path,
-		PathHash:   setting.PathHash,
-		ClientOpID: params.ClientOpID,
-		Revision:   settingDelRev,
-	}).WithVault(params.Vault).WithContext(params.Context), string(SettingDeleteAck))
-	c.BroadcastResponse(code.Success.WithData(
-		dto.SettingSyncDeleteMessage{
-			Path:             setting.Path,
-			PathHash:         setting.PathHash,
-			Ctime:            setting.Ctime,
-			Mtime:            setting.Mtime,
-			UpdatedTimestamp: setting.UpdatedTimestamp,
-			Revision:         settingDelRev,
-		},
-	).WithVault(params.Vault), true, SettingSyncDelete)
+	h.rejectLegacyWrite(c, SettingReceiveDelete, msg, "COMMIT_REQUIRED")
 }
 
-// SettingSync handles setting synchronization messages
-// SettingSync 处理配置同步消息
+// SettingSync handles read-only setting synchronization messages.
+// Accepts omitted direction or direction="pull"; rejects delSettings or non-pull direction with STRICT_SYNC_READ_ONLY.
 func (h *SettingWSHandler) SettingSync(c *pkgapp.WebsocketClient, msg *pkgapp.WebSocketMessage) {
 	params := &dto.SettingSyncRequest{}
 	valid, errs := c.BindAndValidWithAction(msg.Type, msg.Data, params)
@@ -255,70 +65,25 @@ func (h *SettingWSHandler) SettingSync(c *pkgapp.WebsocketClient, msg *pkgapp.We
 		h.respondErrorWithData(c, code.ErrorInvalidParams.WithDetails(errs.ErrorsToString()), errs, errs.MapsToString(), "websocket_router.setting.SettingSync.BindAndValid", msg)
 		return
 	}
-	if cfg := h.App.Config(); cfg != nil && cfg.Server.RequireResourceCommit && len(params.DelSettings) > 0 {
+	if len(params.DelSettings) > 0 {
 		c.ToResponse(code.ErrorInvalidParams.WithDetails("STRICT_SYNC_READ_ONLY").WithContext(params.Context).WithVault(params.Vault), msg.Type)
 		return
 	}
-
-	// 分批协议快速路径：totalBatches <= 1 时直接执行，无需缓存归集
-	// Fast path: totalBatches <= 1 means single batch, skip cache accumulation
-	if params.TotalBatches > 1 {
-		uid := c.User.UID
-		entry, created := syncBatchGetOrCreate(uid, params.Context, "setting", params.TotalBatches)
-		if created {
-			h.App.Logger().Debug("websocket_router.setting.SettingSync: created new batch cache entry",
-				zap.String(logger.FieldTraceID, c.TraceID),
-				zap.String("context", params.Context),
-				zap.Int("batchIndex", params.BatchIndex),
-				zap.Int("totalBatches", params.TotalBatches))
+	if !c.UseProtobuf() && len(msg.Data) > 0 {
+		var dirMeta struct {
+			Direction string `json:"direction"`
 		}
-
-		items := make([]interface{}, len(params.Settings))
-		for i, s := range params.Settings {
-			items[i] = s
-		}
-		delItems := make([]interface{}, len(params.DelSettings))
-		for i, ds := range params.DelSettings {
-			delItems[i] = ds
-		}
-		missingItems := make([]interface{}, len(params.MissingSettings))
-		for i, ms := range params.MissingSettings {
-			missingItems[i] = ms
-		}
-
-		ready, rawItems, rawDelItems, rawMissingItems := entry.collectBatch(
-			uid, params.Context, "setting", params.BatchIndex, items, delItems, missingItems,
-		)
-
-		// 无条件先回 BatchAck（含集齐的最后一批）
-		c.ToResponse(code.Success.WithData(map[string]interface{}{
-			"context":    params.Context,
-			"batchIndex": params.BatchIndex,
-		}).WithVault(params.Vault).WithContext(params.Context), SettingSyncBatchAck)
-
-		if !ready {
+		if err := pkgjson.Unmarshal(msg.Data, &dirMeta); err != nil || (dirMeta.Direction != "" && dirMeta.Direction != syncPull) {
+			c.ToResponse(code.ErrorInvalidParams.WithDetails("STRICT_SYNC_READ_ONLY").WithContext(params.Context).WithVault(params.Vault), msg.Type)
 			return
 		}
-
-		allSettings := make([]dto.SettingSyncCheckRequest, 0, len(rawItems))
-		for _, item := range rawItems {
-			allSettings = append(allSettings, item.(dto.SettingSyncCheckRequest))
-		}
-		params.Settings = allSettings
-
-		allDelSettings := make([]dto.SettingSyncDelSetting, 0, len(rawDelItems))
-		for _, item := range rawDelItems {
-			allDelSettings = append(allDelSettings, item.(dto.SettingSyncDelSetting))
-		}
-		params.DelSettings = allDelSettings
-
-		allMissingSettings := make([]dto.SettingSyncDelSetting, 0, len(rawMissingItems))
-		for _, item := range rawMissingItems {
-			allMissingSettings = append(allMissingSettings, item.(dto.SettingSyncDelSetting))
-		}
-		params.MissingSettings = allMissingSettings
 	}
 
+	if !receiveSyncBatch(h.WSHandler, c, params.Context, "setting", SettingSyncBatchAck,
+		syncBatchScope{vault: params.Vault, lastTime: params.LastTime, cover: params.Cover}, params.BatchIndex, params.TotalBatches,
+		&params.Settings, &params.DelSettings, &params.MissingSettings) {
+		return
+	}
 	h.doSettingSync(c, params)
 }
 
@@ -338,11 +103,7 @@ func (h *SettingWSHandler) doSettingSync(c *pkgapp.WebsocketClient, params *dto.
 
 	pkgapp.NoteModifyLog(c.TraceID, c.User.UID, "SettingSync", "", params.Vault)
 
-	resolveVault := h.App.VaultService.GetOrCreate
-	if cfg := h.App.Config(); cfg != nil && cfg.Server.RequireResourceCommit {
-		resolveVault = h.App.VaultService.GetByName
-	}
-	if _, err := resolveVault(ctx, c.User.UID, params.Vault); err != nil {
+	if _, err := h.App.VaultService.GetByName(ctx, c.User.UID, params.Vault); err != nil {
 		h.respondErrorWithMeta(c, code.ErrorVaultNotFound, err, "Sync.ResolveVault", SettingReceiveSync, params.Vault, params.Context, "")
 		return
 	}
@@ -373,72 +134,20 @@ func (h *SettingWSHandler) doSettingSync(c *pkgapp.WebsocketClient, params *dto.
 	var needSyncMtimeCount int64
 	var needDeleteCount int64
 
-	cDelSettingsKeys := make(map[string]struct{})
+	cDelSettingsKeys := make(map[string]struct{}, len(params.DelSettings))
+	for _, delSetting := range params.DelSettings {
+		cDelSettingsKeys[delSetting.PathHash] = struct{}{}
+		delete(cSettingsKeys, delSetting.PathHash)
+	}
 
 	hasWritePermission := pkgapp.VerifyPermissions(c.GetScope(), "ws", c.ClientType(), "config_w")
-
-	// Handle settings deleted by client
-	if len(params.DelSettings) > 0 {
-		if !hasWritePermission {
-			h.App.Logger().Warn("websocket_router.setting.SettingSync: permission denied for deletion batch",
-				zap.String(logger.FieldTraceID, c.TraceID),
-				zap.Int64(logger.FieldUID, c.User.UID),
-				zap.Int("count", len(params.DelSettings)))
-		} else {
-			for _, delSetting := range params.DelSettings {
-				// Check if setting exists before deleting
-				getCheckParams := &dto.SettingGetRequest{
-					Vault:    params.Vault,
-					PathHash: delSetting.PathHash,
-				}
-				checkSetting, err := settingSvc.Get(ctx, c.User.UID, getCheckParams)
-
-				if err != nil && !errors.Is(err, code.ErrorSettingNotFound) {
-					h.respondErrorWithMeta(c, code.ErrorSettingDeleteFailed, err, "SettingSync.CheckDelete", SettingReceiveSync, params.Vault, params.Context, delSetting.Path)
-					return
-				}
-				if err == nil && checkSetting != nil && checkSetting.Action != "delete" {
-					delParams := &dto.SettingDeleteRequest{
-						Vault:    params.Vault,
-						Path:     delSetting.Path,
-						PathHash: delSetting.PathHash,
-					}
-					setting, err := settingSvc.Delete(ctx, c.User.UID, delParams)
-					if err != nil {
-						h.respondErrorWithMeta(c, code.ErrorSettingDeleteFailed, err, "SettingSync.Delete", SettingReceiveSync, params.Vault, params.Context, delSetting.Path)
-						return
-					}
-
-					// 记录客户端已主动删除的 PathHash,避免重复下发
-					cDelSettingsKeys[delSetting.PathHash] = struct{}{}
-
-					// Broadcast deletion to other clients asynchronously with complete fields
-					delMsg := dto.SettingSyncDeleteMessage{
-						Path:             setting.Path,
-						PathHash:         setting.PathHash,
-						Ctime:            setting.Ctime,
-						Mtime:            setting.Mtime,
-						UpdatedTimestamp: setting.UpdatedTimestamp,
-						Revision:         computeTombstoneRevision(setting.UpdatedTimestamp),
-					}
-					vaultName := params.Vault
-					safego.Go(h.App.Logger(), func() {
-						c.BroadcastResponse(code.Success.WithData(delMsg).WithVault(vaultName), true, SettingSyncDelete)
-					})
-				} else {
-					// Record exclusion only; do NOT broadcast blind delete with UpdatedTimestamp: 0 (#514)
-					h.App.Logger().Debug("websocket_router.setting.SettingSync: deleted setting not found or already deleted on server, skipping blind delete broadcast",
-						zap.String(logger.FieldTraceID, c.TraceID),
-						zap.String("pathHash", delSetting.PathHash))
-					cDelSettingsKeys[delSetting.PathHash] = struct{}{}
-				}
-			}
-		}
-	}
 
 	// Handle settings missing on client (only for incremental sync)
 	if params.LastTime > 0 && len(params.MissingSettings) > 0 {
 		for _, missingSetting := range params.MissingSettings {
+			if _, excluded := cDelSettingsKeys[missingSetting.PathHash]; excluded {
+				continue
+			}
 			getParams := &dto.SettingGetRequest{
 				Vault:    params.Vault,
 				PathHash: missingSetting.PathHash,
@@ -475,7 +184,6 @@ func (h *SettingWSHandler) doSettingSync(c *pkgapp.WebsocketClient, params *dto.
 	}
 
 	for _, s := range list {
-		// 如果该配置是客户端刚才通过参数告知删除的,则跳过下发
 		if _, ok := cDelSettingsKeys[s.PathHash]; ok {
 			continue
 		}
@@ -619,28 +327,7 @@ func (h *SettingWSHandler) doSettingSync(c *pkgapp.WebsocketClient, params *dto.
 		}
 	}
 
-	// Store paginated download entry BEFORE sending SettingSyncEnd to eliminate TOCTOU race (#498)
-	if len(messageQueue) > 0 {
-		pageSize := h.App.Config().App.SyncDownChunkNum
-		if pageSize <= 0 {
-			pageSize = 50 // 默认值防呆
-		}
-		window := 0
-		if c.ProtoVersion >= 2 {
-			window = h.App.Config().App.PipelineWindowDownClamped()
-		}
-		entry := &syncDownloadEntry{
-			UID:          c.User.UID,
-			Context:      params.Context,
-			TypeName:     "setting",
-			Vault:        params.Vault,
-			MessageQueue: messageQueue,
-			PageSize:     pageSize,
-			Window:       window,
-			ConnDone:     connDoneChan(c),
-		}
-		syncDownloadStore(c.User.UID, params.Context, "setting", entry)
-	}
+	h.prepareSyncPages(c, "setting", params.Context, params.Vault, messageQueue, nil)
 
 	// Send SettingSyncEnd message
 	c.ToResponse(code.Success.WithData(
@@ -657,51 +344,12 @@ func (h *SettingWSHandler) doSettingSync(c *pkgapp.WebsocketClient, params *dto.
 // SettingSyncPageAck handles WebSocket messages for client page ACK
 // SettingSyncPageAck 处理客户端发来的分页下载 ACK 消息
 func (h *SettingWSHandler) SettingSyncPageAck(c *pkgapp.WebsocketClient, msg *pkgapp.WebSocketMessage) {
-	params := &dto.SyncPageAckRequest{}
-	valid, errs := c.BindAndValidWithAction(msg.Type, msg.Data, params)
-	if !valid {
-		h.respondErrorWithData(c, code.ErrorInvalidParams.WithDetails(errs.ErrorsToString()), errs, errs.MapsToString(), "websocket_router.setting.SettingSyncPageAck.BindAndValid", msg)
-		return
-	}
-
-	entry, ok := syncDownloadGet(c.User.UID, params.Context, "setting")
-	if !ok {
-		h.App.Logger().Warn("SettingSyncPageAck: sync download entry not found, sending empty SettingSyncEnd",
-			zap.String(logger.FieldTraceID, c.TraceID),
-			zap.String("context", params.Context),
-			zap.String("vault", params.Vault),
-			zap.Int("pageIndex", params.PageIndex))
-		// Reply with an all-zero SettingSyncEnd carrying vault and context so clients reset pagination
-		// without falsely advancing lastSyncTime or skipping missing pages (PR #492).
-		c.ToResponse(code.Success.WithData(dto.SettingSyncEndMessage{LastTime: 0}).WithVault(params.Vault).WithContext(params.Context), SettingSyncEnd)
-		return
-	}
-
-	handlePageAck(c, entry, params.PageIndex, "setting", h.App.Logger(), c.TraceID)
+	h.receiveSyncPageAck(c, msg, "setting", SettingSyncEnd, dto.SettingSyncEndMessage{})
 }
 
-// SettingClear handles clear all settings messages
-// SettingClear 处理清理所有配置消息
+// SettingClear rejects legacy unconditional WS setting clear requests in favor of conditional commits.
 func (h *SettingWSHandler) SettingClear(c *pkgapp.WebsocketClient, msg *pkgapp.WebSocketMessage) {
-	params := &dto.SettingClearRequest{}
-	valid, errs := c.BindAndValidWithAction(msg.Type, msg.Data, params)
-	if !valid {
-		h.respondErrorWithData(c, code.ErrorInvalidParams.WithDetails(errs.ErrorsToString()), errs, errs.MapsToString(), "websocket_router.setting.SettingClear.BindAndValid", msg)
-		return
-	}
-
-	ctx := c.Context()
-
-	pkgapp.NoteModifyLog(c.TraceID, c.User.UID, "SettingClear", "", params.Vault)
-
-	err := h.App.GetSettingService(c.ClientType(), c.ClientName(), c.ClientVersion()).ClearByVault(ctx, c.User.UID, params.Vault)
-	if err != nil {
-		h.respondError(c, code.ErrorSettingDeleteFailed, err, "websocket_router.setting.SettingClear.ClearByVault", msg)
-		return
-	}
-
-	// Broadcast clearing to other clients with vault info
-	c.BroadcastResponse(code.Success.WithData(nil).WithVault(params.Vault), false, SettingSyncClear)
+	h.rejectLegacyWrite(c, SettingReceiveClear, msg, "COMMIT_REQUIRED")
 }
 
 // SettingRePush handles setting missing pull request
@@ -718,7 +366,6 @@ func (h *SettingWSHandler) SettingRePush(c *pkgapp.WebsocketClient, msg *pkgapp.
 	pkgapp.NoteModifyLog(c.TraceID, c.User.UID, "SettingRePush", params.Path, params.Vault)
 
 	ctx := c.Context()
-	h.App.VaultService.GetOrCreate(ctx, c.User.UID, params.Vault)
 
 	setting, err := h.App.GetSettingService(c.ClientType(), c.ClientName(), c.ClientVersion()).Get(ctx, c.User.UID, params)
 	if err != nil {

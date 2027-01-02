@@ -43,21 +43,19 @@ func init() {
 	})
 }
 
-// db returns the *gorm.DB for sync_log in the user's database, with thread-safe one-time AutoMigrate via QueryWithOnceInit.
-// db 返回用户库中 sync_log 对应的 *gorm.DB，通过 QueryWithOnceInit 确保并发安全地只迁移一次。
+// db returns the *gorm.DB for sync_log in the user's database, with thread-safe one-time AutoMigrate via modelDB.
+// db 返回用户库中 sync_log 对应的 *gorm.DB，通过 modelDB 确保并发安全地只迁移一次。
 func (r *syncLogRepository) db(uid int64) *gorm.DB {
-	key := r.GetKey(uid)
-	r.dao.QueryWithOnceInit(func(g *gorm.DB) {
-		model.AutoMigrate(g, "SyncLog")
-	}, key+"#syncLog", key)
-	return r.dao.ResolveDB(key)
+	return r.dao.modelDB(r.GetKey(uid), "SyncLog")
 }
 
 // Create stores a new sync log entry
 // Create 存储一条新的同步日志
 func (r *syncLogRepository) Create(ctx context.Context, log *domain.SyncLog, uid int64) error {
 	return r.dao.ExecuteWriteWithRetry(ctx, uid, r, func(db *gorm.DB) error {
-		r.db(uid)
+		if err := r.dao.ensureModel(db, r.GetKey(uid), "SyncLog"); err != nil {
+			return err
+		}
 		m := &model.SyncLog{
 			UID:           log.UID,
 			VaultID:       log.VaultID,
@@ -88,7 +86,9 @@ func (r *syncLogRepository) CreateBatch(ctx context.Context, logs []*domain.Sync
 		return nil
 	}
 	return r.dao.ExecuteWriteWithRetry(ctx, uid, r, func(db *gorm.DB) error {
-		r.db(uid)
+		if err := r.dao.ensureModel(db, r.GetKey(uid), "SyncLog"); err != nil {
+			return err
+		}
 		ms := make([]*model.SyncLog, 0, len(logs))
 		for _, log := range logs {
 			m := &model.SyncLog{
@@ -203,7 +203,9 @@ func (r *syncLogRepository) ListByVault(ctx context.Context, uid int64, vaultID 
 // CleanupByTime 清理指定用户在指定时间戳之前的同步日志
 func (r *syncLogRepository) CleanupByTime(ctx context.Context, timestamp int64, uid int64) error {
 	return r.dao.ExecuteWrite(ctx, uid, r, func(db *gorm.DB) error {
-		r.db(uid)
+		if err := r.dao.ensureModel(db, r.GetKey(uid), "SyncLog"); err != nil {
+			return err
+		}
 		return db.Where("created_at < ?", timex.Time(time.UnixMilli(timestamp))).Delete(&model.SyncLog{}).Error
 	})
 }
@@ -231,7 +233,9 @@ func (r *syncLogRepository) CleanupByTimeAll(ctx context.Context, timestamp int6
 // DeleteByVaultID 删除指定仓库的所有同步日志
 func (r *syncLogRepository) DeleteByVaultID(ctx context.Context, vaultID, uid int64) error {
 	return r.dao.ExecuteWrite(ctx, uid, r, func(db *gorm.DB) error {
-		r.db(uid)
+		if err := r.dao.ensureModel(db, r.GetKey(uid), "SyncLog"); err != nil {
+			return err
+		}
 		return db.Where("vault_id = ?", vaultID).Delete(&model.SyncLog{}).Error
 	})
 }

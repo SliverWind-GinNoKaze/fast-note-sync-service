@@ -24,7 +24,7 @@ func (*NoteFTS) TableName() string {
 type NoteFTSToken struct {
 	ID     int64  `gorm:"column:id;primaryKey;autoIncrement"`
 	NoteID int64  `gorm:"column:note_id;index:idx_fts_note_id;index:idx_fts_token_note_id,priority:2"`
-	Token  string `gorm:"column:token;type:text;index:idx_fts_token;index:idx_fts_token_note_id,priority:1"`
+	Token  string `gorm:"column:token;type:text;index:idx_fts_token,length:191;index:idx_fts_token_note_id,priority:1,length:191"`
 }
 
 func (*NoteFTSToken) TableName() string {

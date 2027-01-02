@@ -109,9 +109,9 @@ func TestDao_GetOrCreateDB_ConcurrentNoRace(t *testing.T) {
 	wg.Wait()
 }
 
-// TestDao_QueryWithOnceInit_WaitsForInitCompletion verifies that concurrent callers
-// to QueryWithOnceInit all block until the single initialization callback completes.
-func TestDao_QueryWithOnceInit_WaitsForInitCompletion(t *testing.T) {
+// TestDao_InitSchema_WaitsForInitCompletion verifies that concurrent callers
+// to InitSchema all block until the single initialization callback completes.
+func TestDao_InitSchema_WaitsForInitCompletion(t *testing.T) {
 	daoInst, _, cleanup := setupCoreDaoTestEnv(t)
 	defer cleanup()
 
@@ -127,13 +127,16 @@ func TestDao_QueryWithOnceInit_WaitsForInitCompletion(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-startCh
-			q := daoInst.QueryWithOnceInit(func(g *gorm.DB) {
+			err := daoInst.initSchema("once_test#vault", func() error {
 				initCalls.Add(1)
 				time.Sleep(40 * time.Millisecond)
-				require.NoError(t, model.AutoMigrate(g, "Vault"))
+				if err := model.AutoMigrate(daoInst.ResolveDB("user_vault_99"), "Vault"); err != nil {
+					return err
+				}
 				initCompleted.Store(true)
-			}, "once_test#vault", "user_vault_99")
-			assert.NotNil(t, q)
+				return nil
+			})
+			assert.NoError(t, err)
 			assert.True(t, initCompleted.Load(), "caller must not return before init finishes")
 		}()
 	}
@@ -232,4 +235,42 @@ func TestDao_SaveContentToFile_AtomicWrite(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, entries, 1, "no temporary files should remain after atomic SaveContentToFile")
 	assert.Equal(t, "content.txt", entries[0].Name())
+}
+
+func TestDeferredStatsDoNotOpenUserDBAfterCancellation(t *testing.T) {
+	t.Chdir(t.TempDir())
+	lifetime, cancel := context.WithCancel(t.Context())
+	d := New(nil, lifetime)
+	cancel()
+	_, err := NewNoteRepository(d).CountSizeSum(context.Background(), 9, 83)
+	require.ErrorIs(t, err, context.Canceled)
+	_, err = NewFileRepository(d).CountSizeSum(context.Background(), 9, 83)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Empty(t, d.KeyDb)
+}
+
+// Simulate a failed DDL statement without closing the shared connection.
+// Both the generated repository and the raw heads query must report the
+// migration failure. Removing the obstacle must suffice to retry in-process.
+func TestDao_SchemaFailureIsLocalAndRetryable(t *testing.T) {
+	d, _, cleanup := setupCoreDaoTestEnv(t)
+	defer cleanup()
+	db := d.ResolveDB("user_setting_71")
+	require.NoError(t, db.Exec("CREATE VIEW setting AS SELECT 3 AS id").Error)
+	repo := NewSettingRepository(d)
+	ctx := context.Background()
+	_, err := repo.GetByID(ctx, 3, 71)
+	require.ErrorContains(t, err, "initialize Setting (user_setting_71)")
+	_, err = d.GetResourceHeads(ctx, 71, 7, "setting", []string{"test.json"})
+	require.ErrorContains(t, err, "initialize Setting (user_setting_71)")
+	require.NoError(t, db.Error)
+	heads, err := d.GetResourceHeads(ctx, 72, 7, "setting", []string{"test.json"})
+	require.NoError(t, err)
+	require.Equal(t, "absent", heads[0].Revision)
+	require.NoError(t, db.Exec("DROP VIEW setting").Error)
+	heads, err = d.GetResourceHeads(ctx, 71, 7, "setting", []string{"test.json"})
+	require.NoError(t, err)
+	require.Equal(t, "absent", heads[0].Revision)
+	_, err = repo.GetByID(ctx, 3, 71)
+	require.ErrorIs(t, err, gorm.ErrRecordNotFound)
 }

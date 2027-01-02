@@ -36,9 +36,7 @@ func init() {
 
 // folder returns the query with auto-migration
 func (r *folderRepository) folder(uid int64) *query.Query {
-	return r.Dao.QueryWithOnceInit(func(g *gorm.DB) {
-		model.AutoMigrate(g, "Folder")
-	}, r.GetKey(uid)+"#folder", r.GetKey(uid))
+	return query.Use(r.Dao.modelDB(r.GetKey(uid), "Folder"))
 }
 
 func (r *folderRepository) GetByID(ctx context.Context, id, uid int64) (*domain.Folder, error) {

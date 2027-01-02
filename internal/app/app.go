@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/haierkeys/fast-note-sync-service/internal/config"
 	"github.com/haierkeys/fast-note-sync-service/internal/service"
 	pkgapp "github.com/haierkeys/fast-note-sync-service/pkg/app"
 	"github.com/haierkeys/fast-note-sync-service/pkg/fileurl"
@@ -367,17 +368,17 @@ func (a *App) Validator() pkgapp.ValidatorInterface {
 
 // SyncProtocolPolicy returns the vNext sync capability & client version gate policy.
 func (a *App) SyncProtocolPolicy() pkgapp.SyncProtocolPolicy {
-	if a == nil || a.config == nil {
-		return pkgapp.SyncProtocolPolicy{}
+	var srv config.ServerConfig
+	if a != nil && a.Infra != nil && a.config != nil {
+		srv = a.config.Server
 	}
-	srv := a.config.Server
 	return pkgapp.SyncProtocolPolicy{
 		NoteCommitEnabled:     srv.NoteCommitEnabled(),
 		ResourceCommitEnabled: srv.ResourceCommitEnabled(),
-		RequireNoteCommit:     srv.RequireNoteCommit,
-		RequireResourceCommit: srv.RequireResourceCommit,
-		MinClientVersion:      srv.MinClientVersion,
-		MinProtocolVersion:    srv.MinProtocolVersion,
+		RequireNoteCommit:     srv.NoteCommitRequired(),
+		RequireResourceCommit: srv.ResourceCommitRequired(),
+		MinClientVersion:      srv.EffectiveMinClientVersion(),
+		MinProtocolVersion:    srv.ProtocolFloor(),
 	}
 }
 

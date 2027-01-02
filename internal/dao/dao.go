@@ -233,41 +233,57 @@ func (d *Dao) WriteQueueManager() *writequeue.Manager {
 	return d.writeQueueMgr
 }
 
-// QueryWithOnceInit 执行带有单次初始化逻辑的数据库查询
-// QueryWithOnceInit executes a database query with once-init logic.
-// 参数说明:
-//   - f func(*gorm.DB): 初始化函数，仅在 onceKey 首次出现时执行 (如 AutoMigrate)
-//   - onceKey string: 用于确保初始化逻辑仅执行一次的唯一标识
-//   - key ...string: 数据库连接标识（可变参数）。不传或为空时使用主数据库；传入时用于路由到特定租户/用户库
-//
-// Parameters:
-//   - f func(*gorm.DB): Initialization function, executed only the first time onceKey is encountered (e.g., AutoMigrate).
-//   - onceKey string: Unique identifier to ensure initialization logic runs only once.
-//   - key ...string: Database connection identifier (variadic). Uses main DB if omitted/empty; uses provided key for tenant/user DB routing.
-func (d *Dao) QueryWithOnceInit(f func(*gorm.DB), onceKey string, key ...string) *query.Query {
-	db := d.ResolveDB(key...)
-	if db == nil {
-		keyName := "default"
-		if len(key) > 0 {
-			keyName = key[0]
+// Share the result with waiters, including the original error. Only successful
+// initialization is cached. A late waiter cannot remove a newer attempt.
+type schemaAttempt struct {
+	once sync.Once
+	err  error
+}
+
+func (d *Dao) initSchema(key string, run func() error) error {
+	entry, ok := d.onceKeys.Load(key)
+	if !ok {
+		entry, _ = d.onceKeys.LoadOrStore(key, &schemaAttempt{})
+	}
+	attempt := entry.(*schemaAttempt)
+	attempt.once.Do(func() { attempt.err = run() })
+	if attempt.err != nil {
+		d.onceKeys.CompareAndDelete(key, attempt)
+	}
+	return attempt.err
+}
+
+func (d *Dao) ensureModel(db *gorm.DB, key, name string) error {
+	return d.initSchema("model:"+key+"#"+name, func() error {
+		if enabled := d.resolveConfig(key).AutoMigrate; enabled != nil && !*enabled {
+			return nil
 		}
-		panic(fmt.Sprintf("数据库 instance 为 nil (key=%s, onceKey=%s),请检查数据库配置和连接", keyName, onceKey))
-	}
-
-	// Construct library-level unique initialization Key
-	// 构造库级唯一的初始化 Key
-	// If a key is provided, it indicates a tenant library, and the key needs to be attached to ensure independent initialization of each tenant library
-	// 如果提供了 key，说明是租户库，需附加 key 以保证每个租户库独立初始化
-	actualOnceKey := onceKey
-	if len(key) > 0 && key[0] != "" {
-		actualOnceKey = onceKey + "@" + key[0]
-	}
-
-	v, _ := d.onceKeys.LoadOrStore(actualOnceKey, &sync.Once{})
-	v.(*sync.Once).Do(func() {
-		f(db)
+		if err := model.AutoMigrate(db, name); err != nil {
+			return fmt.Errorf("initialize %s (%s): %w", name, key, err)
+		}
+		if name == "Note" {
+			return model.CreateNoteFTSTable(db)
+		}
+		return nil
 	})
-	return query.Use(db)
+}
+
+// Errors belong to this caller's GORM session, never the cached connection.
+func (d *Dao) modelDB(key string, names ...string) *gorm.DB {
+	db := d.ResolveDB(key)
+	if db == nil {
+		failed := d.Db.Session(&gorm.Session{})
+		failed.AddError(fmt.Errorf("initialize %v (%s): %w", names, key, gorm.ErrInvalidDB))
+		return failed
+	}
+	for _, name := range names {
+		if err := d.ensureModel(db, key, name); err != nil {
+			failed := db.Session(&gorm.Session{})
+			failed.AddError(err)
+			return failed
+		}
+	}
+	return db
 }
 
 // CleanupConnections cleans up idle database connections
@@ -997,9 +1013,7 @@ func (d *Dao) AutoMigrate(uid int64, modelKey string) error {
 // user gets the user query object (internal method)
 // user 获取用户查询对象（内部方法）
 func (d *Dao) user() *query.Query {
-	return d.QueryWithOnceInit(func(g *gorm.DB) {
-		model.AutoMigrate(g, "User")
-	}, "user#user")
+	return query.Use(d.modelDB("", "User"))
 }
 
 // GetAllUserUIDs retrieves UIDs of all users
@@ -1110,4 +1124,17 @@ func (d *Dao) ensureMysqlDatabase(c config.DatabaseConfig, dbName string) error 
 	}
 
 	return nil
+}
+
+// UpgradeResourceDB uses the same tenant routing as AutoMigrate without
+// migrating the table before the optional upgrade inspection.
+func (d *Dao) UpgradeResourceDB(uid int64, name string) *gorm.DB {
+	if uid <= 0 {
+		return nil
+	}
+	key := d.getModelDBKey(uid, name)
+	if key == "" {
+		return nil
+	}
+	return d.ResolveDB(key)
 }

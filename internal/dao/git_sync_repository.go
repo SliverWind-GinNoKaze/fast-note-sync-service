@@ -10,7 +10,6 @@ import (
 	"github.com/haierkeys/fast-note-sync-service/internal/model"
 	"github.com/haierkeys/fast-note-sync-service/internal/query"
 	"github.com/haierkeys/fast-note-sync-service/pkg/timex"
-	"go.uber.org/zap"
 	"gorm.io/gorm"
 )
 
@@ -44,14 +43,7 @@ func init() {
 }
 
 func (r *gitSyncRepository) gitSync(uid int64) *query.Query {
-	return r.dao.QueryWithOnceInit(func(g *gorm.DB) {
-		if err := model.AutoMigrate(g, "GitSyncConfig"); err != nil {
-			r.dao.Logger().Error("AutoMigrate GitSyncConfig failed", zap.Int64("uid", uid), zap.Error(err))
-		}
-		if err := model.AutoMigrate(g, "GitSyncHistory"); err != nil {
-			r.dao.Logger().Error("AutoMigrate GitSyncHistory failed", zap.Int64("uid", uid), zap.Error(err))
-		}
-	}, r.GetKey(uid)+"#git_sync", r.GetKey(uid))
+	return query.Use(r.dao.modelDB(r.GetKey(uid), "GitSyncConfig", "GitSyncHistory"))
 }
 
 func (r *gitSyncRepository) historyToDomain(m *model.GitSyncHistory) *domain.GitSyncHistory {

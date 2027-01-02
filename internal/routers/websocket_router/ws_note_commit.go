@@ -18,10 +18,6 @@ func (h *NoteWSHandler) NoteCommit(c *pkgapp.WebsocketClient, msg *pkgapp.WebSoc
 		fail(code.ErrorInvalidParams)
 		return
 	}
-	if cfg := h.App.Config(); cfg == nil || !cfg.Server.NoteCommitEnabled() {
-		fail(code.ErrorInvalidParams.WithDetails("NOTE_COMMIT_DISABLED"))
-		return
-	}
 	svc, ok := h.App.GetNoteService(c.ClientType(), c.ClientName(), c.ClientVersion()).(service.NoteCommitService)
 	if !ok {
 		fail(code.ErrorNoteModifyOrCreateFailed)

@@ -3,7 +3,6 @@ package websocket_router
 import (
 	"context"
 	"errors"
-	"fmt"
 	"sync"
 	"time"
 
@@ -16,8 +15,49 @@ import (
 	"go.uber.org/zap"
 )
 
+// Publish all page state before SyncEnd. An immediate PageAck(-1) can
+// otherwise race the download cache registration (#498).
+func (h *WSHandler) prepareSyncPages(c *pkgapp.WebsocketClient, kind, msgCtx, vault string, queue []dto.WSQueuedMessage,
+	fill func(context.Context, int64) (string, error)) {
+	if len(queue) == 0 {
+		return
+	}
+	cfg := h.App.Config().App
+	size := cfg.SyncDownChunkNum
+	if size <= 0 {
+		size = 50
+	}
+	window := 0
+	if c.ProtoVersion >= 2 {
+		window = cfg.PipelineWindowDownClamped()
+	}
+	syncDownloadStore(c.User.UID, msgCtx, kind, &syncDownloadEntry{
+		UID: c.User.UID, Context: msgCtx, TypeName: kind, Vault: vault, MessageQueue: queue,
+		PageSize: size, Window: window, ConnDone: connDoneChan(c), FillContent: fill,
+	})
+}
+
+// A lost cache entry cannot advance the client's checkpoint. The zero
+// SyncEnd uses the resource's wire type for both JSON and Protobuf.
+func (h *WSHandler) receiveSyncPageAck(c *pkgapp.WebsocketClient, msg *pkgapp.WebSocketMessage, kind, endAction string, emptyEnd any) {
+	params := &dto.SyncPageAckRequest{}
+	if valid, errs := c.BindAndValidWithAction(msg.Type, msg.Data, params); !valid {
+		h.respondErrorWithData(c, code.ErrorInvalidParams.WithDetails(errs.ErrorsToString()), errs, errs.MapsToString(),
+			"websocket_router."+kind+"."+msg.Type+".BindAndValid", msg)
+		return
+	}
+	entry, ok := syncDownloadGet(roundKey(c, params.Context, kind))
+	if !ok || entry.Vault != params.Vault {
+		h.App.Logger().Warn("no matching sync page cache, sending empty "+endAction,
+			zap.String(logger.FieldTraceID, c.TraceID), zap.String("context", params.Context),
+			zap.String("vault", params.Vault), zap.Int("pageIndex", params.PageIndex))
+		c.ToResponse(code.Success.WithData(emptyEnd).WithVault(params.Vault).WithContext(params.Context), endAction)
+		return
+	}
+	handlePageAck(c, entry, params.PageIndex, kind, h.App.Logger(), c.TraceID)
+}
+
 // syncDownloadEntry 单个类型的分页下载缓存条目
-// key 格式："{uid}_{context}_{type}"，例如 "1_uuid-xxx_note"、"1_uuid-xxx_file"
 type syncDownloadEntry struct {
 	mu           sync.Mutex            // 互斥锁保护并发读取与翻页
 	UID          int64                 // 用户 ID，用于多用户缓存隔离
@@ -66,20 +106,6 @@ func (e *syncDownloadEntry) isCompleted() bool {
 	return !e.completedAt.IsZero()
 }
 
-// isConnClosedLocked checks whether the bound connection has closed.
-// Returns false when ConnDone is nil (no connection bound). Caller should hold e.mu or only read immutable ConnDone.
-func (e *syncDownloadEntry) isConnClosed() bool {
-	if e.ConnDone == nil {
-		return false
-	}
-	select {
-	case <-e.ConnDone:
-		return true
-	default:
-		return false
-	}
-}
-
 // connDoneChan returns c.Context().Done() safely, or nil if c/WsCtx is nil.
 func connDoneChan(c *pkgapp.WebsocketClient) <-chan struct{} {
 	if c == nil || c.WsCtx == nil {
@@ -119,42 +145,24 @@ func init() {
 //   - Active entries whose bound connection has closed are cleaned up promptly.
 //   - Unbound entries (ConnDone == nil) fall back to syncDownloadCacheTTL (10m).
 func cleanupExpiredDownloadEntries(now time.Time) {
-	syncDownloadCacheMap.Range(func(k, v interface{}) bool {
+	syncDownloadCacheMap.Range(func(k, v any) bool {
 		entry := v.(*syncDownloadEntry)
 		entry.mu.Lock()
-		completedAt := entry.completedAt
-		updatedAt := entry.UpdatedAt
-		connDone := entry.ConnDone
-		connClosed := entry.isConnClosed()
-		entry.mu.Unlock()
-
-		if !completedAt.IsZero() {
-			if now.Sub(completedAt) > syncDownloadCompletedTTL || (connDone != nil && connClosed) {
-				syncDownloadCacheMap.Delete(k)
-			}
-			return true
+		defer entry.mu.Unlock()
+		since, ttl := entry.UpdatedAt, syncDownloadCacheTTL
+		if !entry.completedAt.IsZero() {
+			since, ttl = entry.completedAt, syncDownloadCompletedTTL
+		} else if entry.ConnDone != nil {
+			ttl = syncDownloadCacheMaxIdle
 		}
-
-		if connDone != nil {
-			if connClosed || now.Sub(updatedAt) > syncDownloadCacheMaxIdle {
-				syncDownloadCacheMap.Delete(k)
-			}
-			return true
-		}
-
-		if now.Sub(updatedAt) > syncDownloadCacheTTL {
-			syncDownloadCacheMap.Delete(k)
+		if connectionClosed(entry.ConnDone) || now.Sub(since) > ttl {
+			syncDownloadCacheMap.CompareAndDelete(k, entry)
 		}
 		return true
 	})
 }
 
-func syncDownloadKey(uid int64, context, typeName string) string {
-	return fmt.Sprintf("%d_%s_%s", uid, context, typeName)
-}
-
-func syncDownloadGet(uid int64, context, typeName string) (*syncDownloadEntry, bool) {
-	key := syncDownloadKey(uid, context, typeName)
+func syncDownloadGet(key syncCacheKey) (*syncDownloadEntry, bool) {
 	val, ok := syncDownloadCacheMap.Load(key)
 	if !ok {
 		return nil, false
@@ -163,17 +171,11 @@ func syncDownloadGet(uid int64, context, typeName string) (*syncDownloadEntry, b
 }
 
 func syncDownloadStore(uid int64, context, typeName string, entry *syncDownloadEntry) {
-	key := syncDownloadKey(uid, context, typeName)
 	entry.mu.Lock()
 	entry.UID = uid
 	entry.UpdatedAt = time.Now()
 	entry.mu.Unlock()
-	syncDownloadCacheMap.Store(key, entry)
-}
-
-func syncDownloadDelete(uid int64, context, typeName string) {
-	key := syncDownloadKey(uid, context, typeName)
-	syncDownloadCacheMap.Delete(key)
+	syncDownloadCacheMap.Store(syncCacheKey{uid, context, typeName, entry.ConnDone}, entry)
 }
 
 func pageActionForType(typeName string) (WebSocketSendAction, bool) {

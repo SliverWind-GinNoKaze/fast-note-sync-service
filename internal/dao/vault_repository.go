@@ -43,9 +43,7 @@ func init() {
 // vault gets the vault query object
 // vault 获取保险库查询对象
 func (r *vaultRepository) vault(uid int64) *query.Query {
-	return r.dao.QueryWithOnceInit(func(g *gorm.DB) {
-		model.AutoMigrate(g, "Vault")
-	}, r.GetKey(uid)+"#vault", r.GetKey(uid))
+	return query.Use(r.dao.modelDB(r.GetKey(uid), "Vault"))
 }
 
 // toDomain converts database model to domain model

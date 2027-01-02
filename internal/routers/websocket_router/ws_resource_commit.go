@@ -131,10 +131,6 @@ func (h *WSHandler) bindResource(c *pkgapp.WebsocketClient, msg *pkgapp.WebSocke
 		h.resourceFailure(c, &p, action, code.ErrorInvalidParams)
 		return nil
 	}
-	if cfg := h.App.Config(); cfg == nil || !cfg.Server.ResourceCommitEnabled() {
-		h.resourceFailure(c, &p, action, code.ErrorInvalidParams.WithDetails("RESOURCE_COMMIT_DISABLED"))
-		return nil
-	}
 	if p.PathHash == "" {
 		p.PathHash = util.EncodeHash32(p.Path)
 	}
@@ -214,7 +210,7 @@ func (h *FileWSHandler) finishFileCommit(c *pkgapp.WebsocketClient, p *dto.NoteM
 			h.resourceFailure(c, p, FileCommitAck, err)
 			return
 		}
-		c.ToResponse(code.Success.WithData(dto.FileSyncUploadMessage{Path: p.Path, PathHash: p.PathHash, SessionID: session.ID, ChunkSize: session.ChunkSize}).WithVault(p.Vault).WithContext(p.Context), FileUpload)
+		c.ToResponse(code.Success.WithData(dto.FileSyncUploadMessage{Path: p.Path, PathHash: p.PathHash, SessionID: session.ID, ChunkSize: session.ChunkSize, ClientOpID: p.ClientOpID}).WithVault(p.Vault).WithContext(p.Context), FileUpload)
 		return
 	}
 	if err != nil {

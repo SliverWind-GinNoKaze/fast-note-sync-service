@@ -126,23 +126,19 @@ func getTableDefaultValueTags(db *gorm.DB, table string) []gen.ModelOpt {
 				tag.Remove("type")
 			}
 
-			// 3. 处理 MySQL 索引长度限制 (Error 1071)
-			// 注意：GormTag 可能为 map[string][]string 或 map[string]string。
-			// 这里通过 key 检查判断索引。
-			isIndexed := false
-			indexKeys := []string{"index", "uniqueIndex", "unique_index"}
-			for _, k := range indexKeys {
-				if v, exists := tag[k]; exists {
-					if len(v) > 0 {
-						isIndexed = true
-						break
-					}
-				}
-			}
-
-			if isIndexed && (strings.ToUpper(dbType) == "TEXT" || strings.ToUpper(dbType) == "LONGTEXT" || dbType == "text") {
+			// Preserve full paths. Only non-unique MySQL index entries need a
+			// prefix (utf8mb4 can take four bytes per character). SQLite and
+			// PostgreSQL ignore the index length and use the full column.
+			indexes := tag["index"]
+			indexed := len(indexes)+len(tag["uniqueIndex"])+len(tag["unique_index"]) > 0
+			if indexed && (dbType == "text" || dbType == "longtext") {
 				if strings.Contains(strings.ToLower(fieldName), "path") {
 					tag.Set("type", "varchar(1024)")
+					for i, option := range indexes {
+						if !strings.Contains(option, "length:") {
+							indexes[i] = option + ",length:191"
+						}
+					}
 				} else {
 					tag.Set("type", "varchar(255)")
 				}

@@ -1,6 +1,6 @@
 [简体中文](docs/README.zh-CN.md) / [English](README.md) / [日本語](docs/README.ja.md) / [한국어](docs/README.ko.md) / [繁體中文](docs/README.zh-TW.md)
 
-<h1 align="center">Fast Note Sync Service (Altered v3.10.256)</h1>
+<h1 align="center">Fast Note Sync Service (Altered v4.0.0 · next development build)</h1>
 
 <p align="center">
   <strong>High-performance, low-latency note synchronization, WebGUI administration, REST API, and native MCP server platform</strong>
@@ -186,6 +186,14 @@ Management commands once installed via script: `fns [install|uninstall|start|sto
 2. **Initial Setup**: Register an account on your first visit. *(Security notice: If exposed to the public internet, immediately set `user.register-is-enable: false` and configure `user.admin-uid` to your account's UID, e.g. `1`, in `config.yaml` after creating your initial account. When `admin-uid > 0`, local filesystem backup `localfs` is also restricted to the admin user.)*
 3. **Configure Client**: Log in to the admin panel and click **"Copy API Config"**.
 4. **Connect to Obsidian**: Open the Obsidian plugin Setup Wizard or settings page and paste the configuration you just copied.
+
+## Optional SQLite review after an upgrade
+
+**Keep the current settings if you may need to downgrade.** Normal migrations still run. No client can approve cleanup for the server. SQLite with default table names and automatic migration enabled records eligible differences on upgrade.
+
+After stopping the service, run `fast-note-sync-service upgrade --review-fields` from the original working directory with the same configuration. Review the affected accounts. Enter keeps the existing data and only `YES` followed by Enter approves changes. This choice is specific to the current release.
+
+The review can populate missing path hashes and remove unused, nullable columns only when every value is NULL. Each affected database has its own backup and transaction. Allow enough disk space and protect the private copies under `config/backup-*`. These copies cover only the reviewed databases after normal migrations. Keep a separate full pre-upgrade backup. Restoring an older copy loses later writes. Stop the service and preserve the current database and its logs first. Never mix a restored database with newer WAL or SHM files.
 
 ## ⚙️ Configuration & Reverse Proxy
 

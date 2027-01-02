@@ -44,11 +44,7 @@ func init() {
 }
 
 func (r *settingHistoryRepository) db(uid int64) *gorm.DB {
-	key := r.GetKey(uid)
-	r.dao.QueryWithOnceInit(func(g *gorm.DB) {
-		model.AutoMigrate(g, "SettingHistory")
-	}, key+"#settingHistory", key)
-	return r.dao.ResolveDB(key)
+	return r.dao.modelDB(r.GetKey(uid), "SettingHistory")
 }
 
 func (r *settingHistoryRepository) toDomain(m *model.SettingHistory, uid int64, loadContent bool) (*domain.SettingHistory, error) {

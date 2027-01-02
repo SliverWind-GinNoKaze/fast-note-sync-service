@@ -40,7 +40,9 @@ func (r *noteRepository) CommitNote(ctx context.Context, uid int64, opID, expect
 	receipt := operationReceipt(uid, n.VaultID, opID, "NoteCommit/1", n.Ctime, n.Mtime, n.Path, expected, n.Content)
 	var replay bool
 	err := r.dao.ExecuteWriteWithRetry(ctx, uid, r, func(db *gorm.DB) error {
-		r.note(uid)
+		if err := r.dao.ensureModel(db, r.GetKey(uid), "Note"); err != nil {
+			return err
+		}
 		attemptNote := n
 		attemptReceipt := receipt
 		var m *model.Note

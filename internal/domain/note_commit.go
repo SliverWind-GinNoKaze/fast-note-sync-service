@@ -52,6 +52,9 @@ func (e *PreconditionError) Unwrap() error {
 	return ErrPrecondition
 }
 
+// MaxResourceHeadsBatch is the shared WebSocket and DAO lookup bound.
+const MaxResourceHeadsBatch = 200
+
 // ResourceHead describes the authoritative current state and canonical revision of a single path.
 type ResourceHead struct {
 	Path        string `json:"path"`

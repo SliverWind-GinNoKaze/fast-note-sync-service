@@ -42,10 +42,7 @@ func init() {
 // noteLink gets the note link query object
 // noteLink 获取笔记链接查询对象
 func (r *noteLinkRepository) noteLink(uid int64) *query.Query {
-	key := r.GetKey(uid)
-	return r.dao.QueryWithOnceInit(func(g *gorm.DB) {
-		model.AutoMigrate(g, "NoteLink")
-	}, key+"#noteLink", key)
+	return query.Use(r.dao.modelDB(r.GetKey(uid), "NoteLink"))
 }
 
 // toDomain converts database model to domain model

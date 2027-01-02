@@ -36,7 +36,7 @@ func NewMessageInterceptor(appContainer *app.App) func(*pkgapp.WebsocketClient, 
 		if !checkRBAC(appContainer, c, msg, logger) {
 			return false
 		}
-		return allowLegacyAction(appContainer, c, msg)
+		return allowLegacyAction(c, msg)
 	}
 }
 
@@ -569,24 +569,50 @@ func isCommitAction(action string) bool {
 	return false
 }
 
-func allowLegacyAction(a *app.App, c *pkgapp.WebsocketClient, msg *pkgapp.WebSocketMessage) bool {
-	if a == nil || a.Config() == nil {
+func isLegacyWriteAction(action string) bool {
+	switch action {
+	case NoteReceiveCheck, NoteReceiveModify, NoteReceiveDelete, NoteReceiveRename,
+		FileReceiveUploadCheck, FileReceiveDelete, FileReceiveRename,
+		SettingReceiveCheck, SettingReceiveModify, SettingReceiveDelete, SettingReceiveClear,
+		FolderReceiveModify, FolderReceiveDelete, FolderReceiveRename:
 		return true
 	}
-	cfg := a.Config().Server
-	switch msg.Type {
-	case NoteReceiveDelete, NoteReceiveRename:
-		if !cfg.RequireNoteCommit {
-			return true
+	return false
+}
+
+func rejectLegacyWrite(c *pkgapp.WebsocketClient, action string, data []byte, reason string) {
+	vault, path, _, _, _, msgCtx, _ := ExtractMsgMeta(c.UseProtobuf(), action, data)
+	resp := code.ErrorInvalidParams.WithDetails(reason)
+	if vault != "" {
+		resp = resp.WithVault(vault)
+	}
+	if path != "" {
+		resp = resp.WithPath(path)
+	}
+	if msgCtx != "" {
+		resp = resp.WithContext(msgCtx)
+	}
+	if clientOpID := ExtractClientOpID(c.UseProtobuf(), action, data); clientOpID != "" {
+		resp = resp.WithClientOpID(clientOpID)
+	}
+	c.ToResponse(resp, resolveAckAction(action))
+}
+
+func (h *WSHandler) rejectLegacyWrite(c *pkgapp.WebsocketClient, action string, msg *pkgapp.WebSocketMessage, reason string) {
+	var data []byte
+	if msg != nil {
+		if msg.Type != "" {
+			action = msg.Type
 		}
-	case FileReceiveUploadCheck, SettingReceiveModify, FolderReceiveModify, FileReceiveDelete, FileReceiveRename, FolderReceiveDelete, FolderReceiveRename, SettingReceiveDelete, SettingReceiveClear:
-		if !cfg.RequireResourceCommit {
-			return true
-		}
-	default:
+		data = msg.Data
+	}
+	rejectLegacyWrite(c, action, data, reason)
+}
+
+func allowLegacyAction(c *pkgapp.WebsocketClient, msg *pkgapp.WebSocketMessage) bool {
+	if !isLegacyWriteAction(msg.Type) {
 		return true
 	}
-	vault, path, _, _, _, ctx, _ := ExtractMsgMeta(c.UseProtobuf(), msg.Type, msg.Data)
-	c.ToResponse(code.ErrorInvalidParams.WithVault(vault).WithPath(path).WithContext(ctx).WithClientOpID(ExtractClientOpID(c.UseProtobuf(), msg.Type, msg.Data)).WithDetails("COMMIT_REQUIRED"), resolveAckAction(msg.Type))
+	rejectLegacyWrite(c, msg.Type, msg.Data, "COMMIT_REQUIRED")
 	return false
 }

@@ -26,10 +26,11 @@ type FileSyncEndMessage struct {
 // FileSyncUploadMessage defines the message structure informing client that file upload is needed
 // FileSyncUploadMessage 定义服务端通知客户端需要上传文件的消息结构
 type FileSyncUploadMessage struct {
-	Path      string `json:"path" example:"Image.png"`        // File path // 文件路径
-	PathHash  string `json:"pathHash" example:"fhash123"`     // Path hash // 路径哈希值
-	SessionID string `json:"sessionId" example:"sess_123456"` // Session ID // 会话 ID
-	ChunkSize int64  `json:"chunkSize" example:"1048576"`     // Chunk size // 分块大小
+	Path       string `json:"path" example:"Image.png"`        // File path // 文件路径
+	PathHash   string `json:"pathHash" example:"fhash123"`     // Path hash // 路径哈希值
+	SessionID  string `json:"sessionId" example:"sess_123456"` // Session ID // 会话 ID
+	ChunkSize  int64  `json:"chunkSize" example:"1048576"`     // Chunk size // 分块大小
+	ClientOpID string `json:"clientOpId,omitempty"`            // Client operation ID from FileCommit // 来自 FileCommit 的客户端操作 ID
 }
 
 // FileSyncDownloadMessage defines the message structure informing client that file download is ready
