@@ -77,6 +77,8 @@ CREATE INDEX "idx_vault_id_updated_timestamp" ON "note" ("vault_id", "updated_ti
 
 CREATE INDEX `idx_vault_id_path` ON `note`(`vault_id`, `path`);
 
+CREATE INDEX `idx_vault_id_path_hash` ON `note`(`vault_id`, `path_hash`);
+
 DROP TABLE IF EXISTS "note_history";
 
 CREATE TABLE "note_history" (

@@ -3,11 +3,13 @@ package dao
 import (
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/glebarez/sqlite"
 	"github.com/haierkeys/fast-note-sync-service/internal/domain"
+	"github.com/haierkeys/fast-note-sync-service/internal/model"
 	"github.com/haierkeys/fast-note-sync-service/pkg/util"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/mysql"
@@ -21,7 +23,7 @@ func (name headTestTable) TableName() string { return string(name) }
 
 // Use dedicated test databases. The fixture creates and drops only its own
 // uniquely named table. No application tables, tenant migrations or files.
-func openHeadTestDB(t testing.TB, dialect string) (*gorm.DB, headTestTable) {
+func openHeadEngine(t testing.TB, dialect string) *gorm.DB {
 	t.Helper()
 	var driver gorm.Dialector
 	switch dialect {
@@ -45,6 +47,12 @@ func openHeadTestDB(t testing.TB, dialect string) (*gorm.DB, headTestTable) {
 	pool, err := db.DB()
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = pool.Close() })
+	return db
+}
+
+func openHeadTestDB(t testing.TB, dialect string) (*gorm.DB, headTestTable) {
+	t.Helper()
+	db := openHeadEngine(t, dialect)
 	name := fmt.Sprintf("fns_heads_%d", time.Now().UnixNano())
 	collate := ""
 	if dialect == "mysql" {
@@ -64,6 +72,47 @@ func testHeads(paths []string) []domain.ResourceHead {
 		heads[i] = domain.ResourceHead{Path: p, PathHash: util.EncodeHash32(p), Revision: "absent"}
 	}
 	return heads
+}
+
+// The compact comparison fixture below cannot detect invalid production DDL.
+// Exercise the real models, including every composite folder index.
+func TestResourceHeadsMySQLModels(t *testing.T) {
+	db := openHeadEngine(t, "mysql")
+	for _, tc := range []struct {
+		kind  string
+		model any
+	}{
+		{"note", &model.Note{}}, {"file", &model.File{}}, {"setting", &model.Setting{}}, {"folder", &model.Folder{}},
+		{"link", &model.NoteLink{}}, {"token", &model.NoteFTSToken{}},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			name := fmt.Sprintf("fns_model_%d", time.Now().UnixNano())
+			require.NoError(t, db.Table(name).Set("gorm:table_options", "ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci").Migrator().CreateTable(tc.model))
+			t.Cleanup(func() { require.NoError(t, db.Exec("DROP TABLE "+name).Error) })
+			if tc.kind == "link" || tc.kind == "token" {
+				return
+			}
+
+			prefix := strings.Repeat("长", 800)
+			paths := []string{prefix + "A", prefix + "B", prefix + "C", prefix + "a"}
+			for i, path := range paths[:2] {
+				require.NoError(t, db.Table(name).Create(map[string]any{"id": i + 1, "vault_id": 7, "path": path, "path_hash": util.EncodeHash32(path), "action": "delete"}).Error)
+			}
+			// A second migration must preserve existing rows and full path lengths.
+			require.NoError(t, db.Table(name).AutoMigrate(tc.model))
+			heads := testHeads(paths)
+			rows, err := lookupHeadRows(db, headTestTable(name), 7, tc.kind, heads)
+			require.NoError(t, err)
+			for i, path := range paths[:2] {
+				require.NotNil(t, rows[i])
+				require.Equal(t, path, rows[i].Path)
+			}
+			require.Nil(t, rows[2])
+			require.Equal(t, "absent", heads[2].Revision)
+			require.Nil(t, rows[3])
+			require.Empty(t, heads[3].Revision, "a case-insensitive match with a different hash is ambiguous")
+		})
+	}
 }
 
 func TestResourceHeadsNativeCollation(t *testing.T) {
