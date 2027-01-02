@@ -21,7 +21,7 @@ import (
 
 func connectTestPeer(t *testing.T, h *testWSHarness, uid int64, useProtobuf bool) *captureClientHandler {
 	t.Helper()
-	wsURL := "ws" + strings.TrimPrefix(h.HTTPServer.URL, "http") + "/ws?client=obsidianPlugin&clientName=PeerDevice&clientVersion=2.4.1"
+	wsURL := "ws" + strings.TrimPrefix(h.HTTPServer.URL, "http") + "/ws?client=obsidianPlugin&clientName=PeerDevice&clientVersion=4.0.0"
 	if useProtobuf {
 		wsURL += "&protocol=protobuf&pv=3&pb=1"
 	} else {

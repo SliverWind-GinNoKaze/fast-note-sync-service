@@ -1,5 +1,15 @@
 package config
 
+import (
+	"strings"
+
+	"golang.org/x/mod/semver"
+)
+
+// DefaultMinClientVersion is the built-in minimum sync plugin semver for 4.0.0 strict servers.
+// Earlier 3.x clients (even with pv=3) do not implement the 4.0.0 pull-only / strict commit contract.
+const DefaultMinClientVersion = "4.0.0"
+
 // ServerConfig server configuration
 // ServerConfig 服务器配置
 type ServerConfig struct {
@@ -10,8 +20,9 @@ type ServerConfig struct {
 	RequireNoteCommit bool `yaml:"require-note-commit"`
 	// RequireResourceCommit is retained for YAML backward compatibility with earlier releases.
 	RequireResourceCommit bool `yaml:"require-resource-commit"`
-	// MinClientVersion enforces a minimum plugin semver (e.g. "3.3.0") before any WS sync or write.
-	// Empty disables the client version gate.
+	// MinClientVersion enforces a minimum plugin semver before any WS sync or write.
+	// EffectiveMinClientVersion floors empty or older values at DefaultMinClientVersion ("4.0.0")
+	// while allowing administrators to raise the floor higher (e.g. "4.1.0").
 	MinClientVersion string `yaml:"min-client-version"`
 	// MinProtocolVersion enforces a minimum WS handshake protocol version (pv, floor >= 3) before any sync or write.
 	MinProtocolVersion int `yaml:"min-protocol-version"`
@@ -76,3 +87,21 @@ func (c ServerConfig) ResourceCommitRequired() bool { return true }
 
 // ProtocolFloor returns the effective minimum WS protocol version (always at least 3).
 func (c ServerConfig) ProtocolFloor() int { return max(3, c.MinProtocolVersion) }
+
+// EffectiveMinClientVersion returns the effective minimum sync plugin semver
+// (always at least DefaultMinClientVersion "4.0.0", allowing higher administrator overrides).
+func (c ServerConfig) EffectiveMinClientVersion() string {
+	const floor = "v" + DefaultMinClientVersion
+	v := strings.TrimSpace(c.MinClientVersion)
+	if v != "" {
+		if strings.HasPrefix(v, "V") {
+			v = "v" + v[1:]
+		} else if !strings.HasPrefix(v, "v") {
+			v = "v" + v
+		}
+		if semver.IsValid(v) && semver.Compare(v, floor) > 0 {
+			return strings.TrimPrefix(v, "v")
+		}
+	}
+	return DefaultMinClientVersion
+}

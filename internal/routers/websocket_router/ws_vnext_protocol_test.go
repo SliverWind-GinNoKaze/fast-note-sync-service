@@ -508,19 +508,43 @@ func TestVNext_InterceptorVersionGateAndResourceHeadsRBAC(t *testing.T) {
 	require.False(t, fDenied.Res.Status)
 	require.Equal(t, code.ErrorAuthTokenScopeRestricted.Code(), fDenied.Res.Code)
 
-	// Interceptor rejects version-gated client BEFORE any write
-	a.Config().Server.MinClientVersion = "3.3.0"
+	// Interceptor rejects legacy 3.3.333 (pv=3) client by default under the built-in 4.0.0 floor
 	interceptor := NewMessageInterceptor(a)
 	rawNote, _ := json.Marshal(dto.NoteModifyOrCreateRequest{Vault: "v", Path: "x.md", ClientOpID: "op-blocked", Context: "ctx-b"})
-	require.False(t, interceptor(c, &pkgapp.WebSocketMessage{Type: NoteReceiveCommit, Data: rawNote}))
-	fGate := h.Capture.nextFrame(t, 2*time.Second)
+	hOldClient := newTestWSHarness(t, 82, "p:ws c:* f:note_rw", "v", false, 3)
+	hOldClient.WSS.ClientInfo(hOldClient.ServerConn, &pkgapp.WebSocketMessage{
+		Type: ClientReceiveInfo,
+		Data: []byte(`{"name":"LegacyPlugin","version":"3.3.333","type":"obsidianPlugin","protobuf":false}`),
+	})
+	_ = hOldClient.Capture.nextFrame(t, 2*time.Second)
+
+	require.False(t, interceptor(hOldClient.ServerConn, &pkgapp.WebSocketMessage{Type: NoteReceiveCommit, Data: rawNote}))
+	fGate := hOldClient.Capture.nextFrame(t, 2*time.Second)
 	require.Equal(t, NoteCommitAck, fGate.Action)
 	require.False(t, fGate.Res.Status)
 	require.Equal(t, code.ErrorClientVersionTooOld.Code(), fGate.Res.Code)
 	require.Equal(t, "CLIENT_VERSION_TOO_OLD", fGate.Res.Details)
 	m := requireJSONDataMap(t, fGate)
 	require.Equal(t, "op-blocked", m["clientOpId"])
+	require.Equal(t, "4.0.0", m["minClientVersion"])
+	require.Equal(t, "3.3.333", m["clientVersion"])
 	require.Equal(t, true, m["upgradeRequired"])
+
+	// Lowering MinClientVersion below 4.0.0 in config cannot bypass the 4.0.0 floor,
+	// while raising it to 4.1.0 rejects a 4.0.0 client.
+	a.Config().Server.MinClientVersion = "3.3.0"
+	require.Equal(t, "4.0.0", a.SyncProtocolPolicy().MinClientVersion)
+	a.Config().Server.MinClientVersion = "4.1.0"
+	require.False(t, interceptor(c, &pkgapp.WebSocketMessage{Type: NoteReceiveCommit, Data: rawNote}))
+	fRaised := h.Capture.nextFrame(t, 2*time.Second)
+	require.Equal(t, NoteCommitAck, fRaised.Action)
+	require.False(t, fRaised.Res.Status)
+	require.Equal(t, code.ErrorClientVersionTooOld.Code(), fRaised.Res.Code)
+	require.Equal(t, "CLIENT_VERSION_TOO_OLD", fRaised.Res.Details)
+	mRaised := requireJSONDataMap(t, fRaised)
+	require.Equal(t, "4.1.0", mRaised["minClientVersion"])
+	require.Equal(t, true, mRaised["upgradeRequired"])
+
 	// Interceptor rejects pv<3 client with code 316 PROTOCOL_VERSION_TOO_OLD even without MinClientVersion
 	a.Config().Server.MinClientVersion = ""
 	hOldPV := newTestWSHarness(t, 82, "p:ws c:* f:note_rw", "v", false, 2)
@@ -532,6 +556,7 @@ func TestVNext_InterceptorVersionGateAndResourceHeadsRBAC(t *testing.T) {
 	require.Equal(t, "PROTOCOL_VERSION_TOO_OLD", fOldPV.Res.Details)
 	mPV := requireJSONDataMap(t, fOldPV)
 	require.Equal(t, float64(3), mPV["minProtocolVersion"])
+	require.Equal(t, "4.0.0", mPV["minClientVersion"])
 	require.Equal(t, true, mPV["upgradeRequired"])
 }
 

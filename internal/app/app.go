@@ -377,7 +377,7 @@ func (a *App) SyncProtocolPolicy() pkgapp.SyncProtocolPolicy {
 		ResourceCommitEnabled: srv.ResourceCommitEnabled(),
 		RequireNoteCommit:     srv.NoteCommitRequired(),
 		RequireResourceCommit: srv.ResourceCommitRequired(),
-		MinClientVersion:      srv.MinClientVersion,
+		MinClientVersion:      srv.EffectiveMinClientVersion(),
 		MinProtocolVersion:    srv.ProtocolFloor(),
 	}
 }

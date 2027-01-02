@@ -381,7 +381,7 @@ func TestDoSync_ReadOnly_FullSyncDeleteFilter_UnknownStrategy_And_PathNorm(t *te
 	c := h.ServerConn
 
 	// Set an unrecognized offlineSyncStrategy via ClientInfo to test #440 fallback
-	ciJSON := `{"name":"TestMac","version":"2.4.1","type":"obsidianPlugin","offlineSyncStrategy":"unknownFutureStrategy","protobuf":false}`
+	ciJSON := `{"name":"TestMac","version":"4.0.0","type":"obsidianPlugin","offlineSyncStrategy":"unknownFutureStrategy","protobuf":false}`
 	h.WSS.ClientInfo(c, &pkgapp.WebSocketMessage{Type: ClientReceiveInfo, Data: []byte(ciJSON)})
 	_ = h.Capture.nextFrame(t, 2*time.Second)
 
