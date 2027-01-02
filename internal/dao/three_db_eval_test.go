@@ -1,6 +1,7 @@
 package dao
 
 import (
+	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -38,7 +39,7 @@ func (m evalMySQL) QuoteTo(w clause.Writer, name string) {
 	m.Dialector.QuoteTo(w, name)
 }
 
-func evalDAO(t testing.TB, dialect string) *Dao {
+func evalDAO(t testing.TB, dialect string, tenants int64) *Dao {
 	t.Helper()
 	cfg := &config.DatabaseConfig{Type: dialect, Path: filepath.Join(t.TempDir(), "eval.db")}
 	d := New(nil, t.Context(), WithConfig(cfg))
@@ -56,7 +57,7 @@ func evalDAO(t testing.TB, dialect string) *Dao {
 	}
 	// Migrate the four scoped models explicitly, without lazy FTS setup.
 	cfg.AutoMigrate = util.Ptr(false)
-	for _, uid := range []int64{1, 2} {
+	for uid := int64(1); uid <= tenants; uid++ {
 		ns := fmt.Sprintf("fns_eval_%d_%d", time.Now().UnixNano(), uid)
 		var driver gorm.Dialector
 		if dialect == "postgres" {
@@ -95,15 +96,19 @@ func TestThreeDBEval(t *testing.T) {
 	t.Chdir(t.TempDir())
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(dialect, func(t *testing.T) {
-			d := evalDAO(t, dialect)
+			d := evalDAO(t, dialect, 2)
 			for _, name := range []string{"Setting", "Note", "File", "Folder"} {
 				t.Run(name, func(t *testing.T) {
 					kind := strings.ToLower(name)
+					// Exercise literal array syntax, a hash-only collision, and
+					// a repeated input in the last slot of a full wire batch.
+					const special = `路径/{"a,b",NULL,'?'}`
+					require.Equal(t, util.EncodeHash32("Aa"), util.EncodeHash32("BB"))
 					for _, uid := range []int64{1, 2} {
 						db := d.UpgradeResourceDB(uid, name)
 						require.NotNil(t, db)
 						require.NoError(t, model.AutoMigrate(db, name))
-						for i, p := range []string{"同步", "gone", "同步", "dup", "dup"} {
+						for i, p := range []string{"同步", "gone", "同步", "dup", "dup", special, "Aa"} {
 							vault, action := 7, "delete"
 							if i == 0 {
 								action = "modify"
@@ -125,7 +130,11 @@ func TestThreeDBEval(t *testing.T) {
 						require.NoError(t, model.AutoMigrate(db, name))
 					}
 					for _, uid := range []int64{1, 2} {
-						paths := []string{"同步", "gone", "missing", "dup", "同步"}
+						paths := []string{"同步", "gone", "missing", "dup", special, "BB", "Aa"}
+						for len(paths) < domain.MaxResourceHeadsBatch-1 {
+							paths = append(paths, fmt.Sprintf("empty-%d", len(paths)))
+						}
+						paths = append(paths, "同步")
 						heads, err := d.GetResourceHeads(t.Context(), uid, 7, kind, paths)
 						require.NoError(t, err)
 						body := kind
@@ -136,11 +145,13 @@ func TestThreeDBEval(t *testing.T) {
 						require.NoError(t, err)
 						want := testHeads(paths)
 						want[0].Exists, want[0].Revision, want[0].LastTime = true, rev, uid*10
-						want[1].Deleted, want[1].Revision, want[1].LastTime = true, domain.TombstoneRevision(uid*10), uid*10
-						want[3].Revision = ""
-						want[4] = want[0]
+						for _, i := range []int{1, 4, 6} {
+							want[i].Deleted, want[i].Revision, want[i].LastTime = true, domain.TombstoneRevision(uid*10), uid*10
+						}
+						want[3].Revision, want[5].Revision = "", ""
+						want[len(want)-1] = want[0]
 						require.Equal(t, want, heads)
-						for i, p := range paths[:4] {
+						for i, p := range paths[:7] {
 							one, err := d.GetResourceHeads(t.Context(), uid, 7, kind, []string{p})
 							require.NoError(t, err)
 							require.Equal(t, want[i:i+1], one)
@@ -223,7 +234,7 @@ func evalPlans(b *testing.B, d *Dao, uid int64, db *gorm.DB) {
 	require.Equal(b, hit.ID, got.ID)
 }
 
-func evalSeed(b *testing.B, db, note *gorm.DB) {
+func evalOldIndexes(b *testing.B, db *gorm.DB) {
 	b.Helper()
 	m := db.Migrator()
 	for _, col := range []string{"path", "path_hash"} {
@@ -234,6 +245,11 @@ func evalSeed(b *testing.B, db, note *gorm.DB) {
 		}
 		require.NoError(b, db.Exec("CREATE INDEX idx_setting_id_"+col+" ON "+db.Statement.Quote("setting")+" (id,"+key+")").Error)
 	}
+}
+
+func evalSeed(b *testing.B, db, note *gorm.DB) {
+	b.Helper()
+	evalOldIndexes(b, db)
 	settings := make([]model.Setting, 10000)
 	notes := make([]model.Note, len(settings))
 	for i := range settings {
@@ -249,29 +265,39 @@ func BenchmarkThreeDBEval(b *testing.B) {
 	b.Chdir(b.TempDir())
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
 		b.Run(dialect, func(b *testing.B) {
-			// Each pair starts from separately seeded, identical tables. Include
+			// Each mode starts from separately seeded, identical tables. Include
 			// commits, but exclude fixture generation, statistics and EXPLAIN.
 			totals := map[string]float64{}
 			for b.Loop() {
-				d := evalDAO(b, dialect)
-				for i, mode := range []string{"old", "added"} {
+				d := evalDAO(b, dialect, 3)
+				for i, mode := range []string{"old", "added", "vault"} {
 					id := int64(i + 1)
 					db, note := d.UpgradeResourceDB(id, "Setting"), d.UpgradeResourceDB(id, "Note")
 					require.NoError(b, model.AutoMigrate(db, "Setting"))
 					require.NoError(b, model.AutoMigrate(note, "Note"))
 					evalSeed(b, db, note)
 					data, index := evalSpace(b, db)
-					if mode == "added" {
+					if mode != "old" {
 						for _, col := range []string{"path", "path_hash"} {
 							start := time.Now()
 							err := db.Migrator().CreateIndex(&model.Setting{}, "idx_setting_vault_"+col)
-							totals[col+"-ms"] += float64(time.Since(start)) / 1e6
+							if mode == "added" {
+								totals[col+"-ms"] += float64(time.Since(start)) / 1e6
+							}
 							require.NoError(b, err)
 						}
 						data2, index2 := evalSpace(b, db)
-						totals["data-B"] += float64(data2 - data)
-						totals["index-B"] += float64(index2 - index)
-						b.Logf("setting data/index bytes %d/%d -> %d/%d", data, index, data2, index2)
+						if mode == "added" {
+							totals["data-B"] += float64(data2 - data)
+							totals["index-B"] += float64(index2 - index)
+							b.Logf("setting data/index bytes %d/%d -> %d/%d", data, index, data2, index2)
+						} else {
+							for _, col := range []string{"path", "path_hash"} {
+								require.NoError(b, db.Migrator().DropIndex(&model.Setting{}, "idx_setting_id_"+col))
+							}
+							_, index3 := evalSpace(b, db)
+							totals["saved-B"] += float64(index2 - index3)
+						}
 					}
 					if dialect == "postgres" {
 						b.Log(mode)
@@ -303,4 +329,88 @@ func BenchmarkThreeDBEval(b *testing.B) {
 			}
 		})
 	}
+}
+
+// Measure complete DAO calls (including socket round trips and revision reads)
+// against identical data. Split requests are a comparison only: a mirror read
+// must see one database snapshot, including duplicate keys in separate slots.
+func BenchmarkPostgresHeadBatch(b *testing.B) {
+	b.Chdir(b.TempDir())
+	d := evalDAO(b, "postgres", 1)
+	db := d.UpgradeResourceDB(1, "Setting")
+	require.NoError(b, model.AutoMigrate(db, "Setting"))
+	rows := make([]model.Setting, 10000)
+	for i := range rows {
+		rows[i] = evalSetting(i)
+	}
+	require.NoError(b, db.CreateInBatches(rows, 100).Error)
+	paths := make([]string, domain.MaxResourceHeadsBatch)
+	for i := range paths {
+		r := rows[i*47]
+		paths[i] = r.Path
+		require.NoError(b, d.SaveContentToFile(d.GetSettingFolderPath(1, r.ID), "content.txt", strings.Repeat("a", 1024)))
+	}
+	for _, indexes := range []string{"vault", "old"} {
+		if indexes == "old" {
+			evalOldIndexes(b, db)
+		}
+		require.NoError(b, db.Exec("ANALYZE setting").Error)
+		for _, test := range []struct{ n, chunk int }{{32, 32}, {100, 100}, {200, 200}, {200, 32}} {
+			n, chunk := test.n, test.chunk
+			b.Run(fmt.Sprintf("%s/%dx%d", indexes, n, chunk), func(b *testing.B) {
+				for b.Loop() {
+					for part := range slices.Chunk(paths[:n], chunk) {
+						result, err := d.GetResourceHeads(b.Context(), 1, 7, "setting", part)
+						if err != nil || len(result) != len(part) {
+							b.Fatalf("lookup failed: %v", err)
+						}
+						for i, h := range result {
+							if !h.Exists || h.Path != part[i] {
+								b.Fatalf("unexpected head: %v", h)
+							}
+						}
+					}
+				}
+				if n == domain.MaxResourceHeadsBatch && chunk == n {
+					evalPreparedPlan(b, db)
+				}
+			})
+		}
+	}
+}
+
+// EXPLAIN with bound values can differ from the plan reused by pgx.
+func evalPreparedPlan(b *testing.B, db *gorm.DB) {
+	b.Helper()
+	pool, err := db.DB()
+	require.NoError(b, err)
+	conn, err := pool.Conn(b.Context())
+	require.NoError(b, err)
+	defer conn.Close()
+	var query string
+	var generic, custom, version int
+	err = conn.QueryRowContext(b.Context(), `SELECT statement, generic_plans, custom_plans,
+        current_setting('server_version_num')::int FROM pg_prepared_statements
+        WHERE statement LIKE 'WITH q%' ORDER BY prepare_time DESC LIMIT 1`).Scan(&query, &generic, &custom, &version)
+	if err == sql.ErrNoRows {
+		b.Log("no prepared batch on this connection")
+		return
+	}
+	require.NoError(b, err)
+	b.Logf("prepared batch: %d custom, %d generic", custom, generic)
+	if version < 160000 || generic == 0 {
+		return
+	}
+	// GENERIC_PLAN needs the original $n placeholders without bind processing.
+	require.NoError(b, conn.Raw(func(raw any) error {
+		c := raw.(*stdlib.Conn).Conn().PgConn()
+		result, err := c.Exec(b.Context(), "EXPLAIN (GENERIC_PLAN, COSTS OFF) "+query).ReadAll()
+		if err != nil {
+			return err
+		}
+		for _, row := range result[0].Rows {
+			b.Log(string(row[0]))
+		}
+		return nil
+	}))
 }

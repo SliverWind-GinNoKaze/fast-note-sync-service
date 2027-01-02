@@ -209,20 +209,20 @@ type headHit struct {
 func lookupHeadSlots(db *gorm.DB, table string, vaultID int64, columns string, heads []domain.ResourceHead, limit int) ([]headHit, error) {
 	name := db.Statement.Quote(table)
 	var prefix, source string
-	var input strings.Builder
-	args := make([]any, 0, 4*len(heads)+3)
+	var args []any
 	if db.Name() == "postgres" {
-		input.WriteString("WITH q(slot,hk,p) AS (VALUES ")
+		// A fixed statement lets pgx reuse a plan across batch sizes. Pass slice
+		// pointers so GORM binds two arrays instead of expanding IN-list arguments.
+		hashes, paths := make([]string, len(heads)), make([]string, len(heads))
 		for i, h := range heads {
-			if i != 0 {
-				input.WriteByte(',')
-			}
-			fmt.Fprintf(&input, "(%d,?,?)", i)
-			args = append(args, h.PathHash, h.Path)
+			hashes[i], paths[i] = h.PathHash, h.Path
 		}
-		prefix, source = input.String()+") ", "q"
-		args = append(args, vaultID, vaultID, limit)
+		prefix = "WITH q AS (SELECT n-1 AS slot,hk,p FROM unnest(?::text[],?::text[]) WITH ORDINALITY AS t(hk,p,n)) "
+		source = "q"
+		args = []any{&hashes, &paths, vaultID, vaultID, limit}
 	} else {
+		var input strings.Builder
+		args = make([]any, 0, 4*len(heads)+3)
 		// Anchor both comparisons to the real column collations. Derived
 		// tables also work on MySQL versions without CTEs or VALUES rows.
 		fmt.Fprintf(&input, "(SELECT 0 AS slot, path_hash AS hk, path AS p FROM %s WHERE FALSE", name)
