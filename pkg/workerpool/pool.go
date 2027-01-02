@@ -78,7 +78,8 @@ type Pool struct {
 	taskCh   chan taskWrapper
 	workerWg sync.WaitGroup
 
-	activeCount atomic.Int64
+	activeCount  atomic.Int64
+	lastWarnNano atomic.Int64
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -200,17 +201,21 @@ func (p *Pool) executeTask(task taskWrapper) {
 	}
 }
 
-// checkWarningThreshold checks if approaching capacity
-// checkWarningThreshold 检查是否超过告警阈值
+// checkWarningThreshold checks if approaching capacity (rate-limited to at most once per 5s)
+// checkWarningThreshold 检查是否超过告警阈值（每 5 秒最多打印一次，避免高压下刷屏放大磁盘 I/O）
 func (p *Pool) checkWarningThreshold() {
 	active := p.activeCount.Load()
 	threshold := int64(float64(p.config.MaxWorkers) * p.config.WarningPercent)
 
 	if active >= threshold {
-		p.logger.Warn("worker pool approaching capacity",
-			zap.Int64("activeCount", active),
-			zap.Int("maxWorkers", p.config.MaxWorkers),
-			zap.Float64("usagePercent", float64(active)/float64(p.config.MaxWorkers)*100))
+		now := time.Now().UnixNano()
+		prev := p.lastWarnNano.Load()
+		if now-prev >= int64(5*time.Second) && p.lastWarnNano.CompareAndSwap(prev, now) {
+			p.logger.Warn("worker pool approaching capacity",
+				zap.Int64("activeCount", active),
+				zap.Int("maxWorkers", p.config.MaxWorkers),
+				zap.Float64("usagePercent", float64(active)/float64(p.config.MaxWorkers)*100))
+		}
 	}
 }
 

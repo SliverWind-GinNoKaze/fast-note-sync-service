@@ -5,16 +5,35 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+
+	"github.com/haierkeys/fast-note-sync-service/pkg/util"
 )
 
-// Report advisory flags only. Never expose machine inventory through public health.
+// Report advisory flags and adaptive sync pacing hints only. Never expose machine inventory through public health.
 type resourceHints struct {
-	CPULimited    bool `json:"cpuLimited"`
-	MemoryLimited bool `json:"memoryLimited"`
+	CPULimited                bool   `json:"cpuLimited"`
+	MemoryLimited             bool   `json:"memoryLimited"`
+	PressureLevel             string `json:"pressureLevel,omitempty"`
+	Throttled                 bool   `json:"throttled,omitempty"`
+	RecommendedMaxConcurrency int    `json:"recommendedMaxConcurrency,omitempty"`
+	RecommendedDelayMs        int    `json:"recommendedDelayMs,omitempty"`
+	ThrottleReason            string `json:"throttleReason,omitempty"`
 }
 
 func currentResourceHints() resourceHints {
 	return detectLimits(runtime.NumCPU(), func(path string) string { b, _ := os.ReadFile(path); return string(b) })
+}
+
+func resourceHintsFromSnapshot(snap util.LoadSnapshot) resourceHints {
+	return resourceHints{
+		CPULimited:                snap.CPULimited,
+		MemoryLimited:             snap.MemoryLimited,
+		PressureLevel:             snap.PressureLevel,
+		Throttled:                 snap.Throttled,
+		RecommendedMaxConcurrency: snap.RecommendedMaxConcurrency,
+		RecommendedDelayMs:        snap.RecommendedDelayMs,
+		ThrottleReason:            snap.ThrottleReason,
+	}
 }
 
 func detectLimits(cores int, read func(string) string) resourceHints {

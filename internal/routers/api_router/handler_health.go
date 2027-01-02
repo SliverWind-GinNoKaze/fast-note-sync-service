@@ -44,8 +44,12 @@ type HealthResponse struct {
 // @Success 200 {object} HealthResponse
 // @Router /api/health [get]
 func (h *HealthHandler) Check(c *gin.Context) {
+	hints := currentResourceHints()
+	if h.App != nil {
+		hints = resourceHintsFromSnapshot(h.App.EvaluateLoadSnapshot())
+	}
 	response := HealthResponse{
-		ResourceHints: currentResourceHints(),
+		ResourceHints: hints,
 		Status:        "healthy",
 		Version:       h.App.Version().Version,
 		Uptime:        time.Since(h.App.StartTime).Seconds(),

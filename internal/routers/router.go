@@ -26,6 +26,12 @@ var methodLimiters = limiter.NewMethodLimiter().AddBuckets(
 		Quantum:      1,
 	},
 	limiter.BucketRule{
+		Key:          "/api/plugin/quick-auth",
+		FillInterval: time.Second,
+		Capacity:     5,
+		Quantum:      1,
+	},
+	limiter.BucketRule{
 		Key:          "/api/user/register",
 		FillInterval: time.Second,
 		Capacity:     5,

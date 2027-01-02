@@ -331,6 +331,29 @@ func (s *userService) Update(ctx context.Context, params *dto.UserUpdateRequest)
 	return nil
 }
 
+// VerifyPassword validates username/email and password with timing equalization without issuing a WebGUI login token.
+func (s *userService) VerifyPassword(ctx context.Context, credentials string, password string) (*dto.UserDTO, error) {
+	if !s.passwordLoginEnabled() {
+		return nil, code.ErrorUserPasswordLoginIsDisable
+	}
+	var user *domain.User
+	var err error
+	trimmed := strings.TrimSpace(credentials)
+	if util.IsValidEmail(trimmed) {
+		user, err = s.userRepo.GetByEmail(ctx, strings.ToLower(trimmed))
+	} else {
+		user, err = s.userRepo.GetByUsername(ctx, trimmed)
+	}
+	if err != nil || user == nil || user.IsDeleted {
+		_ = util.CheckPasswordHash(dummyPasswordHash, password)
+		return nil, code.ErrorUserLoginPasswordFailed
+	}
+	if !util.CheckPasswordHash(user.Password, password) {
+		return nil, code.ErrorUserLoginPasswordFailed
+	}
+	return s.domainToDTO(user), nil
+}
+
 // Login user login
 // Login 用户登录
 func (s *userService) Login(ctx context.Context, params *dto.UserLoginRequest, clientIP string, clientType string, userAgent string) (*dto.UserDTO, error) {

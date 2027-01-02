@@ -16,6 +16,7 @@ import (
 	"github.com/haierkeys/fast-note-sync-service/pkg/logger"
 	"github.com/haierkeys/fast-note-sync-service/pkg/safego"
 	"github.com/haierkeys/fast-note-sync-service/pkg/timex"
+	"github.com/haierkeys/fast-note-sync-service/pkg/util"
 	"golang.org/x/sync/singleflight"
 
 	"github.com/gin-gonic/gin"
@@ -277,8 +278,9 @@ type DiffMergeEntry struct {
 // WebsocketClient struct to store each WebSocket connection and its associated state
 // WebsocketClient 结构体来存储每个 WebSocket 连接及其相关状态
 type WebsocketClient struct {
-	windows             windowRegistry
-	receipts            receiptBook
+	windows              windowRegistry
+	receipts             receiptBook
+	lastThrottleNotifyNs atomic.Int64
 	conn                *gws.Conn                 // Underlying WebSocket connection handle // WebSocket 底层连接句柄
 	done                chan struct{}             // Close signal channel, used for graceful shutdown // 关闭信号通道，用于优雅关闭读/写协程
 	closeOnce           sync.Once                 // Ensures done channel is closed exactly once // 确保 done 通道仅关闭一次
@@ -1099,6 +1101,61 @@ func (c *WebsocketClient) SendBinary(prefix string, payload []byte) error {
 type ConnStorage = map[*gws.Conn]*WebsocketClient
 
 // AppContainer defines App Container interface, used to decouple pkg/app and internal/app
+// LoadSnapshotProvider is optionally implemented by AppContainer to expose live resource pressure.
+type LoadSnapshotProvider interface {
+	EvaluateLoadSnapshot() util.LoadSnapshot
+}
+
+func (w *WebsocketServer) evaluateLoadSnapshot() util.LoadSnapshot {
+	if provider, ok := w.app.(LoadSnapshotProvider); ok {
+		return provider.EvaluateLoadSnapshot()
+	}
+	return util.EvaluateLoadSnapshot(0, 0, 0, 0)
+}
+
+func isThrottleableWriteAction(action string) bool {
+	switch action {
+	case "NoteModify", "NoteCommit", "NoteDelete", "NoteCommitDelete", "NoteRename", "NoteCommitRename",
+		"SettingModify", "SettingCommit", "SettingDelete", "SettingCommitDelete",
+		"FileUploadCheck", "FileDelete", "FileCommitDelete", "FileRename", "FileCommitRename",
+		"FolderModify", "FolderCommit", "FolderDelete", "FolderCommitDelete", "FolderRename", "FolderCommitRename":
+		return true
+	default:
+		return false
+	}
+}
+
+// applyAdaptiveBackpressure notifies the client (rate-limited to once per 5s) when the server is under
+// load and applies a bounded pacing delay for high/critical write pressure so one bursting device cannot
+// saturate CPU/memory.
+func (w *WebsocketServer) applyAdaptiveBackpressure(c *WebsocketClient) {
+	if c == nil || c.getUser() == nil {
+		return
+	}
+	snap := w.evaluateLoadSnapshot()
+	if !snap.Throttled {
+		return
+	}
+	now := time.Now().UnixNano()
+	prev := c.lastThrottleNotifyNs.Load()
+	if now-prev >= int64(5*time.Second) && c.lastThrottleNotifyNs.CompareAndSwap(prev, now) {
+		c.ToResponse(code.Success.WithData(snap), "SyncThrottle")
+	}
+	var pace time.Duration
+	switch snap.PressureLevel {
+	case util.PressureCritical:
+		pace = 600 * time.Millisecond
+	case util.PressureHigh:
+		pace = 200 * time.Millisecond
+	}
+	if pace > 0 {
+		select {
+		case <-time.After(pace):
+		case <-c.Context().Done():
+		}
+	}
+}
+
 // AppContainer 定义 App Container 接口，用于解耦 pkg/app 和 internal/app
 // This interface allows WebsocketServer to use App Container functions without circular dependency
 // 这个接口允许 WebsocketServer 使用 App Container 的功能而不产生循环依赖
@@ -1569,14 +1626,15 @@ func (w *WebsocketServer) Authorization(c *WebsocketClient, msg *WebSocketMessag
 
 		// Only pv>=2 connections get the negotiation block. 仅 pv>=2 的连接接收协商字段。
 		authData := map[string]interface{}{
-			"syncWindow":   c.windowAllowed(),
-			"syncReceipts": c.receiptCapability(),
-			"syncReplay":   w.journal != nil && c.sequenceCapability(),
-			"syncSequence": w.journal != nil && c.sequenceCapability(),
-			"version":      versionInfo.Version,
-			"gitTag":       versionInfo.GitTag,
-			"buildTime":    versionInfo.BuildTime,
-			"changelog":    versionInfo.Changelog,
+			"syncWindow":    c.windowAllowed(),
+			"syncReceipts":  c.receiptCapability(),
+			"syncReplay":    w.journal != nil && c.sequenceCapability(),
+			"syncSequence":  w.journal != nil && c.sequenceCapability(),
+			"resourceHints": w.evaluateLoadSnapshot(),
+			"version":       versionInfo.Version,
+			"gitTag":        versionInfo.GitTag,
+			"buildTime":     versionInfo.BuildTime,
+			"changelog":     versionInfo.Changelog,
 		}
 		for k, v := range BuildAuthCapabilities(policy) {
 			authData[k] = v
@@ -2210,6 +2268,8 @@ func (w *WebsocketServer) OnMessage(conn *gws.Conn, message *gws.Message) {
 				return
 			}
 
+			w.applyAdaptiveBackpressure(c)
+
 			// Create a deep copy of the payload to prevent gws from recycling or reusing the underlying buffer during asynchronous processing
 			// 创建 payload 的深拷贝，防止异步处理时底层缓冲区被 gws 回收或重用
 			payloadCopy := make([]byte, len(payload))
@@ -2284,6 +2344,9 @@ func (w *WebsocketServer) OnMessage(conn *gws.Conn, message *gws.Message) {
 
 			handler, exists := w.handlers[msg.Type]
 			if exists {
+				if isThrottleableWriteAction(msg.Type) {
+					w.applyAdaptiveBackpressure(c)
+				}
 				handler(c, &msg)
 			} else {
 				log(LogError, "WS Unknown Message (Protobuf)", zap.String("Type", msg.Type), zap.String("uid", c.UserID()))
@@ -2327,6 +2390,9 @@ func (w *WebsocketServer) OnMessage(conn *gws.Conn, message *gws.Message) {
 	// 执行核心业务处理器
 	handler, exists := w.handlers[msg.Type]
 	if exists {
+		if isThrottleableWriteAction(msg.Type) {
+			w.applyAdaptiveBackpressure(c)
+		}
 		handler(c, &msg)
 	} else {
 		log(LogError, "WS Unknown Message", zap.String("Type", msg.Type), zap.String("uid", c.UserID()))

@@ -267,3 +267,89 @@ func (h *PluginTokenHandler) logError(ctx context.Context, method string, err er
 		zap.String("traceId", traceID),
 	)
 }
+
+type pluginQuickAuthRequest struct {
+	Credentials string `json:"credentials" binding:"required"`
+	Password    string `json:"password" binding:"required"`
+	ClientName  string `json:"clientName"`
+	ExpiredDays int    `json:"expiredDays"`
+}
+
+type pluginQuickAuthResponse struct {
+	Token     string `json:"token"`
+	TokenID   int64  `json:"tokenId"`
+	UID       int64  `json:"uid"`
+	Username  string `json:"username"`
+	Email     string `json:"email"`
+	ExpiredAt string `json:"expiredAt,omitempty"`
+}
+
+type passwordCredentialVerifier interface {
+	VerifyPassword(ctx context.Context, credentials string, password string) (*dto.UserDTO, error)
+}
+
+// QuickAuth authenticates a user by username/email + password and mints a dedicated
+// manual Obsidian plugin token (IssueType=2, p:rest,ws c:ObsidianPlugin f:*).
+func (h *PluginTokenHandler) QuickAuth(c *gin.Context) {
+	response := pkgapp.NewResponse(c)
+	if h.App == nil || h.App.Config() == nil || !h.App.Config().User.PasswordLoginEnabled() {
+		response.ToResponse(code.ErrorUserPasswordLoginIsDisable)
+		return
+	}
+
+	params := &pluginQuickAuthRequest{}
+	valid, errs := pkgapp.BindAndValid(c, params)
+	if !valid {
+		response.ToResponse(code.ErrorInvalidParams.WithDetails(errs.ErrorsToString()).WithData(errs.MapsToString()))
+		return
+	}
+
+	verifier, ok := h.App.UserService.(passwordCredentialVerifier)
+	if !ok {
+		response.ToResponse(code.ErrorUserPasswordLoginIsDisable)
+		return
+	}
+
+	ctx := c.Request.Context()
+	userDTO, err := verifier.VerifyPassword(ctx, params.Credentials, params.Password)
+	if err != nil {
+		h.logError(ctx, "PluginTokenHandler.QuickAuth.VerifyPassword", err)
+		apperrors.ErrorResponse(c, err)
+		return
+	}
+
+	clientLabel := strings.TrimSpace(params.ClientName)
+	if clientLabel == "" {
+		clientLabel = "Obsidian"
+	}
+	if len(clientLabel) > 64 {
+		clientLabel = clientLabel[:64]
+	}
+
+	expiredDays := params.ExpiredDays
+	if expiredDays < 1 || expiredDays > 36500 {
+		expiredDays = 365
+	}
+
+	tokenRes, err := h.App.TokenService.Create(ctx, userDTO.UID, &dto.TokenIssueRequest{
+		ClientType:  clientLabel,
+		Protocol:    "rest,ws",
+		Client:      "ObsidianPlugin",
+		Function:    "*",
+		ExpiredDays: expiredDays,
+	})
+	if err != nil {
+		h.logError(ctx, "PluginTokenHandler.QuickAuth.TokenCreate", err)
+		apperrors.ErrorResponse(c, err)
+		return
+	}
+
+	response.ToResponse(code.Success.WithData(pluginQuickAuthResponse{
+		Token:     tokenRes.TokenString,
+		TokenID:   tokenRes.ID,
+		UID:       userDTO.UID,
+		Username:  userDTO.Username,
+		Email:     userDTO.Email,
+		ExpiredAt: tokenRes.ExpiredAt.String(),
+	}))
+}

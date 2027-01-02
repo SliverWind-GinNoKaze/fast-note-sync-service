@@ -227,11 +227,145 @@ function useServerUpgrade(admin, page) {
   return {start, busy, panel, notice}
 }
 
+// Capture ?quickAuth=obsidian before login redirects clear the URL, and inject global modal responsive fixes.
+const QUICK_AUTH_STORAGE_KEY = 'fns_quick_auth_obsidian'
+
+function bootstrapWebGUIEnhancements() {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return
+  if (!document.getElementById('fns-webgui-modal-polish')) {
+    const style = document.createElement('style')
+    style.id = 'fns-webgui-modal-polish'
+    style.textContent = modalPolishCSS
+    document.head.appendChild(style)
+  }
+  try {
+    const url = new URL(window.location.href)
+    if (url.searchParams.get('quickAuth') === 'obsidian') {
+      const payload = {
+        clientName: (url.searchParams.get('clientName') || 'Obsidian').slice(0, 64),
+        vault: (url.searchParams.get('vault') || '').slice(0, 128),
+        ts: Date.now()
+      }
+      window.sessionStorage.setItem(QUICK_AUTH_STORAGE_KEY, JSON.stringify(payload))
+      url.searchParams.delete('quickAuth')
+      url.searchParams.delete('clientName')
+      url.searchParams.delete('vault')
+      window.history.replaceState({}, '', url.pathname + url.search + url.hash)
+    }
+  } catch {
+    // Ignore malformed URL or restricted storage
+  }
+}
+
+function QuickAuthHost() {
+  const {i18n} = useTranslation()
+  const zh = String(i18n?.language || '').startsWith('zh')
+  const [req, setReq] = s.useState(() => {
+    try {
+      const raw = typeof window !== 'undefined' ? window.sessionStorage.getItem(QUICK_AUTH_STORAGE_KEY) : null
+      if (!raw) return null
+      const parsed = JSON.parse(raw)
+      if (!parsed || Date.now() - Number(parsed.ts || 0) > 15 * 60 * 1000) {
+        window.sessionStorage.removeItem(QUICK_AUTH_STORAGE_KEY)
+        return null
+      }
+      return parsed
+    } catch {
+      return null
+    }
+  })
+  const [busy, setBusy] = s.useState(false)
+  const [issued, setIssued] = s.useState(null)
+  const [errMsg, setErrMsg] = s.useState('')
+  const dialogRef = s.useRef(null)
+
+  s.useEffect(() => {
+    if (req && dialogRef.current && !dialogRef.current.open) {
+      try { dialogRef.current.showModal() } catch {}
+    }
+  }, [req])
+
+  if (!req) return null
+  const apiBase = String(n.API_URL || window.location.origin || '').replace(/\/+$/, '')
+  const clearAndClose = () => {
+    try { window.sessionStorage.removeItem(QUICK_AUTH_STORAGE_KEY) } catch {}
+    try { dialogRef.current?.close() } catch {}
+    setReq(null)
+  }
+  const ssoLink = issued
+    ? 'obsidian://fast-note-sync/sso?pushApi=' + encodeURIComponent(apiBase) +
+      '&pushApiToken=' + encodeURIComponent(issued) +
+      (req.vault ? '&pushVault=' + encodeURIComponent(req.vault) : '')
+    : ''
+
+  const authorize = async () => {
+    const token = localStorage.getItem('token')
+    if (!token || busy) return
+    setBusy(true)
+    setErrMsg('')
+    try {
+      const resp = await fetch(r(apiBase + '/api/token'), {
+        method: 'POST',
+        headers: l({token, includeContentType: true, includeDomain: false}),
+        body: JSON.stringify({
+          clientType: req.clientName || 'Obsidian',
+          protocol: 'rest,ws',
+          client: 'ObsidianPlugin',
+          function: '*',
+          expiredDays: 365
+        })
+      })
+      const json = await resp.json().catch(() => ({}))
+      const newToken = json?.data?.token
+      if (!resp.ok || json.status === false || !newToken) {
+        throw new Error(json?.message || 'Failed')
+      }
+      setIssued(newToken)
+      try { window.sessionStorage.removeItem(QUICK_AUTH_STORAGE_KEY) } catch {}
+      const deepLink = 'obsidian://fast-note-sync/sso?pushApi=' + encodeURIComponent(apiBase) +
+        '&pushApiToken=' + encodeURIComponent(newToken) +
+        (req.vault ? '&pushVault=' + encodeURIComponent(req.vault) : '')
+      window.location.href = deepLink
+    } catch (e) {
+      setErrMsg(e?.message || (zh ? '生成令牌失败，请重试' : 'Failed to issue token'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return t.jsxs('dialog', {
+    ref: dialogRef,
+    'aria-labelledby': 'fns-quick-auth-title',
+    onClose: () => clearAndClose(),
+    className: 'fns-upgrade-dialog fns-quick-auth-dialog bg-card text-card-foreground rounded-xl border border-border shadow-lg',
+    children: [
+      t.jsx('h1', {id: 'fns-quick-auth-title', className: 'text-lg font-bold', children: zh ? '快捷授权 Obsidian 设备' : 'Authorize Obsidian Device'}),
+      t.jsx('p', {className: 'text-sm text-muted-foreground', children: zh
+        ? `将为设备「${req.clientName || 'Obsidian'}」生成专用同步令牌${req.vault ? `（目标库：${req.vault}）` : ''}并自动跳回 Obsidian。`
+        : `Issue a dedicated sync token for "${req.clientName || 'Obsidian'}"${req.vault ? ` (vault: ${req.vault})` : ''} and return to Obsidian.`}),
+      errMsg && t.jsx('div', {role: 'alert', className: 'text-sm text-destructive', children: errMsg}),
+      issued
+        ? t.jsxs('div', {className: 'space-y-3', children: [
+            t.jsx('p', {className: 'text-sm text-emerald-500 font-medium', children: zh ? '令牌已生成！如未自动跳转，请点击下方按钮：' : 'Token issued! Tap below if Obsidian did not open automatically:'}),
+            t.jsxs('div', {className: 'flex flex-wrap gap-2 justify-end', children: [
+              t.jsx(c, {type: 'button', size: 'sm', onClick: () => { window.location.href = ssoLink }, children: zh ? '立即跳回 Obsidian' : 'Open Obsidian'}),
+              t.jsx(c, {type: 'button', variant: 'outline', size: 'sm', onClick: () => { navigator.clipboard?.writeText(issued) }, children: zh ? '复制令牌' : 'Copy token'}),
+              t.jsx(c, {type: 'button', variant: 'ghost', size: 'sm', onClick: clearAndClose, children: zh ? '关闭' : 'Close'})
+            ]})
+          ]})
+        : t.jsxs('div', {className: 'flex flex-wrap gap-2 justify-end', children: [
+            t.jsx(c, {type: 'button', variant: 'ghost', size: 'sm', disabled: busy, onClick: clearAndClose, children: zh ? '取消' : 'Cancel'}),
+            t.jsx(c, {type: 'button', size: 'sm', disabled: busy, autoFocus: true, onClick: authorize, children: busy ? (zh ? '正在授权…' : 'Authorizing…') : (zh ? '确认授权并跳回 Obsidian' : 'Authorize & Return')})
+          ]})
+    ]
+  })
+}
+
 // The task outlives the version card while switching pages, but never outlives logout.
 // 版本卡片卸载后继续跟踪任务，退出登录时中止轮询。
 function UpgradeHost({admin, page, children}) {
   const upgrade = useServerUpgrade(admin, page)
-  return t.jsxs(UpgradeContext.Provider, {value: upgrade, children: [t.jsx('style', {children: ringCSS}), children, upgrade.notice]})
+  return t.jsxs(UpgradeContext.Provider, {value: upgrade, children: [t.jsx('style', {children: ringCSS}), children, upgrade.notice, t.jsx(QuickAuthHost, {})]})
 }
 
 const css = `
@@ -291,7 +425,8 @@ const css = `
 }
 
 .fns-upgrade-dialog {
-  margin: auto; padding: 1.25rem; width: min(26rem, calc(100vw - 2rem)); overflow-wrap: anywhere;
+  margin: auto; padding: 1.25rem; inline-size: min(26rem, calc(100% - 1.5rem));
+  max-block-size: calc(100dvh - 2rem); overflow-y: auto; overflow-wrap: anywhere;
 }
 .fns-upgrade-dialog:modal { display: grid; gap: .8rem; overscroll-behavior: contain; }
 .fns-upgrade-dialog::backdrop { background: rgb(0 0 0 / 45%); overflow: hidden; overscroll-behavior: contain; }
@@ -299,7 +434,7 @@ const css = `
 .fns-upgrade-float {
   position: fixed; z-index: 60; inset-inline-end: 1rem; bottom: max(1rem, env(safe-area-inset-bottom));
   display: flex; align-items: center; flex-wrap: wrap; gap: .65rem; padding: .8rem;
-  width: min(26rem, calc(100vw - 2rem)); overflow-wrap: anywhere;
+  inline-size: min(26rem, calc(100% - 1.5rem)); overflow-wrap: anywhere;
 }
 .fns-upgrade-float > div:first-of-type { min-width: min(10rem, 100%); }
 .fns-upgrade-float > div:last-child { margin-inline-start: auto; }
@@ -324,6 +459,39 @@ const css = `
 }
 @keyframes fns-upgrade-spin { to { transform: rotate(1turn); } }
 @keyframes fns-upgrade-pulse { from { opacity: .4; transform: scale(.8); } to { opacity: 1; } }
+`
+
+const modalPolishCSS = `
+/* Fix Tailwind v4 double-translate open/close jump and mobile viewport overflow on Radix modals */
+[role="dialog"][data-state].fixed,
+[role="alertdialog"][data-state].fixed {
+  --tw-enter-translate-x: 0px !important;
+  --tw-enter-translate-y: -8px !important;
+  --tw-exit-translate-x: 0px !important;
+  --tw-exit-translate-y: -8px !important;
+  box-sizing: border-box;
+  max-inline-size: calc(100% - 1.5rem);
+  max-block-size: calc(100dvh - 2rem);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+[role="dialog"][data-state].fixed > *,
+[role="alertdialog"][data-state].fixed > * {
+  min-inline-size: 0;
+}
+@media (max-width: 640px) {
+  [role="dialog"][data-state].fixed,
+  [role="alertdialog"][data-state].fixed {
+    inline-size: calc(100% - 1.5rem);
+    max-inline-size: calc(100% - 1.5rem);
+    max-block-size: calc(100dvh - 1.5rem - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+    padding: 1rem;
+    border-radius: 0.875rem;
+  }
+  .fns-upgrade-dialog {
+    padding: 1rem;
+  }
+}
 `
 
 let source = fs.readFileSync(root + path, 'utf8')
@@ -358,6 +526,11 @@ if (!main.includes(replacement)) {
 const module = `import {r as s,j as t,m as useTranslation,B as c,o as r,n,p as l} from "./${theme}"
 export const UpgradeContext = s.createContext(null)
 const ringCSS = ${JSON.stringify(css)}
+const modalPolishCSS = ${JSON.stringify(modalPolishCSS)}
+const QUICK_AUTH_STORAGE_KEY = ${JSON.stringify(QUICK_AUTH_STORAGE_KEY)}
+${bootstrapWebGUIEnhancements}
+bootstrapWebGUIEnhancements()
+${QuickAuthHost}
 ${useServerUpgrade}
 export ${UpgradeHost}
 `

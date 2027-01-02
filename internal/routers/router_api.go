@@ -71,6 +71,7 @@ func registerAPIRoutes(r *gin.Engine, appContainer *app.App, wss *pkgapp.Websock
 			api.GET(route, oidcHandler.Callback)
 		}
 		api.GET("/user/sync", wss.Run())
+		api.POST("/plugin/quick-auth", pluginTokenHandler.QuickAuth)
 
 		// Add server version interface (no auth required)
 		// 添加服务端版本号接口（无需认证）

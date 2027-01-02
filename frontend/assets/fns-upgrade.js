@@ -1,6 +1,138 @@
 import {r as s,j as t,m as useTranslation,B as c,o as r,n,p as l} from "./theme-switcher-NWyspDzs.js"
 export const UpgradeContext = s.createContext(null)
-const ringCSS = "\n@property --fns-sheen-x {\n  syntax: \"<percentage>\";\n  inherits: true;\n  initial-value: -16%;\n}\n\n@keyframes fns-bar-sweep {\n  0% { --fns-sheen-x: -16%; }\n  20%, 100% { --fns-sheen-x: 116%; }\n}\n\n.fns-upgrade-line[value] {\n  appearance: none;\n  height: 8px;\n  border: 0;\n  border-radius: 8px;\n  overflow: clip;\n  background: var(--border);\n}\n\n.fns-upgrade-line[value]::-webkit-progress-bar {\n  background: transparent;\n}\n\n.fns-upgrade-line[value]::-webkit-progress-value {\n  border-radius: inherit;\n  background-color: #3478df;\n}\n\n.fns-upgrade-line[value]::-moz-progress-bar {\n  border-radius: inherit;\n  background-color: #3478df;\n}\n\n@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {\n  .fns-upgrade-line[value] {\n    --fns-bar-highlight: linear-gradient(\n      90deg,\n      transparent calc(var(--fns-sheen-x) - 16%),\n      rgb(255 255 255 / 85%) var(--fns-sheen-x),\n      transparent calc(var(--fns-sheen-x) + 16%)\n    );\n\n    animation: fns-bar-sweep 1s linear infinite;\n  }\n\n  .fns-upgrade-line[value]::-webkit-progress-value {\n    background-image: var(--fns-bar-highlight);\n  }\n\n  .fns-upgrade-line[value]::-moz-progress-bar {\n    background-image: var(--fns-bar-highlight);\n  }\n}\n\n.fns-upgrade-dialog {\n  margin: auto; padding: 1.25rem; width: min(26rem, calc(100vw - 2rem)); overflow-wrap: anywhere;\n}\n.fns-upgrade-dialog:modal { display: grid; gap: .8rem; overscroll-behavior: contain; }\n.fns-upgrade-dialog::backdrop { background: rgb(0 0 0 / 45%); overflow: hidden; overscroll-behavior: contain; }\n.fns-upgrade-float:has(+ .fns-upgrade-dialog:modal) { opacity: 0; }\n.fns-upgrade-float {\n  position: fixed; z-index: 60; inset-inline-end: 1rem; bottom: max(1rem, env(safe-area-inset-bottom));\n  display: flex; align-items: center; flex-wrap: wrap; gap: .65rem; padding: .8rem;\n  width: min(26rem, calc(100vw - 2rem)); overflow-wrap: anywhere;\n}\n.fns-upgrade-float > div:first-of-type { min-width: min(10rem, 100%); }\n.fns-upgrade-float > div:last-child { margin-inline-start: auto; }\n.fns-upgrade-ring { position: relative; display: grid; align-self: flex-start; place-items: center; block-size: 1lh; color: var(--primary); }\n.fns-upgrade-ring progress {\n  appearance: none; width: 1rem; height: 1rem; border-radius: 50%; color: inherit;\n  border: 2px solid transparent; background-origin: border-box; background-clip: border-area;\n  background-image: conic-gradient(currentColor var(--fill), color-mix(in srgb, currentColor 20%, transparent) 0);\n}\n.fns-upgrade-ring progress::-webkit-progress-bar { display:none; }\n.fns-upgrade-ring progress::-moz-progress-bar { background: transparent; }\n.fns-upgrade-ring span { position: absolute; width: 4px; height: 4px; background: currentColor; border-radius: 50%; }\n@supports not (background-clip: border-area) {\n  .fns-upgrade-ring progress { border: 0; mask-image: radial-gradient(circle closest-side, transparent 70%, black 75%); }\n}\n@media (prefers-reduced-motion: no-preference) {\n  .fns-upgrade-ring progress:indeterminate { animation: fns-upgrade-spin 1s linear infinite; }\n  .fns-upgrade-ring span { animation: fns-upgrade-pulse .7s ease-in-out infinite alternate; }\n}\n@media (forced-colors: active) {\n  .fns-upgrade-ring progress { forced-color-adjust: none; background-image: conic-gradient(CanvasText var(--fill),Canvas 0); }\n}\n@keyframes fns-upgrade-spin { to { transform: rotate(1turn); } }\n@keyframes fns-upgrade-pulse { from { opacity: .4; transform: scale(.8); } to { opacity: 1; } }\n"
+const ringCSS = "\n@property --fns-sheen-x {\n  syntax: \"<percentage>\";\n  inherits: true;\n  initial-value: -16%;\n}\n\n@keyframes fns-bar-sweep {\n  0% { --fns-sheen-x: -16%; }\n  20%, 100% { --fns-sheen-x: 116%; }\n}\n\n.fns-upgrade-line[value] {\n  appearance: none;\n  height: 8px;\n  border: 0;\n  border-radius: 8px;\n  overflow: clip;\n  background: var(--border);\n}\n\n.fns-upgrade-line[value]::-webkit-progress-bar {\n  background: transparent;\n}\n\n.fns-upgrade-line[value]::-webkit-progress-value {\n  border-radius: inherit;\n  background-color: #3478df;\n}\n\n.fns-upgrade-line[value]::-moz-progress-bar {\n  border-radius: inherit;\n  background-color: #3478df;\n}\n\n@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {\n  .fns-upgrade-line[value] {\n    --fns-bar-highlight: linear-gradient(\n      90deg,\n      transparent calc(var(--fns-sheen-x) - 16%),\n      rgb(255 255 255 / 85%) var(--fns-sheen-x),\n      transparent calc(var(--fns-sheen-x) + 16%)\n    );\n\n    animation: fns-bar-sweep 1s linear infinite;\n  }\n\n  .fns-upgrade-line[value]::-webkit-progress-value {\n    background-image: var(--fns-bar-highlight);\n  }\n\n  .fns-upgrade-line[value]::-moz-progress-bar {\n    background-image: var(--fns-bar-highlight);\n  }\n}\n\n.fns-upgrade-dialog {\n  margin: auto; padding: 1.25rem; inline-size: min(26rem, calc(100% - 1.5rem));\n  max-block-size: calc(100dvh - 2rem); overflow-y: auto; overflow-wrap: anywhere;\n}\n.fns-upgrade-dialog:modal { display: grid; gap: .8rem; overscroll-behavior: contain; }\n.fns-upgrade-dialog::backdrop { background: rgb(0 0 0 / 45%); overflow: hidden; overscroll-behavior: contain; }\n.fns-upgrade-float:has(+ .fns-upgrade-dialog:modal) { opacity: 0; }\n.fns-upgrade-float {\n  position: fixed; z-index: 60; inset-inline-end: 1rem; bottom: max(1rem, env(safe-area-inset-bottom));\n  display: flex; align-items: center; flex-wrap: wrap; gap: .65rem; padding: .8rem;\n  inline-size: min(26rem, calc(100% - 1.5rem)); overflow-wrap: anywhere;\n}\n.fns-upgrade-float > div:first-of-type { min-width: min(10rem, 100%); }\n.fns-upgrade-float > div:last-child { margin-inline-start: auto; }\n.fns-upgrade-ring { position: relative; display: grid; align-self: flex-start; place-items: center; block-size: 1lh; color: var(--primary); }\n.fns-upgrade-ring progress {\n  appearance: none; width: 1rem; height: 1rem; border-radius: 50%; color: inherit;\n  border: 2px solid transparent; background-origin: border-box; background-clip: border-area;\n  background-image: conic-gradient(currentColor var(--fill), color-mix(in srgb, currentColor 20%, transparent) 0);\n}\n.fns-upgrade-ring progress::-webkit-progress-bar { display:none; }\n.fns-upgrade-ring progress::-moz-progress-bar { background: transparent; }\n.fns-upgrade-ring span { position: absolute; width: 4px; height: 4px; background: currentColor; border-radius: 50%; }\n@supports not (background-clip: border-area) {\n  .fns-upgrade-ring progress { border: 0; mask-image: radial-gradient(circle closest-side, transparent 70%, black 75%); }\n}\n@media (prefers-reduced-motion: no-preference) {\n  .fns-upgrade-ring progress:indeterminate { animation: fns-upgrade-spin 1s linear infinite; }\n  .fns-upgrade-ring span { animation: fns-upgrade-pulse .7s ease-in-out infinite alternate; }\n}\n@media (forced-colors: active) {\n  .fns-upgrade-ring progress { forced-color-adjust: none; background-image: conic-gradient(CanvasText var(--fill),Canvas 0); }\n}\n@keyframes fns-upgrade-spin { to { transform: rotate(1turn); } }\n@keyframes fns-upgrade-pulse { from { opacity: .4; transform: scale(.8); } to { opacity: 1; } }\n"
+const modalPolishCSS = "\n/* Fix Tailwind v4 double-translate open/close jump and mobile viewport overflow on Radix modals */\n[role=\"dialog\"][data-state].fixed,\n[role=\"alertdialog\"][data-state].fixed {\n  --tw-enter-translate-x: 0px !important;\n  --tw-enter-translate-y: -8px !important;\n  --tw-exit-translate-x: 0px !important;\n  --tw-exit-translate-y: -8px !important;\n  box-sizing: border-box;\n  max-inline-size: calc(100% - 1.5rem);\n  max-block-size: calc(100dvh - 2rem);\n  overflow-y: auto;\n  overscroll-behavior: contain;\n}\n[role=\"dialog\"][data-state].fixed > *,\n[role=\"alertdialog\"][data-state].fixed > * {\n  min-inline-size: 0;\n}\n@media (max-width: 640px) {\n  [role=\"dialog\"][data-state].fixed,\n  [role=\"alertdialog\"][data-state].fixed {\n    inline-size: calc(100% - 1.5rem);\n    max-inline-size: calc(100% - 1.5rem);\n    max-block-size: calc(100dvh - 1.5rem - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));\n    padding: 1rem;\n    border-radius: 0.875rem;\n  }\n  .fns-upgrade-dialog {\n    padding: 1rem;\n  }\n}\n"
+const QUICK_AUTH_STORAGE_KEY = "fns_quick_auth_obsidian"
+function bootstrapWebGUIEnhancements() {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return
+  if (!document.getElementById('fns-webgui-modal-polish')) {
+    const style = document.createElement('style')
+    style.id = 'fns-webgui-modal-polish'
+    style.textContent = modalPolishCSS
+    document.head.appendChild(style)
+  }
+  try {
+    const url = new URL(window.location.href)
+    if (url.searchParams.get('quickAuth') === 'obsidian') {
+      const payload = {
+        clientName: (url.searchParams.get('clientName') || 'Obsidian').slice(0, 64),
+        vault: (url.searchParams.get('vault') || '').slice(0, 128),
+        ts: Date.now()
+      }
+      window.sessionStorage.setItem(QUICK_AUTH_STORAGE_KEY, JSON.stringify(payload))
+      url.searchParams.delete('quickAuth')
+      url.searchParams.delete('clientName')
+      url.searchParams.delete('vault')
+      window.history.replaceState({}, '', url.pathname + url.search + url.hash)
+    }
+  } catch {
+    // Ignore malformed URL or restricted storage
+  }
+}
+bootstrapWebGUIEnhancements()
+function QuickAuthHost() {
+  const {i18n} = useTranslation()
+  const zh = String(i18n?.language || '').startsWith('zh')
+  const [req, setReq] = s.useState(() => {
+    try {
+      const raw = typeof window !== 'undefined' ? window.sessionStorage.getItem(QUICK_AUTH_STORAGE_KEY) : null
+      if (!raw) return null
+      const parsed = JSON.parse(raw)
+      if (!parsed || Date.now() - Number(parsed.ts || 0) > 15 * 60 * 1000) {
+        window.sessionStorage.removeItem(QUICK_AUTH_STORAGE_KEY)
+        return null
+      }
+      return parsed
+    } catch {
+      return null
+    }
+  })
+  const [busy, setBusy] = s.useState(false)
+  const [issued, setIssued] = s.useState(null)
+  const [errMsg, setErrMsg] = s.useState('')
+  const dialogRef = s.useRef(null)
+
+  s.useEffect(() => {
+    if (req && dialogRef.current && !dialogRef.current.open) {
+      try { dialogRef.current.showModal() } catch {}
+    }
+  }, [req])
+
+  if (!req) return null
+  const apiBase = String(n.API_URL || window.location.origin || '').replace(/\/+$/, '')
+  const clearAndClose = () => {
+    try { window.sessionStorage.removeItem(QUICK_AUTH_STORAGE_KEY) } catch {}
+    try { dialogRef.current?.close() } catch {}
+    setReq(null)
+  }
+  const ssoLink = issued
+    ? 'obsidian://fast-note-sync/sso?pushApi=' + encodeURIComponent(apiBase) +
+      '&pushApiToken=' + encodeURIComponent(issued) +
+      (req.vault ? '&pushVault=' + encodeURIComponent(req.vault) : '')
+    : ''
+
+  const authorize = async () => {
+    const token = localStorage.getItem('token')
+    if (!token || busy) return
+    setBusy(true)
+    setErrMsg('')
+    try {
+      const resp = await fetch(r(apiBase + '/api/token'), {
+        method: 'POST',
+        headers: l({token, includeContentType: true, includeDomain: false}),
+        body: JSON.stringify({
+          clientType: req.clientName || 'Obsidian',
+          protocol: 'rest,ws',
+          client: 'ObsidianPlugin',
+          function: '*',
+          expiredDays: 365
+        })
+      })
+      const json = await resp.json().catch(() => ({}))
+      const newToken = json?.data?.token
+      if (!resp.ok || json.status === false || !newToken) {
+        throw new Error(json?.message || 'Failed')
+      }
+      setIssued(newToken)
+      try { window.sessionStorage.removeItem(QUICK_AUTH_STORAGE_KEY) } catch {}
+      const deepLink = 'obsidian://fast-note-sync/sso?pushApi=' + encodeURIComponent(apiBase) +
+        '&pushApiToken=' + encodeURIComponent(newToken) +
+        (req.vault ? '&pushVault=' + encodeURIComponent(req.vault) : '')
+      window.location.href = deepLink
+    } catch (e) {
+      setErrMsg(e?.message || (zh ? '生成令牌失败，请重试' : 'Failed to issue token'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return t.jsxs('dialog', {
+    ref: dialogRef,
+    'aria-labelledby': 'fns-quick-auth-title',
+    onClose: () => clearAndClose(),
+    className: 'fns-upgrade-dialog fns-quick-auth-dialog bg-card text-card-foreground rounded-xl border border-border shadow-lg',
+    children: [
+      t.jsx('h1', {id: 'fns-quick-auth-title', className: 'text-lg font-bold', children: zh ? '快捷授权 Obsidian 设备' : 'Authorize Obsidian Device'}),
+      t.jsx('p', {className: 'text-sm text-muted-foreground', children: zh
+        ? `将为设备「${req.clientName || 'Obsidian'}」生成专用同步令牌${req.vault ? `（目标库：${req.vault}）` : ''}并自动跳回 Obsidian。`
+        : `Issue a dedicated sync token for "${req.clientName || 'Obsidian'}"${req.vault ? ` (vault: ${req.vault})` : ''} and return to Obsidian.`}),
+      errMsg && t.jsx('div', {role: 'alert', className: 'text-sm text-destructive', children: errMsg}),
+      issued
+        ? t.jsxs('div', {className: 'space-y-3', children: [
+            t.jsx('p', {className: 'text-sm text-emerald-500 font-medium', children: zh ? '令牌已生成！如未自动跳转，请点击下方按钮：' : 'Token issued! Tap below if Obsidian did not open automatically:'}),
+            t.jsxs('div', {className: 'flex flex-wrap gap-2 justify-end', children: [
+              t.jsx(c, {type: 'button', size: 'sm', onClick: () => { window.location.href = ssoLink }, children: zh ? '立即跳回 Obsidian' : 'Open Obsidian'}),
+              t.jsx(c, {type: 'button', variant: 'outline', size: 'sm', onClick: () => { navigator.clipboard?.writeText(issued) }, children: zh ? '复制令牌' : 'Copy token'}),
+              t.jsx(c, {type: 'button', variant: 'ghost', size: 'sm', onClick: clearAndClose, children: zh ? '关闭' : 'Close'})
+            ]})
+          ]})
+        : t.jsxs('div', {className: 'flex flex-wrap gap-2 justify-end', children: [
+            t.jsx(c, {type: 'button', variant: 'ghost', size: 'sm', disabled: busy, onClick: clearAndClose, children: zh ? '取消' : 'Cancel'}),
+            t.jsx(c, {type: 'button', size: 'sm', disabled: busy, autoFocus: true, onClick: authorize, children: busy ? (zh ? '正在授权…' : 'Authorizing…') : (zh ? '确认授权并跳回 Obsidian' : 'Authorize & Return')})
+          ]})
+    ]
+  })
+}
 function useServerUpgrade(admin, page) {
   const {t: translate, i18n} = useTranslation()
   const language = i18n.language
@@ -215,5 +347,5 @@ function useServerUpgrade(admin, page) {
 }
 export function UpgradeHost({admin, page, children}) {
   const upgrade = useServerUpgrade(admin, page)
-  return t.jsxs(UpgradeContext.Provider, {value: upgrade, children: [t.jsx('style', {children: ringCSS}), children, upgrade.notice]})
+  return t.jsxs(UpgradeContext.Provider, {value: upgrade, children: [t.jsx('style', {children: ringCSS}), children, upgrade.notice, t.jsx(QuickAuthHost, {})]})
 }

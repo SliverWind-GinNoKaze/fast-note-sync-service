@@ -38,8 +38,18 @@ func initInfra(cfg *AppConfig, logger *zap.Logger, db *gorm.DB) (*Infra, error) 
 		sourceSelector: fileurl.NewSourceSelector(cfg.App.PullSource),
 	}
 
-	// Worker Pool
+	// Worker Pool (auto-guarded against oversubscribing low-CPU/low-RAM hosts)
 	wpConfig := cfg.GetWorkerPoolConfig()
+	hw := util.DetectHardwareProfile()
+	safeMaxWorkers := util.RecommendedMaxWorkers(wpConfig.MaxWorkers, hw)
+	if safeMaxWorkers < wpConfig.MaxWorkers {
+		logger.Info("worker pool max workers auto-tuned for host resources",
+			zap.Int("configuredMaxWorkers", wpConfig.MaxWorkers),
+			zap.Int("effectiveMaxWorkers", safeMaxWorkers),
+			zap.Float64("effectiveCPU", hw.EffectiveCPU),
+			zap.Int64("memoryLimitMB", hw.MemoryLimitMB))
+		wpConfig.MaxWorkers = safeMaxWorkers
+	}
 	infra.workerPool = workerpool.New(&wpConfig, logger)
 
 	// Write Queue Manager

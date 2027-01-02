@@ -18,6 +18,7 @@ import (
 	"github.com/haierkeys/fast-note-sync-service/internal/service"
 	pkgapp "github.com/haierkeys/fast-note-sync-service/pkg/app"
 	"github.com/haierkeys/fast-note-sync-service/pkg/fileurl"
+	"github.com/haierkeys/fast-note-sync-service/pkg/util"
 	"github.com/haierkeys/fast-note-sync-service/pkg/workerpool"
 	"github.com/haierkeys/fast-note-sync-service/pkg/writequeue"
 	"golang.org/x/mod/semver"
@@ -94,6 +95,20 @@ func NewApp(cfg *AppConfig, logger *zap.Logger, db *gorm.DB, efs embed.FS) (*App
 
 	logger.Info("App container initialized successfully")
 	return a, nil
+}
+
+// EvaluateLoadSnapshot returns current host/pool load and adaptive throttling guidance.
+func (a *App) EvaluateLoadSnapshot() util.LoadSnapshot {
+	var active int64
+	var maxW, queued, qSize int
+	if a != nil && a.Infra != nil && a.workerPool != nil {
+		m := a.workerPool.GetMetrics()
+		active = m.ActiveCount
+		maxW = m.MaxWorkers
+		queued = m.QueuedCount
+		qSize = m.QueueCapacity
+	}
+	return util.EvaluateLoadSnapshot(active, maxW, queued, qSize)
 }
 
 // Close releases resources held by application container
