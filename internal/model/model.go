@@ -11,61 +11,61 @@ func AutoMigrate(db *gorm.DB, key string) error {
 	switch key {
 
 	case "AuthToken":
-		return db.AutoMigrate(AuthToken{})
+		return migrateTable(db, &AuthToken{})
 
 	case "AuthTokenLog":
-		return db.AutoMigrate(AuthTokenLog{})
+		return migrateTable(db, &AuthTokenLog{})
 
 	case "BackupConfig":
-		return db.AutoMigrate(BackupConfig{})
+		return migrateTable(db, &BackupConfig{})
 
 	case "BackupHistory":
-		return db.AutoMigrate(BackupHistory{})
+		return migrateTable(db, &BackupHistory{})
 
 	case "File":
-		return db.AutoMigrate(File{})
+		return migrateTable(db, &File{})
 
 	case "Folder":
-		return db.AutoMigrate(Folder{})
+		return migrateTable(db, &Folder{})
 
 	case "GitSyncConfig":
-		return db.AutoMigrate(GitSyncConfig{})
+		return migrateTable(db, &GitSyncConfig{})
 
 	case "GitSyncHistory":
-		return db.AutoMigrate(GitSyncHistory{})
+		return migrateTable(db, &GitSyncHistory{})
 
 	case "Note":
-		return db.AutoMigrate(Note{})
+		return migrateTable(db, &Note{})
 
 	case "NoteHistory":
-		return db.AutoMigrate(NoteHistory{})
+		return migrateTable(db, &NoteHistory{})
 
 	case "NoteLink":
-		return db.AutoMigrate(NoteLink{})
+		return migrateTable(db, &NoteLink{})
 
 	case "Setting":
-		return db.AutoMigrate(Setting{})
+		return migrateTable(db, &Setting{})
 
 	case "SettingHistory":
-		return db.AutoMigrate(SettingHistory{})
+		return migrateTable(db, &SettingHistory{})
 
 	case "Storage":
-		return db.AutoMigrate(Storage{})
+		return migrateTable(db, &Storage{})
 
 	case "SyncLog":
-		return db.AutoMigrate(SyncLog{})
+		return migrateTable(db, &SyncLog{})
 
 	case "User":
-		return db.AutoMigrate(User{})
+		return migrateTable(db, &User{})
 
 	case "UserOIDCIdentity":
-		return db.AutoMigrate(UserOIDCIdentity{})
+		return migrateTable(db, &UserOIDCIdentity{})
 
 	case "UserShare":
-		return db.AutoMigrate(UserShare{})
+		return migrateTable(db, &UserShare{})
 
 	case "Vault":
-		return db.AutoMigrate(Vault{})
+		return migrateTable(db, &Vault{})
 	}
 	return nil
 }

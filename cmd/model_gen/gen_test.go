@@ -22,9 +22,9 @@ func TestAutoMigrateSource(t *testing.T) {
 	}
 	// Manually maintained models must survive regeneration too.
 	require.Contains(t, source, `case "SettingHistory":`)
-	require.Contains(t, source, "return db.AutoMigrate(SettingHistory{})")
+	require.Contains(t, source, "return migrateTable(db, &SettingHistory{})")
 	require.Contains(t, source, `case "UserOIDCIdentity":`)
-	require.Contains(t, source, "return db.AutoMigrate(UserOIDCIdentity{})")
+	require.Contains(t, source, "return migrateTable(db, &UserOIDCIdentity{})")
 	generated, err := format.Source([]byte(source))
 	require.NoError(t, err)
 	checkedIn, err := os.ReadFile("../../internal/model/model.go")
