@@ -7,8 +7,6 @@ import (
 	"github.com/haierkeys/fast-note-sync-service/pkg/util"
 )
 
-const maxResourceHeadsBatch = 200
-
 type resourceHeadsRequest struct {
 	Vault   string   `json:"vault"`
 	Kind    string   `json:"kind"`
@@ -28,7 +26,7 @@ func (h *WSHandler) ResourceHeads(c *pkgapp.WebsocketClient, msg *pkgapp.WebSock
 	fail := func(reason *code.Code) {
 		c.ToResponse(reason.WithVault(p.Vault).WithContext(p.Context), ResourceHeadsAck)
 	}
-	if valid, _ := c.BindAndValidWithAction(msg.Type, msg.Data, &p); !valid || p.Vault == "" || len(p.Paths) == 0 || len(p.Paths) > maxResourceHeadsBatch {
+	if valid, _ := c.BindAndValidWithAction(msg.Type, msg.Data, &p); !valid || p.Vault == "" || len(p.Paths) == 0 || len(p.Paths) > domain.MaxResourceHeadsBatch {
 		fail(code.ErrorInvalidParams)
 		return
 	}

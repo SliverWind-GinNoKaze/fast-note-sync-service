@@ -41,10 +41,7 @@ func init() {
 }
 
 func (r *backupRepository) backup(uid int64) *query.Query {
-	return r.dao.QueryWithOnceInit(func(g *gorm.DB) {
-		model.AutoMigrate(g, "BackupConfig")
-		model.AutoMigrate(g, "BackupHistory")
-	}, r.GetKey(uid)+"#backup", r.GetKey(uid))
+	return query.Use(r.dao.modelDB(r.GetKey(uid), "BackupConfig", "BackupHistory"))
 }
 
 func (r *backupRepository) configToDomain(m *model.BackupConfig) *domain.BackupConfig {

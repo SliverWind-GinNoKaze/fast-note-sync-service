@@ -59,7 +59,7 @@ func AutoMigrate(db *gorm.DB, key string) error {
 `
 	goContentFunc := `
 	case "{NAME}":
-		return db.AutoMigrate({NAME}{})
+		return migrateTable(db, &{NAME}{})
 `
 
 	if v.Kind() == reflect.Struct {

@@ -57,10 +57,12 @@ jobs:
           echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
 
       - name: Build binary via Makefile
+        env:
+          BUILD_VERSION: ${{ steps.ver.outputs.version }}
         run: |
           set -eu
           mkdir -p scripts/fnos/app
-          make ${{ matrix.target }}
+          make ${{ matrix.target }} GitTag="$BUILD_VERSION"
           cp "build/${{ matrix.build_dir }}/${FNS_BIN_NAME}" "scripts/fnos/app/${FNS_BIN_NAME}"
 
       - name: Stamp manifest
@@ -125,6 +127,7 @@ jobs:
           fi
 
       - name: Attach to CNB release
+        if: github.repository_owner == 'haierkeys'
         env:
           CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
           CNB_REPO: haierkeys/fast-note-sync-service

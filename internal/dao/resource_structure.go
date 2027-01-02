@@ -31,7 +31,7 @@ func retireCommitted(tx *gorm.DB, table any, kind string, p domain.ResourceCommi
 }
 
 func (r *settingRepository) CommitResourceStructure(ctx context.Context, uid int64, p domain.ResourceCommit) (domain.CommittedResource, error) {
-	return r.dao.commitResource(ctx, uid, r, "SettingCommitDelete/1", p, func() { r.setting(uid) }, func(tx *gorm.DB, _ *resourceWrite, res *domain.CommittedResource) error {
+	return r.dao.commitResource(ctx, uid, r, "SettingCommitDelete/1", p, "Setting", func(tx *gorm.DB, _ *resourceWrite, res *domain.CommittedResource) error {
 		if p.OldPath != "" {
 			return &domain.PreconditionError{Cause: "invalid_target", Kind: "setting", Path: p.Path, PathHash: p.PathHash}
 		}
@@ -84,7 +84,7 @@ func structureSource(tx *gorm.DB, table any, kind string, p domain.ResourceCommi
 }
 
 func (r *fileRepository) CommitResourceStructure(ctx context.Context, uid int64, p domain.ResourceCommit) (domain.CommittedResource, error) {
-	return r.dao.commitResource(ctx, uid, r, "FileCommitStructure/1", p, func() { r.file(uid) }, func(tx *gorm.DB, w *resourceWrite, res *domain.CommittedResource) error {
+	return r.dao.commitResource(ctx, uid, r, "FileCommitStructure/1", p, "File", func(tx *gorm.DB, w *resourceWrite, res *domain.CommittedResource) error {
 		location := func(id int64) string { return filepath.Join(r.dao.GetFileFolderPath(uid, id), "file.dat") }
 		src, dstTomb, err := structureSource(tx, &model.File{}, "file", p, location)
 		if err != nil {
@@ -134,7 +134,7 @@ func (r *fileRepository) CommitResourceStructure(ctx context.Context, uid int64,
 // Only individual empty folders may be retired. Never infer recursive
 // authority from the version of a single directory.
 func (r *folderRepository) CommitResourceStructure(ctx context.Context, uid int64, p domain.ResourceCommit) (domain.CommittedResource, error) {
-	return r.Dao.commitResource(ctx, uid, r, "FolderCommitStructure/1", p, func() { r.folder(uid) }, func(tx *gorm.DB, _ *resourceWrite, res *domain.CommittedResource) error {
+	return r.Dao.commitResource(ctx, uid, r, "FolderCommitStructure/1", p, "Folder", func(tx *gorm.DB, _ *resourceWrite, res *domain.CommittedResource) error {
 		src, dstTomb, err := structureSource(tx, &model.Folder{}, "folder", p, nil)
 		if err != nil {
 			return err

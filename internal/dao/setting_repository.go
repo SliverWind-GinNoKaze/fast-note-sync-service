@@ -47,10 +47,7 @@ func init() {
 // setting gets the setting query object
 // setting 获取配置查询对象
 func (r *settingRepository) setting(uid int64) *query.Query {
-	key := r.GetKey(uid)
-	return r.dao.QueryWithOnceInit(func(g *gorm.DB) {
-		model.AutoMigrate(g, "Setting")
-	}, key+"#setting", key)
+	return query.Use(r.dao.modelDB(r.GetKey(uid), "Setting"))
 }
 
 // toDomain converts database model to domain model
@@ -173,7 +170,9 @@ func (r *settingRepository) Rename(ctx context.Context, source, target *domain.S
 func (r *settingRepository) save(ctx context.Context, source, setting *domain.Setting, uid int64, create bool) (*domain.Setting, error) {
 	var result *domain.Setting
 	err := r.dao.ExecuteWrite(ctx, uid, r, func(db *gorm.DB) error {
-		r.setting(uid) // Ensure the schema is ready before starting a transaction.
+		if err := r.dao.ensureModel(db, r.GetKey(uid), "Setting"); err != nil {
+			return err
+		}
 		now := timex.Now()
 		m := &model.Setting{
 			ID:          setting.ID,

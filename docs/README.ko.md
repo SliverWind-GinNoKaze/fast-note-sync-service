@@ -1,16 +1,17 @@
-[简体中文](https://github.com/haierkeys/fast-note-sync-service/blob/master/docs/README.zh-CN.md) / [English](https://github.com/haierkeys/fast-note-sync-service/blob/master/README.md) / [日本語](https://github.com/haierkeys/fast-note-sync-service/blob/master/docs/README.ja.md) / [한국어](https://github.com/haierkeys/fast-note-sync-service/blob/master/docs/README.ko.md) / [繁體中文](https://github.com/haierkeys/fast-note-sync-service/blob/master/docs/README.zh-TW.md)
+[简体中文](README.zh-CN.md) / [English](../README.md) / [日本語](README.ja.md) / [한국어](README.ko.md) / [繁體中文](README.zh-TW.md)
 
-문제가 발생하면 [issue](https://github.com/haierkeys/fast-note-sync-service/issues/new)를 생성하거나 텔레그램 그룹에 가입하여 도움을 요청하세요: [https://t.me/obsidian_users](https://t.me/obsidian_users)
+문제가 발생하면 [issue](https://github.com/SliverWind-GinNoKaze/fast-note-sync-service/issues/new)를 생성하거나 텔레그램 그룹에 가입하여 도움을 요청하세요: [https://t.me/obsidian_users](https://t.me/obsidian_users)
 
-중국 본토 사용자의 경우 Tencent cnb.cool 미러 저장소를 사용하는 것을 권장합니다: [https://cnb.cool/haierkeys/fast-note-sync-service](https://cnb.cool/haierkeys/fast-note-sync-service)
+> `next-master`는 베타 통합 브랜치입니다. [서버](https://github.com/SliverWind-GinNoKaze/fast-note-sync-service/releases/tag/4.0.0-preview.1)와 [플러그인](https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync/releases/tag/4.0.0-preview.1)은 GitHub에서 각각 `4.0.0-preview.1` 사전 릴리스로 제공됩니다.
+> 모든 기기에서 동기화를 일시 중지하고 서버를 중지한 뒤 각 보관함, 서버 설정, 데이터베이스, 첨부 파일을 백업하세요. 서버와 모든 기기의 플러그인을 함께 업그레이드한 뒤 동기화를 재개하세요. 3.x와 4.x는 함께 사용할 수 없습니다.
+> 기존 설정에 `enable-commit-protocol: false`가 있으면 시작하기 전에 해당 항목을 삭제하세요.
 
 
-<h1 align="center">Fast Note Sync Service</h1>
+<h1 align="center">Fast Note Sync Service (Altered 4.0.0 · next-master Beta)</h1>
 
 <p align="center">
-    <a href="https://github.com/haierkeys/fast-note-sync-service/releases"><img src="https://img.shields.io/github/release/haierkeys/fast-note-sync-service?style=flat-square" alt="release"></a>
-    <a href="https://github.com/haierkeys/fast-note-sync-service/releases"><img src="https://img.shields.io/github/v/tag/haierkeys/fast-note-sync-service?label=release-alpha&style=flat-square" alt="alpha-release"></a>
-    <a href="https://github.com/haierkeys/fast-note-sync-service/blob/master/LICENSE"><img src="https://img.shields.io/github/license/haierkeys/fast-note-sync-service?style=flat-square" alt="license"></a>
+    <a href="https://github.com/SliverWind-GinNoKaze/fast-note-sync-service/releases/tag/4.0.0-preview.1"><img src="https://img.shields.io/badge/Preview-4.0.0--preview.1-16a34a?style=flat-square" alt="4.0.0-preview.1"></a>
+    <a href="../LICENSE"><img src="https://img.shields.io/github/license/SliverWind-GinNoKaze/fast-note-sync-service?style=flat-square" alt="license"></a>
     <img src="https://img.shields.io/badge/Language-Go-00ADD8?style=flat-square" alt="Go">
 </p>
 
@@ -21,7 +22,7 @@
 </p>
 
 <p align="center">
-  데이터 제공은 클라이언트 플러그인과 함께 사용해야 합니다: <a href="https://github.com/haierkeys/obsidian-fast-note-sync">Obsidian Fast Note Sync Plugin</a>
+  데이터 제공은 클라이언트 플러그인과 함께 사용해야 합니다: <a href="https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync/releases/tag/4.0.0-preview.1">Fast Note Sync Altered 4.0.0 Preview</a>
 </p>
 
 <div align="center">
@@ -122,9 +123,9 @@
 
 ## 🚀 빠른 배포
 
-다양한 설치 방법을 제공합니다. **원클릭 스크립트** 또는 **Docker**를 사용하는 것을 권장합니다.
+Altered 미리 보기 버전은 방법 3으로 설치하세요. 방법 1과 2는 업스트림 버전을 설치합니다.
 
-### 방법 1: 원클릭 스크립트 (권장)
+### 방법 1: 원클릭 스크립트
 
 시스템 환경을 자동으로 감지하고 설치 및 서비스 등록을 완료합니다.
 
@@ -192,7 +193,7 @@ docker compose up -d
 
 ### 방법 3: 수동 바이너리 설치
 
-[Releases](https://github.com/haierkeys/fast-note-sync-service/releases)에서 해당 시스템용 최신 버전을 다운로드하고 압축을 푼 후 실행합니다:
+[4.0.0-preview.1](https://github.com/SliverWind-GinNoKaze/fast-note-sync-service/releases/tag/4.0.0-preview.1)에서 운영 체제에 맞는 파일을 다운로드하고 압축을 푼 후 실행하세요.
 
 ```bash
 ./fast-note-sync-service run -c config/config.yaml
@@ -214,11 +215,11 @@ docker compose up -d
 
 기본 구성 파일은 `config.yaml`입니다. 프로그램은 **루트 디렉터리** 또는 **config/** 디렉터리에서 자동으로 검색합니다.
 
-전체 구성 예 보기: [config/config.yaml](https://github.com/haierkeys/fast-note-sync-service/blob/master/config/config.yaml)
+전체 구성 예 보기: [config/config.yaml](../config/config.yaml)
 
 ## 🌐 Nginx 역방향 프록시 예
 
-전체 구성 예 보기: [https-nginx-example.conf](https://github.com/haierkeys/fast-note-sync-service/blob/master/scripts/https-nginx-example.conf)
+전체 구성 예 보기: [https-nginx-example.conf](../scripts/https-nginx-example.conf)
 
 ## 🧰 MCP (Model Context Protocol) 지원
 
@@ -302,7 +303,7 @@ SSE 모드는 레거시 전송 프로토콜입니다. 하위 호환성을 유지
 ## 🔗 클라이언트 & 클라이언트 플러그인 & 협력 프로젝트
 
 * Obsidian Fast Note Sync 플러그인
-  * [Obsidian Fast Note Sync 플러그인](https://github.com/haierkeys/obsidian-fast-note-sync) / [cnb.cool 미러 저장소](https://cnb.cool/haierkeys/obsidian-fast-note-sync)
+  * [Fast Note Sync Altered 4.0.0 Preview](https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync/releases/tag/4.0.0-preview.1)
 * 제3자 클라이언트
   * [FastNodeSync-CLI](https://github.com/Go1c/FastNodeSync-CLI) FNS WebSocket 동기화 프로토콜을 기반으로 Python으로 구현된 실시간 양방향 동기화 명령줄 클라이언트입니다. GUI가 없는 Linux 서버 환경(예: OpenClaw)에 적합하며 Obsidian 데스크톱/모바일 앱과 동등한 동기화 성능을 제공합니다.
   * [go-fast-note-sync](https://github.com/erichll/go-fast-note-sync) FNS WebSocket 동기화 프로토콜을 기반으로 Go로 개발된 Go CLI 백그라운드 동기화 데몬입니다. 주로 Linux 헤드리스 환경을 대상으로 하며 macOS 및 Windows도 지원합니다.

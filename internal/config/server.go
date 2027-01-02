@@ -1,21 +1,30 @@
 package config
 
+import (
+	"strings"
+
+	"golang.org/x/mod/semver"
+)
+
+// DefaultMinClientVersion is the built-in minimum sync plugin semver for strict commit servers.
+// Retained at 3.3.334 while master keeps 3.x version numbers prior to the 4.0.0 release tag.
+const DefaultMinClientVersion = "3.3.334"
+
 // ServerConfig server configuration
 // ServerConfig 服务器配置
 type ServerConfig struct {
-	// EnableCommitProtocol enables vNext conditional commit actions (NoteCommit, SettingCommit,
-	// FileCommit, FolderCommit, and structural *Delete/*Rename) alongside legacy actions during
-	// transition windows. LoadConfig defaults this to true when omitted; explicit false disables it.
+	// EnableCommitProtocol is retained for YAML backward compatibility with earlier releases.
+	// Explicit false is rejected at startup because this server only serves strict pv3 conditional commits.
 	EnableCommitProtocol *bool `yaml:"enable-commit-protocol"`
-	// RequireNoteCommit rejects legacy WS NoteModify/NoteDelete/NoteRename requests (strict mode).
+	// RequireNoteCommit is retained for YAML backward compatibility with earlier releases.
 	RequireNoteCommit bool `yaml:"require-note-commit"`
-	// RequireResourceCommit activates strict-only conditional file, folder and setting writes.
+	// RequireResourceCommit is retained for YAML backward compatibility with earlier releases.
 	RequireResourceCommit bool `yaml:"require-resource-commit"`
-	// MinClientVersion enforces a minimum plugin semver (e.g. "3.3.0") before any WS sync or write.
-	// Empty disables the client version gate.
+	// MinClientVersion enforces a minimum plugin semver before any WS sync or write.
+	// EffectiveMinClientVersion floors empty or older values at DefaultMinClientVersion ("4.0.0")
+	// while allowing administrators to raise the floor higher (e.g. "4.1.0").
 	MinClientVersion string `yaml:"min-client-version"`
-	// MinProtocolVersion enforces a minimum WS handshake protocol version (pv, e.g. 3) before any sync or write.
-	// Zero disables the protocol version gate.
+	// MinProtocolVersion enforces a minimum WS handshake protocol version (pv, floor >= 3) before any sync or write.
 	MinProtocolVersion int `yaml:"min-protocol-version"`
 	// OperationReceiptRetentionTime controls how long committed operation receipts are retained before GC (e.g. "30d").
 	OperationReceiptRetentionTime string `yaml:"operation-receipt-retention-time" default:"30d"`
@@ -62,16 +71,37 @@ type ServerConfig struct {
 }
 
 // NoteCommitEnabled reports whether vNext note commit actions are accepted on this server.
-func (c ServerConfig) NoteCommitEnabled() bool {
-	return c.RequireNoteCommit || (c.EnableCommitProtocol != nil && *c.EnableCommitProtocol)
-}
+func (c ServerConfig) NoteCommitEnabled() bool { return true }
 
 // ResourceCommitEnabled reports whether vNext setting/file/folder commit actions are accepted on this server.
-func (c ServerConfig) ResourceCommitEnabled() bool {
-	return c.RequireResourceCommit || (c.EnableCommitProtocol != nil && *c.EnableCommitProtocol)
-}
+func (c ServerConfig) ResourceCommitEnabled() bool { return true }
 
 // CommitProtocolEnabled reports whether any vNext commit protocol domain is enabled.
-func (c ServerConfig) CommitProtocolEnabled() bool {
-	return c.NoteCommitEnabled() || c.ResourceCommitEnabled()
+func (c ServerConfig) CommitProtocolEnabled() bool { return true }
+
+// NoteCommitRequired reports whether legacy WS note write actions are rejected in favor of conditional commits.
+func (c ServerConfig) NoteCommitRequired() bool { return true }
+
+// ResourceCommitRequired reports whether legacy WS resource write actions are rejected in favor of conditional commits.
+func (c ServerConfig) ResourceCommitRequired() bool { return true }
+
+// ProtocolFloor returns the effective minimum WS protocol version (always at least 3).
+func (c ServerConfig) ProtocolFloor() int { return max(3, c.MinProtocolVersion) }
+
+// EffectiveMinClientVersion returns the effective minimum sync plugin semver
+// (always at least DefaultMinClientVersion "4.0.0", allowing higher administrator overrides).
+func (c ServerConfig) EffectiveMinClientVersion() string {
+	const floor = "v" + DefaultMinClientVersion
+	v := strings.TrimSpace(c.MinClientVersion)
+	if v != "" {
+		if strings.HasPrefix(v, "V") {
+			v = "v" + v[1:]
+		} else if !strings.HasPrefix(v, "v") {
+			v = "v" + v
+		}
+		if semver.IsValid(v) && semver.Compare(v, floor) > 0 {
+			return strings.TrimPrefix(v, "v")
+		}
+	}
+	return DefaultMinClientVersion
 }

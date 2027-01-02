@@ -1,16 +1,17 @@
-[简体中文](https://github.com/haierkeys/fast-note-sync-service/blob/master/docs/README.zh-CN.md) / [English](https://github.com/haierkeys/fast-note-sync-service/blob/master/README.md) / [日本語](https://github.com/haierkeys/fast-note-sync-service/blob/master/docs/README.ja.md) / [한국어](https://github.com/haierkeys/fast-note-sync-service/blob/master/docs/README.ko.md) / [繁體中文](https://github.com/haierkeys/fast-note-sync-service/blob/master/docs/README.zh-TW.md)
+[简体中文](README.zh-CN.md) / [English](../README.md) / [日本語](README.ja.md) / [한국어](README.ko.md) / [繁體中文](README.zh-TW.md)
 
-有問題請新建 [issue](https://github.com/haierkeys/fast-note-sync-service/issues/new) , 或加入電報交流群尋求幫助: [https://t.me/obsidian_users](https://t.me/obsidian_users)
+有問題請新建 [issue](https://github.com/SliverWind-GinNoKaze/fast-note-sync-service/issues/new) , 或加入電報交流群尋求幫助: [https://t.me/obsidian_users](https://t.me/obsidian_users)
 
-中國大陸地區，推薦使用騰訊 cnb.cool 鏡像庫: [https://cnb.cool/haierkeys/fast-note-sync-service](https://cnb.cool/haierkeys/fast-note-sync-service)
+> `next-master` 為 Beta 整合分支。[伺服器](https://github.com/SliverWind-GinNoKaze/fast-note-sync-service/releases/tag/4.0.0-preview.1)和[外掛程式](https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync/releases/tag/4.0.0-preview.1)在 GitHub 各自發布 `4.0.0-preview.1` 預覽版。
+> 請先暫停所有裝置的同步並停止伺服器，備份各裝置的筆記庫、伺服器設定、資料庫與附件。伺服器與所有裝置的外掛程式須一併升級，再恢復同步。3.x 與 4.x 無法混用。
+> 舊設定若有 `enable-commit-protocol: false`，請先移除該項，否則伺服器無法啟動。
 
 
-<h1 align="center">Fast Note Sync Service</h1>
+<h1 align="center">Fast Note Sync Service (Altered 4.0.0 · next-master Beta)</h1>
 
 <p align="center">
-    <a href="https://github.com/haierkeys/fast-note-sync-service/releases"><img src="https://img.shields.io/github/release/haierkeys/fast-note-sync-service?style=flat-square" alt="release"></a>
-    <a href="https://github.com/haierkeys/fast-note-sync-service/releases"><img src="https://img.shields.io/github/v/tag/haierkeys/fast-note-sync-service?label=release-alpha&style=flat-square" alt="alpha-release"></a>
-    <a href="https://github.com/haierkeys/fast-note-sync-service/blob/master/LICENSE"><img src="https://img.shields.io/github/license/haierkeys/fast-note-sync-service?style=flat-square" alt="license"></a>
+    <a href="https://github.com/SliverWind-GinNoKaze/fast-note-sync-service/releases/tag/4.0.0-preview.1"><img src="https://img.shields.io/badge/Preview-4.0.0--preview.1-16a34a?style=flat-square" alt="4.0.0-preview.1"></a>
+    <a href="../LICENSE"><img src="https://img.shields.io/github/license/SliverWind-GinNoKaze/fast-note-sync-service?style=flat-square" alt="license"></a>
     <img src="https://img.shields.io/badge/Language-Go-00ADD8?style=flat-square" alt="Go">
 </p>
 
@@ -21,7 +22,7 @@
 </p>
 
 <p align="center">
-  數據提供需配合用戶端外掛程式使用：<a href="https://github.com/haierkeys/obsidian-fast-note-sync">Obsidian Fast Note Sync Plugin</a>
+  數據提供需配合用戶端外掛程式使用：<a href="https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync/releases/tag/4.0.0-preview.1">Fast Note Sync Altered 4.0.0 Preview</a>
 </p>
 
 <div align="center">
@@ -123,9 +124,9 @@
 
 ## 🚀 快速部署
 
-我們提供多種安裝方式，推薦使用 **一鍵指令碼** 或 **Docker**。
+試用 Altered 預覽版請使用方式三。方式一與方式二會安裝上游版本。
 
-### 方式一：一鍵指令碼（推薦）
+### 方式一：一鍵指令碼
 
 自動偵測系統環境並完成安裝、服務註冊。
 
@@ -193,7 +194,7 @@ docker compose up -d
 
 ### 方式三：手動二進位安裝
 
-從 [Releases](https://github.com/haierkeys/fast-note-sync-service/releases) 下載對應系統的最新版本，解壓後執行：
+從 [4.0.0-preview.1](https://github.com/SliverWind-GinNoKaze/fast-note-sync-service/releases/tag/4.0.0-preview.1) 下載對應系統的壓縮檔，解壓縮後執行。
 
 ```bash
 ./fast-note-sync-service run -c config/config.yaml
@@ -215,11 +216,11 @@ docker compose up -d
 
 預設設定檔為 `config.yaml`，程式會自動在 **根目錄** 或 **config/** 目錄下尋找。
 
-查看完整組態範例：[config/config.yaml](https://github.com/haierkeys/fast-note-sync-service/blob/master/config/config.yaml)
+查看完整組態範例：[config/config.yaml](../config/config.yaml)
 
 ## 🌐 Nginx 反向代理組態範例
 
-查看完整組態範例：[https-nginx-example.conf](https://github.com/haierkeys/fast-note-sync-service/blob/master/scripts/https-nginx-example.conf)
+查看完整組態範例：[https-nginx-example.conf](../scripts/https-nginx-example.conf)
 
 ## 🧰 MCP (模型上下文協定) 支援
 
@@ -305,7 +306,7 @@ SSE 模式為舊版傳輸協定，仍完整保留以保持回溯相容，適用�
 ## 🔗 用戶端 & 用戶端外掛程式 & 協作專案
 
 * Obsidian Fast Note Sync 外掛程式
-  * [Obsidian Fast Note Sync 外掛程式](https://github.com/haierkeys/obsidian-fast-note-sync) / [cnb.cool 鏡像庫](https://cnb.cool/haierkeys/obsidian-fast-note-sync)
+  * [Fast Note Sync Altered 4.0.0 Preview](https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync/releases/tag/4.0.0-preview.1)
 * 第三方用戶端
   * [FastNodeSync-CLI](https://github.com/Go1c/FastNodeSync-CLI) 一款基於 Python 和 FNS WebSocket 同步協定的雙向即時同步命令列用戶端，適用於無 GUI 的 Linux 伺服器環境（如 OpenClaw），實現與 Obsidian 桌面/行動端等價的同步能力。
   * [go-fast-note-sync](https://github.com/erichll/go-fast-note-sync) 一款基於 Go 和 FNS WebSocket 同步協定的 Go CLI 背景同步精靈程序，主要面向 Linux 無頭 (headless) 環境，同時也支援 macOS 和 Windows。

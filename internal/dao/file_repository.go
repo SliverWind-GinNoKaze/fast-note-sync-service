@@ -50,9 +50,7 @@ func init() {
 // file gets the file query object
 // file 获取文件查询对象
 func (r *fileRepository) file(uid int64) *query.Query {
-	return r.dao.QueryWithOnceInit(func(g *gorm.DB) {
-		model.AutoMigrate(g, "File")
-	}, r.GetKey(uid)+"#file", r.GetKey(uid))
+	return query.Use(r.dao.modelDB(r.GetKey(uid), "File"))
 }
 
 // toDomain converts database model to domain model
@@ -226,8 +224,7 @@ func (r *fileRepository) GetByPath(ctx context.Context, path string, vaultID, ui
 // GetByPathLike retrieves file by path suffix
 // GetByPathLike 根据路径后缀获取文件
 func (r *fileRepository) GetByPathLike(ctx context.Context, path string, vaultID, uid int64) (*domain.File, error) {
-	_ = r.file(uid)
-	db := r.dao.ResolveDB(r.GetKey(uid))
+	db := r.dao.modelDB(r.GetKey(uid), "File")
 	if db == nil {
 		return nil, gorm.ErrRecordNotFound
 	}
@@ -256,7 +253,9 @@ func (r *fileRepository) Rename(ctx context.Context, source, target *domain.File
 func (r *fileRepository) save(ctx context.Context, source, file *domain.File, uid int64, create bool) (*domain.File, error) {
 	var result *domain.File
 	err := r.dao.ExecuteWrite(ctx, uid, r, func(db *gorm.DB) error {
-		r.file(uid) // Ensure the schema is ready before starting a transaction.
+		if err := r.dao.ensureModel(db, r.GetKey(uid), "File"); err != nil {
+			return err
+		}
 		now := timex.Now()
 		m := r.toModel(file)
 		m.UpdatedAt = now
@@ -639,6 +638,11 @@ func (r *fileRepository) ListByMtime(ctx context.Context, timestamp, vaultID, ui
 // CountSizeSum retrieves total file count and size sum
 // CountSizeSum 获取文件数量和大小总和
 func (r *fileRepository) CountSizeSum(ctx context.Context, vaultID, uid int64) (*domain.CountSizeResult, error) {
+	// A delayed stats update may outlive the DAO that scheduled it.
+	// Check before resolving a user DB, which may otherwise reopen it.
+	if lifetime := r.dao.ctx; lifetime != nil && lifetime.Err() != nil {
+		return nil, lifetime.Err()
+	}
 	u := r.file(uid).File
 
 	result := &struct {

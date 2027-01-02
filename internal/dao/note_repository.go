@@ -50,12 +50,7 @@ func init() {
 
 // note 获取笔记查询对象
 func (r *noteRepository) note(uid int64) *query.Query {
-	return r.dao.QueryWithOnceInit(func(g *gorm.DB) {
-		model.AutoMigrate(g, "Note")
-		// Initialize universal full-text search table
-		// 初始化通用全文搜索表
-		_ = model.CreateNoteFTSTable(g)
-	}, r.GetKey(uid)+"#note_v3", r.GetKey(uid))
+	return query.Use(r.dao.modelDB(r.GetKey(uid), "Note"))
 }
 
 // ListByIDs retrieves note list by ID list
@@ -413,7 +408,9 @@ func (r *noteRepository) Rename(ctx context.Context, source, target *domain.Note
 func (r *noteRepository) save(ctx context.Context, source, note *domain.Note, uid int64, create bool) (*domain.Note, error) {
 	var result *domain.Note
 	err := r.dao.ExecuteWriteWithRetry(ctx, uid, r, func(db *gorm.DB) error {
-		r.note(uid) // Ensure the schema is ready before starting a transaction.
+		if err := r.dao.ensureModel(db, r.GetKey(uid), "Note"); err != nil {
+			return err
+		}
 		now := timex.Now()
 		m := r.toModel(note)
 		m.UpdatedAt = now
@@ -1023,6 +1020,11 @@ func (r *noteRepository) ListContentUnchangedMeta(ctx context.Context, uid int64
 
 // CountSizeSum 获取笔记数量和大小总和
 func (r *noteRepository) CountSizeSum(ctx context.Context, vaultID, uid int64) (*domain.CountSizeResult, error) {
+	// A delayed stats update may outlive the DAO that scheduled it.
+	// Check before resolving a user DB, which may otherwise reopen it.
+	if lifetime := r.dao.ctx; lifetime != nil && lifetime.Err() != nil {
+		return nil, lifetime.Err()
+	}
 	u := r.note(uid).Note
 
 	result := &struct {

@@ -48,15 +48,13 @@ func TestResourceCommit(t *testing.T) {
 		FolderService:  service.NewFolderService(folders, nil, nil, v, nil, nil, nil, nil),
 		FileService:    service.NewFileService(nil, files, nil, v, nil, nil, nil, nil, nil),
 	})
-	a.Config().Server.RequireResourceCommit = true
-	a.Config().Server.RequireNoteCommit = true
 	require.NoError(t, mainDB.AutoMigrate(&model.User{}))
 	require.NoError(t, mainDB.Create(&model.User{UID: 1}).Error)
 	vdb := d.ResolveDB("user_vault_1")
 	require.NoError(t, vdb.AutoMigrate(&model.Vault{}))
 	require.NoError(t, vdb.Create(&model.Vault{ID: 9, Vault: "v"}).Error)
 	t.Setenv("FNS_SYNC_JOURNAL_DIR", t.TempDir())
-	h := newTestWSHarness(t, 1, "p:ws c:* f:file_rw", "v", false, 2)
+	h := newTestWSHarness(t, 1, "p:ws c:* f:file_rw", "v", false, 3)
 	h.WSS.SetSyncOutbox(d)
 	c := h.ServerConn
 	send := func(action string, p dto.NoteModifyOrCreateRequest) capturedWSFrame {
@@ -120,13 +118,19 @@ func TestResourceCommit(t *testing.T) {
 	upload := func(b []byte) capturedWSFrame {
 		start := send(FileReceiveCommit, p)
 		require.Equal(t, FileUpload, start.Action)
-		id := requireJSONDataMap(t, start)["sessionId"].(string)
+		startData := requireJSONDataMap(t, start)
+		id := startData["sessionId"].(string)
+		require.Equal(t, p.ClientOpID, startData["clientOpId"])
 		other := p
 		other.ClientOpID = "competitor"
 		require.Equal(t, "UPLOAD_IN_PROGRESS", send(FileReceiveCommit, other).Res.Details)
 		retry := p
 		retry.Context = "reconnected"
-		require.Equal(t, id, requireJSONDataMap(t, send(FileReceiveCommit, retry))["sessionId"])
+		retryFrame := send(FileReceiveCommit, retry)
+		require.Equal(t, FileUpload, retryFrame.Action)
+		retryData := requireJSONDataMap(t, retryFrame)
+		require.Equal(t, id, retryData["sessionId"])
+		require.Equal(t, p.ClientOpID, retryData["clientOpId"])
 		wh := NewFileWSHandler(a)
 		wh.FileUploadChunkBinary(c, makeBinaryChunkPacket(id, 1, b[chunk:]))
 		wh.FileUploadChunkBinary(c, makeBinaryChunkPacket(id, 0, b[:chunk]))
@@ -221,8 +225,7 @@ func TestStrictWireContracts(t *testing.T) {
 func TestStrictUploadSessionRace(t *testing.T) {
 	t.Chdir(t.TempDir())
 	a := newTestAppWithServices(&app.Services{})
-	a.Config().Server.RequireResourceCommit = true
-	h := newTestWSHarness(t, 19, "p:ws c:* f:file_w", "v", false, 2)
+	h := newTestWSHarness(t, 19, "p:ws c:* f:file_w", "v", false, 3)
 	wh := NewFileWSHandler(a)
 	type result struct {
 		session *FileUploadBinaryChunkSession
@@ -253,14 +256,177 @@ func TestStrictUploadSessionRace(t *testing.T) {
 
 func TestStrictLegacyGate(t *testing.T) {
 	a := newTestAppWithServices(&app.Services{})
-	a.Config().Server.RequireResourceCommit = true
-	a.Config().Server.RequireNoteCommit = true
-	h := newTestWSHarness(t, 20, "p:ws c:* f:*", "v", false, 2)
-	raw := []byte("{\"vault\":\"v\",\"path\":\"doc\",\"clientOpId\":\"gate\"}")
-	for _, act := range []string{NoteReceiveDelete, NoteReceiveRename, SettingReceiveModify, SettingReceiveDelete, SettingReceiveClear, FileReceiveUploadCheck, FileReceiveDelete, FileReceiveRename, FolderReceiveModify, FolderReceiveDelete, FolderReceiveRename} {
-		require.False(t, allowLegacyAction(a, h.ServerConn, &pkgapp.WebSocketMessage{Type: act, Data: raw}))
-		frame := h.Capture.nextFrame(t, time.Second)
-		require.False(t, frame.Res.Status)
-		require.Equal(t, "COMMIT_REQUIRED", frame.Res.Details)
+	noteH := NewNoteWSHandler(a)
+	fileH := NewFileWSHandler(a)
+	settingH := NewSettingWSHandler(a)
+	folderH := NewFolderWSHandler(a)
+
+	type legacyCase struct {
+		action       string
+		wantAck      string
+		wantDetail   string
+		hasPath      bool
+		hasOpID      bool
+		pbPayload    func() []byte
+		invokeDirect func(c *pkgapp.WebsocketClient, msg *pkgapp.WebSocketMessage)
+	}
+	mustPB := func(m proto.Message) []byte {
+		b, err := proto.Marshal(m)
+		require.NoError(t, err)
+		return b
+	}
+	cases := []legacyCase{
+		{
+			action: NoteReceiveCheck, wantAck: NoteReceiveCheck, wantDetail: "COMMIT_REQUIRED",
+			pbPayload:    func() []byte { return mustPB(&v1.NoteUpdateCheckRequest{Vault: "v", Path: "doc", Mtime: 999}) },
+			invokeDirect: noteH.NoteModifyCheck,
+		},
+		{
+			action: SettingReceiveCheck, wantAck: SettingReceiveCheck, wantDetail: "COMMIT_REQUIRED",
+			pbPayload:    func() []byte { return mustPB(&v1.SettingUpdateCheckRequest{Vault: "v", Path: "doc", Mtime: 999}) },
+			invokeDirect: settingH.SettingModifyCheck,
+		},
+		{
+			action: NoteReceiveModify, wantAck: string(NoteModifyAck), wantDetail: "NOTE_COMMIT_REQUIRED",
+			hasPath: true, hasOpID: true,
+			pbPayload: func() []byte {
+				return mustPB(&v1.NoteModifyOrCreateRequest{Vault: "v", Path: "doc", Context: "ctx-l", ClientOpId: "gate"})
+			},
+			invokeDirect: noteH.NoteModify,
+		},
+		{
+			action: NoteReceiveDelete, wantAck: string(NoteDeleteAck), wantDetail: "COMMIT_REQUIRED",
+			hasPath: true, hasOpID: true,
+			pbPayload: func() []byte {
+				return mustPB(&v1.NoteDeleteRequest{Vault: "v", Path: "doc", Context: "ctx-l", ClientOpId: "gate"})
+			},
+			invokeDirect: noteH.NoteDelete,
+		},
+		{
+			action: NoteReceiveRename, wantAck: string(NoteRenameAck), wantDetail: "COMMIT_REQUIRED",
+			hasPath: true, hasOpID: true,
+			pbPayload: func() []byte {
+				return mustPB(&v1.NoteRenameRequest{Vault: "v", Path: "doc", OldPath: "old", Context: "ctx-l", ClientOpId: "gate"})
+			},
+			invokeDirect: noteH.NoteRename,
+		},
+		{
+			action: FileReceiveUploadCheck, wantAck: string(FileUploadAck), wantDetail: "FILE_COMMIT_REQUIRED",
+			hasPath: true, hasOpID: true,
+			pbPayload: func() []byte {
+				return mustPB(&v1.FileUploadCheckRequest{Vault: "v", Path: "doc", Context: "ctx-l", ClientOpId: "gate"})
+			},
+			invokeDirect: fileH.FileUploadCheck,
+		},
+		{
+			action: FileReceiveDelete, wantAck: string(FileDeleteAck), wantDetail: "COMMIT_REQUIRED",
+			hasPath: true, hasOpID: true,
+			pbPayload: func() []byte {
+				return mustPB(&v1.FileDeleteRequest{Vault: "v", Path: "doc", Context: "ctx-l", ClientOpId: "gate"})
+			},
+			invokeDirect: fileH.FileDelete,
+		},
+		{
+			action: FileReceiveRename, wantAck: string(FileRenameAck), wantDetail: "COMMIT_REQUIRED",
+			hasPath: true, hasOpID: true,
+			pbPayload: func() []byte {
+				return mustPB(&v1.FileRenameRequest{Vault: "v", Path: "doc", OldPath: "old", Context: "ctx-l", ClientOpId: "gate"})
+			},
+			invokeDirect: fileH.FileRename,
+		},
+		{
+			action: SettingReceiveModify, wantAck: string(SettingModifyAck), wantDetail: "COMMIT_REQUIRED",
+			hasPath: true, hasOpID: true,
+			pbPayload: func() []byte {
+				return mustPB(&v1.SettingModifyOrCreateRequest{Vault: "v", Path: "doc", Context: "ctx-l", ClientOpId: "gate"})
+			},
+			invokeDirect: settingH.SettingModify,
+		},
+		{
+			action: SettingReceiveDelete, wantAck: string(SettingDeleteAck), wantDetail: "COMMIT_REQUIRED",
+			hasPath: true, hasOpID: true,
+			pbPayload: func() []byte {
+				return mustPB(&v1.SettingDeleteRequest{Vault: "v", Path: "doc", Context: "ctx-l", ClientOpId: "gate"})
+			},
+			invokeDirect: settingH.SettingDelete,
+		},
+		{
+			action: SettingReceiveClear, wantAck: SettingReceiveClear, wantDetail: "COMMIT_REQUIRED",
+			hasPath: false, hasOpID: false,
+			pbPayload:    func() []byte { return mustPB(&v1.SettingClearRequest{Vault: "v"}) },
+			invokeDirect: settingH.SettingClear,
+		},
+		{
+			action: FolderReceiveModify, wantAck: string(FolderModifyAck), wantDetail: "COMMIT_REQUIRED",
+			hasPath: true, hasOpID: true,
+			pbPayload: func() []byte {
+				return mustPB(&v1.FolderCreateRequest{Vault: "v", Path: "doc", Context: "ctx-l", ClientOpId: "gate"})
+			},
+			invokeDirect: folderH.FolderModify,
+		},
+		{
+			action: FolderReceiveDelete, wantAck: string(FolderDeleteAck), wantDetail: "COMMIT_REQUIRED",
+			hasPath: true, hasOpID: true,
+			pbPayload: func() []byte {
+				return mustPB(&v1.FolderDeleteRequest{Vault: "v", Path: "doc", Context: "ctx-l", ClientOpId: "gate"})
+			},
+			invokeDirect: folderH.FolderDelete,
+		},
+		{
+			action: FolderReceiveRename, wantAck: string(FolderRenameAck), wantDetail: "COMMIT_REQUIRED",
+			hasPath: true, hasOpID: true,
+			pbPayload: func() []byte {
+				return mustPB(&v1.FolderRenameRequest{Vault: "v", Path: "doc", OldPath: "old", Context: "ctx-l", ClientOpId: "gate"})
+			},
+			invokeDirect: folderH.FolderRename,
+		},
+	}
+
+	interceptor := NewMessageInterceptor(a)
+	for _, pb := range []bool{false, true} {
+		mode := "json"
+		if pb {
+			mode = "protobuf"
+		}
+		t.Run(mode, func(t *testing.T) {
+			h := newTestWSHarness(t, 20, "p:ws c:* f:*", "v", pb, 3)
+			jsonRaw := []byte(`{"vault":"v","path":"doc","context":"ctx-l","clientOpId":"gate"}`)
+			assertRejected := func(tc legacyCase, frame capturedWSFrame, wantDetail string) {
+				require.Equal(t, tc.wantAck, frame.Action, tc.action)
+				if pb {
+					require.NotNil(t, frame.PBResp)
+					require.False(t, frame.PBResp.Status)
+					require.Equal(t, wantDetail, frame.PBResp.Details)
+					require.Equal(t, "v", frame.PBResp.Vault)
+					if tc.hasPath {
+						require.Equal(t, "ctx-l", frame.PBResp.Context)
+					}
+				} else {
+					require.NotNil(t, frame.Res)
+					require.False(t, frame.Res.Status)
+					require.Equal(t, wantDetail, frame.Res.Details)
+					require.Equal(t, "v", frame.Res.Vault)
+					require.Equal(t, "ctx-l", frame.Res.Context)
+					m := requireJSONDataMap(t, frame)
+					require.Equal(t, "doc", m["path"])
+					require.Equal(t, "gate", m["clientOpId"])
+				}
+			}
+			for _, tc := range cases {
+				payload := jsonRaw
+				if pb {
+					payload = tc.pbPayload()
+				}
+				msg := &pkgapp.WebSocketMessage{Type: tc.action, Data: payload}
+
+				// 1. Full interceptor rejects with COMMIT_REQUIRED on exact ACK action.
+				require.False(t, interceptor(h.ServerConn, msg), tc.action)
+				assertRejected(tc, h.Capture.nextFrame(t, time.Second), "COMMIT_REQUIRED")
+
+				// 2. Direct legacy handler stub also deterministically rejects with expected detail.
+				tc.invokeDirect(h.ServerConn, msg)
+				assertRejected(tc, h.Capture.nextFrame(t, time.Second), tc.wantDetail)
+			}
+		})
 	}
 }

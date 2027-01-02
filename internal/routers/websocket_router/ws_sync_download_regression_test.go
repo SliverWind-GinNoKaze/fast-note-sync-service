@@ -36,7 +36,7 @@ func TestDownloadSync_FirstPullRetransmit_NoDeadlock(t *testing.T) {
 			ctx := fmt.Sprintf("ctx-retransmit-w%d", window)
 			entry := newTestDownloadEntry(ctx, 5, window)
 			syncDownloadStore(77, ctx, "note", entry)
-			t.Cleanup(func() { syncDownloadDelete(77, ctx, "note") })
+			t.Cleanup(func() { syncDownloadCacheMap.Delete(syncCacheKey{77, ctx, "note", nil}) })
 
 			// First pull (-1)
 			handlePageAck(nil, entry, -1, "note", zap.NewNop(), "trace-1")
@@ -53,17 +53,17 @@ func TestDownloadSync_FirstPullRetransmit_NoDeadlock(t *testing.T) {
 }
 
 // TestDownloadSync_StoreBeforeEnd_And_MissingEntrySyncEnd verifies #498 + PR #492:
-// 1. doNoteSync stores the download cache entry BEFORE sending NoteSyncEnd (zero TOCTOU window).
-// 2. When a late duplicate ACK arrives on a completed tombstone entry, the server replies idempotently
-//    with IsLast: true, TotalCount: 0 (sendTerminalSyncPage).
-// 3. When a *SyncPageAck arrives for a truly missing entry (!ok — e.g. server restart or 24h eviction),
-//    the server replies with an all-zero *SyncEnd{LastTime: 0} carrying vault & context (both JSON and
-//    Protobuf) so clients reset pagination without falsely advancing lastSyncTime or skipping pages.
+//  1. doNoteSync stores the download cache entry BEFORE sending NoteSyncEnd (zero TOCTOU window).
+//  2. When a late duplicate ACK arrives on a completed tombstone entry, the server replies idempotently
+//     with IsLast: true, TotalCount: 0 (sendTerminalSyncPage).
+//  3. When a *SyncPageAck arrives for a truly missing entry (!ok — e.g. server restart or 24h eviction),
+//     the server replies with an all-zero *SyncEnd{LastTime: 0} carrying vault & context (both JSON and
+//     Protobuf) so clients reset pagination without falsely advancing lastSyncTime or skipping pages.
 func TestDownloadSync_StoreBeforeEnd_And_MissingEntryTerminalPage(t *testing.T) {
 	mockNoteSvc := new(mocks.MockNoteService)
 	mockVaultSvc := new(mocks.MockVaultService)
 	mockNoteSvc.On("WithClient", mock.Anything, mock.Anything, mock.Anything).Return(mockNoteSvc)
-	mockVaultSvc.On("GetOrCreate", mock.Anything, int64(201), "v1").Return(&domain.Vault{ID: 1}, nil)
+	mockVaultSvc.On("GetByName", mock.Anything, int64(201), "v1").Return(&domain.Vault{ID: 1}, nil)
 
 	mockNoteSvc.On("ListByLastTime", mock.Anything, int64(201), mock.Anything).Return([]*dto.NoteDTO{
 		{
@@ -94,20 +94,31 @@ func TestDownloadSync_StoreBeforeEnd_And_MissingEntryTerminalPage(t *testing.T) 
 	c := h.ServerConn
 
 	syncCtx := "ctx-store-before-end"
-	t.Cleanup(func() { syncDownloadDelete(201, syncCtx, "note") })
+	t.Cleanup(func() { syncDownloadCacheMap.Delete(syncCacheKey{201, syncCtx, "note", connDoneChan(c)}) })
 
 	// Run doNoteSync; the very instant NoteSyncEnd arrives on the client socket, the cache entry MUST already exist!
 	noteHandler.doNoteSync(c, &dto.NoteSyncRequest{
-		Context: syncCtx,
-		Vault:   "v1",
+		Context:   syncCtx,
+		Vault:     "v1",
+		Direction: syncPull,
 	})
 
 	endFrame := h.Capture.nextFrame(t, 2*time.Second)
 	require.Equal(t, string(NoteSyncEnd), endFrame.Action)
 
-	entry, ok := syncDownloadGet(201, syncCtx, "note")
+	entry, ok := syncDownloadGet(syncCacheKey{201, syncCtx, "note", connDoneChan(c)})
 	require.True(t, ok, "download cache entry MUST be stored before NoteSyncEnd is sent")
 	require.NotNil(t, entry.ConnDone, "entry MUST bind connection ConnDone channel")
+
+	// The same user and context can never consume a different vault's page.
+	other, err := json.Marshal(dto.SyncPageAckRequest{Context: syncCtx, Vault: "v2", PageIndex: -1})
+	require.NoError(t, err)
+	noteHandler.NoteSyncPageAck(c, &pkgapp.WebSocketMessage{Type: NoteSyncPageAck, Data: other})
+	reset := h.Capture.nextFrame(t, 2*time.Second)
+	require.Equal(t, NoteSyncEnd, reset.Action)
+	require.Equal(t, "v2", reset.Res.Vault)
+	require.Equal(t, float64(0), reset.Res.Data.(map[string]any)["lastTime"])
+	require.False(t, entry.isCompleted())
 
 	// Pull page 0 (which is also isLast)
 	ackPayload, _ := json.Marshal(dto.SyncPageAckRequest{Context: syncCtx, Vault: "v1", PageIndex: -1})
@@ -252,15 +263,15 @@ func TestDownloadSync_ConnLifecycle_TTL_UIDIsolation_RaceFree(t *testing.T) {
 	e1 := newTestDownloadEntry(ctx, 5, 2)
 	e1.ConnDone = connDone
 	syncDownloadStore(1001, ctx, "note", e1)
-	t.Cleanup(func() { syncDownloadDelete(1001, ctx, "note") })
+	t.Cleanup(func() { syncDownloadCacheMap.Delete(syncCacheKey{1001, ctx, "note", connDone}) })
 
 	e2 := newTestDownloadEntry(ctx, 3, 2)
 	syncDownloadStore(1002, ctx, "note", e2)
-	t.Cleanup(func() { syncDownloadDelete(1002, ctx, "note") })
+	t.Cleanup(func() { syncDownloadCacheMap.Delete(syncCacheKey{1002, ctx, "note", nil}) })
 
 	// UID isolation: UID 1001 and UID 1002 with identical context are completely separate entries
-	got1, ok1 := syncDownloadGet(1001, ctx, "note")
-	got2, ok2 := syncDownloadGet(1002, ctx, "note")
+	got1, ok1 := syncDownloadGet(syncCacheKey{1001, ctx, "note", connDone})
+	got2, ok2 := syncDownloadGet(syncCacheKey{1002, ctx, "note", nil})
 	require.True(t, ok1 && ok2)
 	require.NotSame(t, got1, got2)
 
@@ -269,14 +280,14 @@ func TestDownloadSync_ConnLifecycle_TTL_UIDIsolation_RaceFree(t *testing.T) {
 	cleanupExpiredDownloadEntries(future)
 
 	// e1 has live ConnDone -> MUST survive even after 30 minutes and 23 hours!
-	_, alive1 := syncDownloadGet(1001, ctx, "note")
+	_, alive1 := syncDownloadGet(syncCacheKey{1001, ctx, "note", connDone})
 	require.True(t, alive1, "active entry with live ConnDone MUST NOT be evicted by 10m TTL")
 	cleanupExpiredDownloadEntries(time.Now().Add(23 * time.Hour))
-	_, alive1At23h := syncDownloadGet(1001, ctx, "note")
+	_, alive1At23h := syncDownloadGet(syncCacheKey{1001, ctx, "note", connDone})
 	require.True(t, alive1At23h, "active entry with live ConnDone MUST survive up to 24h max idle")
 
 	// e2 has nil ConnDone -> evicted after 10m TTL
-	_, alive2 := syncDownloadGet(1002, ctx, "note")
+	_, alive2 := syncDownloadGet(syncCacheKey{1002, ctx, "note", nil})
 	require.False(t, alive2, "unbound entry past 10m TTL should be evicted")
 
 	// Hard cap: even with live ConnDone, an entry idle past 24h MUST be evicted (PR #490)
@@ -285,29 +296,29 @@ func TestDownloadSync_ConnLifecycle_TTL_UIDIsolation_RaceFree(t *testing.T) {
 	defer close(idleCapDone)
 	eIdleCap.ConnDone = idleCapDone
 	syncDownloadStore(1005, "ctx-24h-cap", "note", eIdleCap)
-	t.Cleanup(func() { syncDownloadDelete(1005, "ctx-24h-cap", "note") })
+	t.Cleanup(func() { syncDownloadCacheMap.Delete(syncCacheKey{1005, "ctx-24h-cap", "note", idleCapDone}) })
 	cleanupExpiredDownloadEntries(time.Now().Add(25 * time.Hour))
-	_, aliveAfter24h := syncDownloadGet(1005, "ctx-24h-cap", "note")
+	_, aliveAfter24h := syncDownloadGet(syncCacheKey{1005, "ctx-24h-cap", "note", idleCapDone})
 	require.False(t, aliveAfter24h, "live-connection entry idle beyond 24h hard cap MUST be evicted")
 
 	// Close ConnDone -> e1 is now reclaimed on next cleanup sweep
 	close(connDone)
 	cleanupExpiredDownloadEntries(time.Now())
-	_, alive1AfterClose := syncDownloadGet(1001, ctx, "note")
+	_, alive1AfterClose := syncDownloadGet(syncCacheKey{1001, ctx, "note", connDone})
 	require.False(t, alive1AfterClose, "entry with closed ConnDone MUST be cleaned up")
 
 	// Completed tombstone retention (60s)
 	eTomb := newTestDownloadEntry("ctx-tomb", 1, 0)
 	eTomb.completedAt = time.Now()
 	syncDownloadStore(1003, "ctx-tomb", "note", eTomb)
-	t.Cleanup(func() { syncDownloadDelete(1003, "ctx-tomb", "note") })
+	t.Cleanup(func() { syncDownloadCacheMap.Delete(syncCacheKey{1003, "ctx-tomb", "note", nil}) })
 
 	cleanupExpiredDownloadEntries(time.Now().Add(30 * time.Second))
-	_, stillThere := syncDownloadGet(1003, "ctx-tomb", "note")
+	_, stillThere := syncDownloadGet(syncCacheKey{1003, "ctx-tomb", "note", nil})
 	require.True(t, stillThere, "tombstone must be retained within 60s")
 
 	cleanupExpiredDownloadEntries(time.Now().Add(90 * time.Second))
-	_, gone := syncDownloadGet(1003, "ctx-tomb", "note")
+	_, gone := syncDownloadGet(syncCacheKey{1003, "ctx-tomb", "note", nil})
 	require.False(t, gone, "tombstone must be evicted after 60s")
 
 	// Race stress: concurrent handlePageAck + cleanupExpiredDownloadEntries
@@ -326,7 +337,7 @@ func TestDownloadSync_ConnLifecycle_TTL_UIDIsolation_RaceFree(t *testing.T) {
 	raceDone := make(chan struct{})
 	eRace.ConnDone = raceDone
 	syncDownloadStore(1004, "ctx-race", "note", eRace)
-	t.Cleanup(func() { syncDownloadDelete(1004, "ctx-race", "note") })
+	t.Cleanup(func() { syncDownloadCacheMap.Delete(syncCacheKey{1004, "ctx-race", "note", raceDone}) })
 
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -436,8 +447,8 @@ func TestSendSyncPage_FillContentFailure_NeverSendsEmptyContent(t *testing.T) {
 func TestSyncBatch_AtomicCollect_And_UIDIsolation_RaceFree(t *testing.T) {
 	ctx := "ctx-batch-race"
 	t.Cleanup(func() {
-		syncBatchDelete(501, ctx, "note")
-		syncBatchDelete(502, ctx, "note")
+		syncBatchCacheMap.Delete(syncCacheKey{501, ctx, "note", nil})
+		syncBatchCacheMap.Delete(syncCacheKey{502, ctx, "note", nil})
 	})
 
 	// UID isolation
@@ -449,10 +460,10 @@ func TestSyncBatch_AtomicCollect_And_UIDIsolation_RaceFree(t *testing.T) {
 	// Concurrent finalization stress with duplicate retransmits
 	const totalBatches = 5
 	eRace, _ := syncBatchGetOrCreate(503, "ctx-atomic", "note", totalBatches)
-	t.Cleanup(func() { syncBatchDelete(503, "ctx-atomic", "note") })
+	t.Cleanup(func() { syncBatchCacheMap.Delete(syncCacheKey{503, "ctx-atomic", "note", nil}) })
 
 	var readyCount atomic.Int32
-	var collectedItems []interface{}
+	var collectedItems []string
 	var collectMu sync.Mutex
 
 	var wg sync.WaitGroup
@@ -463,11 +474,11 @@ func TestSyncBatch_AtomicCollect_And_UIDIsolation_RaceFree(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				ready, items, _, _ := eRace.collectBatch(503, "ctx-atomic", "note", batchIdx, []interface{}{fmt.Sprintf("item-%d", batchIdx)}, nil, nil)
-				if ready {
+				batch := collectBatch(eRace, batchIdx, []string{fmt.Sprintf("item-%d", batchIdx)}, []string(nil), nil)
+				if batch != nil {
 					readyCount.Add(1)
 					collectMu.Lock()
-					collectedItems = items
+					collectedItems = batch.items
 					collectMu.Unlock()
 				}
 			}()

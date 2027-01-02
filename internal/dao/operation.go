@@ -48,23 +48,14 @@ func (d *Dao) ensureReceiptSchema(key string, db *gorm.DB) error {
 		scope = cfg.Type + ":" + key
 	}
 	cacheKey := scope + "#operation_receipt_v2"
-	type migration struct {
-		once sync.Once
-		err  error
-	}
-	entry, _ := d.onceKeys.LoadOrStore(cacheKey, &migration{})
-	m := entry.(*migration)
-	m.once.Do(func() {
-		if cfg.AutoMigrate == nil || *cfg.AutoMigrate {
-			m.err = d.withRetryCtx(context.Background(), func() error {
-				return db.AutoMigrate(&model.OperationReceipt{}, &model.SyncOutbox{})
-			})
+	return d.initSchema(cacheKey, func() error {
+		if cfg.AutoMigrate != nil && !*cfg.AutoMigrate {
+			return nil
 		}
+		return d.withRetryCtx(context.Background(), func() error {
+			return db.AutoMigrate(&model.OperationReceipt{}, &model.SyncOutbox{})
+		})
 	})
-	if m.err != nil {
-		d.onceKeys.CompareAndDelete(cacheKey, m)
-	}
-	return m.err
 }
 
 func (d *Dao) commitOperation(db *gorm.DB, key string, receipt *model.OperationReceipt, write func(*gorm.DB, *resourceWrite) error) (bool, error) {

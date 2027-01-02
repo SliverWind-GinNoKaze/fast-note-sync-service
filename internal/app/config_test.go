@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/haierkeys/fast-note-sync-service/internal/config"
 	"github.com/haierkeys/fast-note-sync-service/pkg/fileurl"
 	"github.com/stretchr/testify/require"
 )
@@ -269,4 +270,49 @@ func TestLoadConfigPasswordLoginDefaultsAndExplicitFalse(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, cfg.User.PasswordLoginEnabled())
 	})
+}
+
+func TestExperimentalProtocolPolicy(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	for _, test := range []struct {
+		config        string
+		floor         int
+		minClient     string
+		expectInvalid bool
+	}{
+		{"server: {}", 3, config.DefaultMinClientVersion, false},
+		{"server: {min-protocol-version: 5}", 5, config.DefaultMinClientVersion, false},
+		{"server: {min-client-version: \"3.3.333\"}", 3, config.DefaultMinClientVersion, false},
+		{"server: {min-client-version: \"4.1.0\"}", 3, "4.1.0", false},
+		{"server: {min-client-version: \"v4.2.3\"}", 3, "4.2.3", false},
+		{"server: {min-client-version: \"not-a-semver\"}", 3, config.DefaultMinClientVersion, false},
+		{"server: {enable-commit-protocol: false}", 0, "", true},
+	} {
+		require.NoError(t, os.WriteFile(path, []byte(test.config), 0600))
+		cfg, _, err := LoadConfig(path)
+		if test.expectInvalid {
+			require.ErrorContains(t, err, "enable-commit-protocol")
+			continue
+		}
+		require.NoError(t, err)
+		require.Equal(t, test.floor, cfg.Server.ProtocolFloor())
+		require.Equal(t, test.minClient, cfg.Server.EffectiveMinClientVersion())
+		require.True(t, cfg.Server.NoteCommitEnabled())
+		require.True(t, cfg.Server.ResourceCommitEnabled())
+		require.True(t, cfg.Server.CommitProtocolEnabled())
+		require.True(t, cfg.Server.NoteCommitRequired())
+		require.True(t, cfg.Server.ResourceCommitRequired())
+		require.False(t, cfg.Server.RequireNoteCommit)
+		require.False(t, cfg.Server.RequireResourceCommit)
+	}
+
+	// Direct App construction without LoadConfig must also enforce strict pv3 commit-only policy and built-in client floor.
+	directApp := NewTestApp(&Services{})
+	policy := directApp.SyncProtocolPolicy()
+	require.True(t, policy.NoteCommitEnabled)
+	require.True(t, policy.ResourceCommitEnabled)
+	require.True(t, policy.RequireNoteCommit)
+	require.True(t, policy.RequireResourceCommit)
+	require.Equal(t, 3, policy.MinProtocolVersion)
+	require.Equal(t, config.DefaultMinClientVersion, policy.MinClientVersion)
 }

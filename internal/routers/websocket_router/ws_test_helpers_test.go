@@ -3,6 +3,7 @@ package websocket_router
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -170,14 +171,14 @@ func newTestWSHarness(t *testing.T, uid int64, scope, vaults string, useProtobuf
 	r.GET("/ws", wss.Run())
 	srv := httptest.NewServer(r)
 
-	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws?client=obsidianPlugin&clientName=TestMac&clientVersion=2.4.1"
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws?client=obsidianPlugin&clientName=TestMac&clientVersion=4.0.0"
 	if useProtobuf {
 		wsURL += "&protocol=protobuf"
 		if protoVersion >= 2 {
-			wsURL += "&pv=2&pb=1"
+			wsURL += fmt.Sprintf("&pv=%d&pb=1", protoVersion)
 		}
 	} else if protoVersion >= 2 {
-		wsURL += "&pv=2&pb=0"
+		wsURL += fmt.Sprintf("&pv=%d&pb=0", protoVersion)
 	}
 
 	capH := newCaptureClientHandler()
@@ -211,7 +212,7 @@ func newTestWSHarness(t *testing.T, uid int64, scope, vaults string, useProtobuf
 
 	// If protobuf v1 (pv < 2), upgrade via ClientInfo
 	if useProtobuf && protoVersion < 2 {
-		ciJSON := `{"name":"TestMac","version":"2.4.1","type":"obsidianPlugin","protobuf":true}`
+		ciJSON := `{"name":"TestMac","version":"4.0.0","type":"obsidianPlugin","protobuf":true}`
 		if err := conn.WriteMessage(gws.OpcodeText, []byte("ClientInfo|"+ciJSON)); err != nil {
 			t.Fatalf("write ClientInfo failed: %v", err)
 		}

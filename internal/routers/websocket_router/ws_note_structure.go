@@ -19,10 +19,6 @@ func (h *NoteWSHandler) NoteStructureCommit(c *pkgapp.WebsocketClient, msg *pkga
 		fail(code.ErrorInvalidParams)
 		return
 	}
-	if cfg := h.App.Config(); cfg == nil || !cfg.Server.NoteCommitEnabled() {
-		fail(code.ErrorInvalidParams.WithDetails("NOTE_COMMIT_DISABLED"))
-		return
-	}
 	svc, ok := h.App.GetNoteService(c.ClientType(), c.ClientName(), c.ClientVersion()).(service.NoteStructureService)
 	if !ok {
 		fail(code.ErrorDBQuery)

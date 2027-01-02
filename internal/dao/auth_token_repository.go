@@ -4,8 +4,6 @@ import (
 	"context"
 	"time"
 
-	"gorm.io/gorm"
-
 	"github.com/haierkeys/fast-note-sync-service/internal/domain"
 	"github.com/haierkeys/fast-note-sync-service/internal/model"
 	"github.com/haierkeys/fast-note-sync-service/internal/query"
@@ -42,9 +40,7 @@ func (r *authTokenRepository) GetKey(uid int64) string {
 // authToken gets the auth token query object
 // authToken 获取认证令牌查询对象
 func (r *authTokenRepository) authToken() *query.Query {
-	return r.dao.QueryWithOnceInit(func(g *gorm.DB) {
-		model.AutoMigrate(g, "AuthToken")
-	}, "user#auth_token")
+	return query.Use(r.dao.modelDB("", "AuthToken"))
 }
 
 // toDomain converts database model to domain model
@@ -214,9 +210,7 @@ func NewAuthTokenLogRepository(dao *Dao) domain.AuthTokenLogRepository {
 // authTokenLog gets the auth token log query object
 // authTokenLog 获取认证令牌日志查询对象
 func (r *authTokenLogRepository) authTokenLog() *query.Query {
-	return r.dao.QueryWithOnceInit(func(g *gorm.DB) {
-		model.AutoMigrate(g, "AuthTokenLog")
-	}, "user#auth_token_log")
+	return query.Use(r.dao.modelDB("", "AuthTokenLog"))
 }
 
 func (r *authTokenLogRepository) Create(ctx context.Context, log *domain.AuthTokenLog) error {

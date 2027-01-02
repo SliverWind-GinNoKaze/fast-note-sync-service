@@ -21,7 +21,7 @@ import (
 // primitives added/touched in S3 (syncBatchGetOrCreate, markBatchReceived) under two different
 // batch arrival orders — strictly sequential (models stop-and-wait / W_up=0) and shuffled
 // (models W_up=8 window pipelining, where network reordering lets later batches arrive before
-// earlier ones). doNoteSync/doFileSync/etc. only ever consume the final collected entry.Items,
+// earlier ones). doNoteSync/doFileSync/etc. only ever consume the final collected batch.items,
 // so if the collected item SET is identical regardless of arrival order, the doSync input is
 // guaranteed identical between the two upload modes — this is what the design's "doSync 输入
 // 集合...逐元素相等" acceptance line is actually gated on.
@@ -43,30 +43,20 @@ func TestUploadBatchCollection_ItemSetEquivalent_OrderIndependent(t *testing.T) 
 
 	collect := func(name string, order []int) map[string]struct{} {
 		ctx := "ctx-upload-" + t.Name() + "-" + name
-		t.Cleanup(func() { syncBatchDelete(1, ctx, "note") })
+		t.Cleanup(func() { syncBatchCacheMap.Delete(syncCacheKey{1, ctx, "note", nil}) })
 
 		batches := buildBatches()
-		var entry *syncBatchEntry
+		var batch *syncBatch[string, string]
 		for _, idx := range order {
 			e, _ := syncBatchGetOrCreate(1, ctx, "note", totalBatches)
-			entry = e
-			e.mu.Lock()
-			if !e.markBatchReceived(idx) {
-				for _, it := range batches[idx] {
-					e.Items = append(e.Items, it)
-				}
-				e.ReceivedCount++
-			}
-			e.mu.Unlock()
+			batch = collectBatch(e, idx, batches[idx], []string(nil), nil)
 		}
-
-		if entry.ReceivedCount != totalBatches {
-			t.Fatalf("[%s] ReceivedCount = %d, want %d", name, entry.ReceivedCount, totalBatches)
+		if batch == nil {
+			t.Fatal("missing final batch")
 		}
-
-		got := make(map[string]struct{}, len(entry.Items))
-		for _, it := range entry.Items {
-			got[it.(string)] = struct{}{}
+		got := make(map[string]struct{}, len(batch.items))
+		for _, it := range batch.items {
+			got[it] = struct{}{}
 		}
 		return got
 	}
@@ -114,7 +104,7 @@ func simulateDownloadDelivery(t *testing.T, numPages, window int, seed int64) []
 	ctx := fmt.Sprintf("ctx-download-%s-w%d-seed%d", t.Name(), window, seed)
 	entry := newTestDownloadEntry(ctx, numPages, window)
 	syncDownloadStore(1, ctx, "note", entry)
-	t.Cleanup(func() { syncDownloadDelete(1, ctx, "note") })
+	t.Cleanup(func() { syncDownloadCacheMap.Delete(syncCacheKey{1, ctx, "note", nil}) })
 	log := zap.NewNop()
 
 	handlePageAck(nil, entry, -1, "note", log, "t") // first pull
@@ -123,7 +113,7 @@ func simulateDownloadDelivery(t *testing.T, numPages, window int, seed int64) []
 	rng := rand.New(rand.NewSource(seed))
 
 	for i := 0; i < numPages*4; i++ { // generous iteration cap, real loop converges in <=numPages
-		e, ok := syncDownloadGet(1, ctx, "note")
+		e, ok := syncDownloadGet(syncCacheKey{1, ctx, "note", nil})
 		if !ok || e.isCompleted() {
 			return sentLog // isLast delivered, entry completed: round finished
 		}
