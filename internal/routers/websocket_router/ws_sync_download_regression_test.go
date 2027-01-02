@@ -63,7 +63,7 @@ func TestDownloadSync_StoreBeforeEnd_And_MissingEntryTerminalPage(t *testing.T) 
 	mockNoteSvc := new(mocks.MockNoteService)
 	mockVaultSvc := new(mocks.MockVaultService)
 	mockNoteSvc.On("WithClient", mock.Anything, mock.Anything, mock.Anything).Return(mockNoteSvc)
-	mockVaultSvc.On("GetOrCreate", mock.Anything, int64(201), "v1").Return(&domain.Vault{ID: 1}, nil)
+	mockVaultSvc.On("GetByName", mock.Anything, int64(201), "v1").Return(&domain.Vault{ID: 1}, nil)
 
 	mockNoteSvc.On("ListByLastTime", mock.Anything, int64(201), mock.Anything).Return([]*dto.NoteDTO{
 		{
@@ -98,8 +98,9 @@ func TestDownloadSync_StoreBeforeEnd_And_MissingEntryTerminalPage(t *testing.T) 
 
 	// Run doNoteSync; the very instant NoteSyncEnd arrives on the client socket, the cache entry MUST already exist!
 	noteHandler.doNoteSync(c, &dto.NoteSyncRequest{
-		Context: syncCtx,
-		Vault:   "v1",
+		Context:   syncCtx,
+		Vault:     "v1",
+		Direction: syncPull,
 	})
 
 	endFrame := h.Capture.nextFrame(t, 2*time.Second)

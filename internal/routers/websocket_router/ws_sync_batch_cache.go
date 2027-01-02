@@ -52,14 +52,6 @@ func beginSyncBatch(c *pkgapp.WebsocketClient, msgCtx, kind string, scope syncBa
 	}
 	switch scope.direction {
 	case "", syncPull:
-	case syncPush:
-		permission := "note_w"
-		if kind == "file" {
-			permission = "file_w"
-		}
-		if !pkgapp.VerifyPermissions(c.GetScope(), "ws", c.ClientType(), permission) {
-			return reject(code.ErrorAuthTokenScopeRestricted)
-		}
 	default:
 		return reject(code.ErrorInvalidParams.WithDetails("Invalid sync direction"))
 	}

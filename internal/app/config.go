@@ -90,7 +90,6 @@ func LoadConfig(f string) (*AppConfig, string, error) {
 	if c.Server.EnableCommitProtocol != nil && !*c.Server.EnableCommitProtocol {
 		return nil, realpath, errors.New("experimental sync requires server.enable-commit-protocol, use the previous build for legacy sync")
 	}
-	c.Server.CommitOnly = true
 	if c.Server.EnableCommitProtocol == nil {
 		c.Server.EnableCommitProtocol = util.Ptr(true)
 	}

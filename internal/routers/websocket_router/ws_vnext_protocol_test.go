@@ -35,7 +35,8 @@ import (
 func fixtureVault(uid int64) *mocks.MockVaultService {
 	v := new(mocks.MockVaultService)
 	v.On("MustGetID", mock.Anything, uid, "v").Return(int64(9), nil)
-	v.On("GetOrCreate", mock.Anything, uid, "v").Return(&domain.Vault{ID: 9, Name: "v"}, nil)
+	v.On("GetByName", mock.Anything, uid, "v").Return(&domain.Vault{ID: 9, Name: "v"}, nil).Maybe()
+	v.On("GetOrCreate", mock.Anything, uid, "v").Return(&domain.Vault{ID: 9, Name: "v"}, nil).Maybe()
 	for _, op := range []string{"UpdateNoteStats", "UpdateFileStats"} {
 		v.On(op, mock.Anything, mock.Anything, mock.Anything, int64(9), uid).Return(nil).Maybe()
 	}
@@ -72,9 +73,8 @@ func setupVNextWSFixture(t *testing.T, uid int64, useProtobuf bool, scope, vault
 		FileService:    service.NewFileService(nil, files, nil, v, nil, nil, nil, nil, nil),
 	})
 	a.Infra.Dao = d
-	a.Config().Server.EnableCommitProtocol = util.Ptr(true)
 	t.Setenv("FNS_SYNC_JOURNAL_DIR", t.TempDir())
-	h := newTestWSHarness(t, uid, scope, vaults, useProtobuf, 2)
+	h := newTestWSHarness(t, uid, scope, vaults, useProtobuf, 3)
 	h.WSS.SetSyncOutbox(d)
 	return a, d, h
 }
@@ -135,7 +135,7 @@ func TestVNext_HybridCoexistence_ConflictSnapshot_TombstoneRecreate(t *testing.T
 				return raw
 			}
 
-			// 1. Hybrid mode: NoteCommit succeeds while RequireNoteCommit == false
+			// 1. Strict commit mode: NoteCommit succeeds
 			req := dto.NoteModifyOrCreateRequest{
 				Vault: "v", Path: "hello.md", PathHash: util.EncodeHash32("hello.md"),
 				BaseHash: "absent", Content: "v1-body", ContentHash: util.EncodeHash32("v1-body"),
@@ -171,7 +171,7 @@ func TestVNext_HybridCoexistence_ConflictSnapshot_TombstoneRecreate(t *testing.T
 				require.Equal(t, rev1, requireJSONDataMap(t, fReplay)["revision"])
 			}
 
-			// 3. Hybrid coexistence: legacy NoteModify updates the note (not rejected since RequireNoteCommit=false)
+			// 3. Strict commit mode: legacy NoteModify is rejected and a second conditional NoteCommit advances revision
 			legacyReq := dto.NoteModifyOrCreateRequest{
 				Vault: "v", Path: "hello.md", PathHash: util.EncodeHash32("hello.md"),
 				Content: "v2-legacy", ContentHash: util.EncodeHash32("v2-legacy"),
@@ -180,15 +180,31 @@ func TestVNext_HybridCoexistence_ConflictSnapshot_TombstoneRecreate(t *testing.T
 			noteH.NoteModify(c, &pkgapp.WebSocketMessage{Type: NoteReceiveModify, Data: marshalModify(legacyReq)})
 			fLeg := h.Capture.nextFrame(t, 2*time.Second)
 			require.Equal(t, string(NoteModifyAck), fLeg.Action)
+			if pb {
+				require.False(t, fLeg.PBResp.Status)
+				require.Equal(t, "NOTE_COMMIT_REQUIRED", fLeg.PBResp.Details)
+			} else {
+				require.False(t, fLeg.Res.Status)
+				require.Equal(t, "NOTE_COMMIT_REQUIRED", fLeg.Res.Details)
+			}
+
+			v2Req := dto.NoteModifyOrCreateRequest{
+				Vault: "v", Path: "hello.md", PathHash: util.EncodeHash32("hello.md"),
+				BaseHash: rev1, Content: "v2-updated", ContentHash: util.EncodeHash32("v2-updated"),
+				Ctime: 1700000000000, Mtime: 1700000000200, Context: "c-v2", ClientOpID: "op-n2",
+			}
+			noteH.NoteCommit(c, &pkgapp.WebSocketMessage{Type: NoteReceiveCommit, Data: marshalModify(v2Req)})
+			fV2 := h.Capture.nextFrame(t, 2*time.Second)
+			require.Equal(t, NoteCommitAck, fV2.Action)
 			var rev2 string
 			if pb {
-				require.True(t, fLeg.PBResp.Status)
+				require.True(t, fV2.PBResp.Status)
 				var ack v1.NoteModifyAckMessage
-				require.NoError(t, proto.Unmarshal(fLeg.PBResp.Data, &ack))
+				require.NoError(t, proto.Unmarshal(fV2.PBResp.Data, &ack))
 				rev2 = ack.Revision
 			} else {
-				require.True(t, fLeg.Res.Status)
-				rev2, _ = requireJSONDataMap(t, fLeg)["revision"].(string)
+				require.True(t, fV2.Res.Status)
+				rev2, _ = requireJSONDataMap(t, fV2)["revision"].(string)
 			}
 			require.NotEmpty(t, rev2)
 			require.NotEqual(t, rev1, rev2)
@@ -210,7 +226,7 @@ func TestVNext_HybridCoexistence_ConflictSnapshot_TombstoneRecreate(t *testing.T
 			require.True(t, ok)
 			require.Equal(t, "modified", snap["cause"])
 			require.Equal(t, rev2, snap["revision"])
-			require.Equal(t, "v2-legacy", snap["content"])
+			require.Equal(t, "v2-updated", snap["content"])
 			require.Equal(t, true, snap["exists"])
 			require.Equal(t, false, snap["deleted"])
 
@@ -505,7 +521,18 @@ func TestVNext_InterceptorVersionGateAndResourceHeadsRBAC(t *testing.T) {
 	m := requireJSONDataMap(t, fGate)
 	require.Equal(t, "op-blocked", m["clientOpId"])
 	require.Equal(t, true, m["upgradeRequired"])
-	require.Equal(t, "3.3.0", m["minClientVersion"])
+	// Interceptor rejects pv<3 client with code 316 PROTOCOL_VERSION_TOO_OLD even without MinClientVersion
+	a.Config().Server.MinClientVersion = ""
+	hOldPV := newTestWSHarness(t, 82, "p:ws c:* f:note_rw", "v", false, 2)
+	require.False(t, interceptor(hOldPV.ServerConn, &pkgapp.WebSocketMessage{Type: NoteReceiveCommit, Data: rawNote}))
+	fOldPV := hOldPV.Capture.nextFrame(t, 2*time.Second)
+	require.Equal(t, NoteCommitAck, fOldPV.Action)
+	require.False(t, fOldPV.Res.Status)
+	require.Equal(t, code.ErrorClientVersionTooOld.Code(), fOldPV.Res.Code)
+	require.Equal(t, "PROTOCOL_VERSION_TOO_OLD", fOldPV.Res.Details)
+	mPV := requireJSONDataMap(t, fOldPV)
+	require.Equal(t, float64(3), mPV["minProtocolVersion"])
+	require.Equal(t, true, mPV["upgradeRequired"])
 }
 
 // TestVNext_ConcurrentNoteAndSettingCommits_NoSQLiteBusy reproduces Bug #3:
@@ -554,9 +581,8 @@ func TestVNext_ConcurrentNoteAndSettingCommits_NoSQLiteBusy(t *testing.T) {
 		FileService:    service.NewFileService(nil, dao.NewFileRepository(d), nil, v, nil, nil, nil, nil, nil),
 	})
 	a.Infra.Dao = d
-	a.Config().Server.EnableCommitProtocol = util.Ptr(true)
 	t.Setenv("FNS_SYNC_JOURNAL_DIR", t.TempDir())
-	h := newTestWSHarness(t, uid, "p:ws c:* f:note_rw,setting_rw,folder_rw,file_rw", "v", false, 2)
+	h := newTestWSHarness(t, uid, "p:ws c:* f:note_rw,setting_rw,folder_rw,file_rw", "v", false, 3)
 	h.WSS.SetSyncOutbox(d)
 
 	noteH := NewNoteWSHandler(a)

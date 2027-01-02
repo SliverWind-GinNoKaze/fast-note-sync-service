@@ -21,7 +21,7 @@ import (
 // payload via ExtractMsgMeta and strictly fail-closed on disallowed vault, empty vault, or
 // malformed payload (never silently returning true).
 func TestCheckVaultAccess_ProtobufFailClosed(t *testing.T) {
-	h := newTestWSHarness(t, 101, "p:ws c:* f:note_rw", "vault-a", true, 2)
+	h := newTestWSHarness(t, 101, "p:ws c:* f:note_rw", "vault-a", true, 3)
 	c := h.ServerConn
 	require.True(t, c.UseProtobuf(), "test harness client must be in Protobuf mode")
 
@@ -176,9 +176,28 @@ func TestResolveRBACFunction_And_TriggerRePush_Protobuf(t *testing.T) {
 	})
 
 	// Read-only token (note_r only, no note_w) in Protobuf mode
-	h := newTestWSHarness(t, 103, "p:ws c:* f:note_r", "", true, 2)
+	h := newTestWSHarness(t, 103, "p:ws c:* f:note_r", "", true, 3)
 	c := h.ServerConn
 	interceptor := NewMessageInterceptor(testApp)
+
+	// 0. Strict NoteCommit denied -> NoteCommitAck(315) with NO compensating re-push
+	pbNoteCommit, err := proto.Marshal(&v1.NoteModifyOrCreateRequest{
+		Vault:      "v1",
+		Path:       "doc.md",
+		PathHash:   "nhash",
+		Content:    "unauthorized commit",
+		BaseHash:   "absent",
+		ClientOpId: "op-commit-denied",
+		Context:    "ctx-commit",
+	})
+	require.NoError(t, err)
+	require.False(t, interceptor(c, &pkgapp.WebSocketMessage{Type: NoteReceiveCommit, Data: pbNoteCommit}))
+	f0 := h.Capture.nextFrame(t, 2*time.Second)
+	require.Equal(t, NoteCommitAck, f0.Action)
+	require.Equal(t, int32(code.ErrorAuthTokenScopeRestricted.Code()), f0.PBResp.Code)
+	var commitDeniedAck v1.NoteModifyAckMessage
+	require.NoError(t, proto.Unmarshal(f0.PBResp.Data, &commitDeniedAck))
+	require.Equal(t, "op-commit-denied", commitDeniedAck.GetClientOpId())
 
 	// 1. FolderModify denied -> FolderModifyAck(315) + FolderSyncModify (NOT NoteRePush!)
 	pbFolderMod, err := proto.Marshal(&v1.FolderCreateRequest{

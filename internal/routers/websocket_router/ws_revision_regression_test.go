@@ -1,7 +1,9 @@
 package websocket_router
 
 import (
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -110,6 +112,35 @@ func TestCanonicalRevisionMatchesResourceHeads_AcrossAllSyncAndBroadcastPaths(t 
 			folderH := NewFolderWSHandler(a)
 			noteH := NewNoteWSHandler(a)
 
+			marshalCommit := func(req dto.NoteModifyOrCreateRequest) []byte {
+				if pb {
+					b, err := proto.Marshal(&v1.NoteModifyOrCreateRequest{
+						Vault: req.Vault, Path: req.Path, PathHash: req.PathHash,
+						Content: req.Content, ContentHash: req.ContentHash,
+						Ctime: req.Ctime, Mtime: req.Mtime,
+						BaseHash: req.BaseHash, Context: req.Context, ClientOpId: req.ClientOpID,
+					})
+					require.NoError(t, err)
+					return b
+				}
+				b, err := json.Marshal(req)
+				require.NoError(t, err)
+				return b
+			}
+			marshalStructure := func(req dto.StructureCommitRequest) []byte {
+				if pb {
+					b, err := proto.Marshal(&v1.StructureCommitRequest{
+						Vault: req.Vault, Path: req.Path, OldPath: req.OldPath,
+						BaseHash: req.BaseHash, TargetBaseHash: req.TargetBaseHash,
+						Context: req.Context, ClientOpId: req.ClientOpID,
+					})
+					require.NoError(t, err)
+					return b
+				}
+				b, err := json.Marshal(req)
+				require.NoError(t, err)
+				return b
+			}
 			encodePageAck := func(kind, ctxName string) []byte {
 				if pb {
 					var m proto.Message
@@ -118,6 +149,8 @@ func TestCanonicalRevisionMatchesResourceHeads_AcrossAllSyncAndBroadcastPaths(t 
 						m = &v1.SettingSyncPageAckRequest{Vault: "v", Context: ctxName, PageIndex: -1}
 					case "file":
 						m = &v1.FileSyncPageAckRequest{Vault: "v", Context: ctxName, PageIndex: -1}
+					case "folder":
+						m = &v1.FolderSyncPageAckRequest{Vault: "v", Context: ctxName, PageIndex: -1}
 					case "note":
 						m = &v1.NoteSyncPageAckRequest{Vault: "v", Context: ctxName, PageIndex: -1}
 					default:
@@ -133,32 +166,22 @@ func TestCanonicalRevisionMatchesResourceHeads_AcrossAllSyncAndBroadcastPaths(t 
 			}
 
 			// =========================================================================
-			// 1. SettingSync (Cover + newer-server + SettingSyncMtime) & SettingDeleteAck
+			// 1. SettingCommit + SettingSync (Cover + newer-server + SettingSyncMtime) & SettingCommitDelete
 			// =========================================================================
 			settingPath := ".obsidian/app.json"
 			settingPathHash := util.EncodeHash32(settingPath)
 			settingContent := `{"tabSize":4}`
 			settingContentHash := util.EncodeHash32(settingContent)
-			var setModRaw []byte
-			if pb {
-				var err error
-				setModRaw, err = proto.Marshal(&v1.SettingModifyOrCreateRequest{
+			settingH.SettingCommit(c, &pkgapp.WebSocketMessage{
+				Type: SettingReceiveCommit,
+				Data: marshalCommit(dto.NoteModifyOrCreateRequest{
 					Vault: "v", Path: settingPath, PathHash: settingPathHash,
 					Content: settingContent, ContentHash: settingContentHash,
-					Ctime: 1700000001000, Mtime: 1700000002000, Context: "s-mod", ClientOpId: "op-s-mod",
-				})
-				require.NoError(t, err)
-			} else {
-				var err error
-				setModRaw, err = json.Marshal(dto.SettingModifyOrCreateRequest{
-					Vault: "v", Path: settingPath, PathHash: settingPathHash,
-					Content: settingContent, ContentHash: settingContentHash,
-					Ctime: 1700000001000, Mtime: 1700000002000, Context: "s-mod", ClientOpID: "op-s-mod",
-				})
-				require.NoError(t, err)
-			}
-			settingH.SettingModify(c, &pkgapp.WebSocketMessage{Type: SettingReceiveModify, Data: setModRaw})
-			fSetAck := waitActionFrame(t, h.Capture, string(SettingModifyAck))
+					Ctime: 1700000001000, Mtime: 1700000002000,
+					BaseHash: "absent", Context: "s-mod", ClientOpID: "op-s-mod",
+				}),
+			})
+			fSetAck := waitActionFrame(t, h.Capture, SettingCommitAck)
 			fSetBcast := waitActionFrame(t, peer, string(SettingSyncModify))
 			setHead := queryResourceHead(t, baseH, h, pb, "setting", settingPath)
 			require.True(t, setHead.Exists)
@@ -190,7 +213,7 @@ func TestCanonicalRevisionMatchesResourceHeads_AcrossAllSyncAndBroadcastPaths(t 
 					Path:        settingPath,
 					PathHash:    settingPathHash,
 					ContentHash: util.EncodeHash32(`{"tabSize":2}`),
-					Mtime:       1700000009000, // newer client mtime overridden by Cover=true
+					Mtime:       1700000009000,
 				}},
 			})
 			_ = waitActionFrame(t, h.Capture, string(SettingSyncEnd))
@@ -208,7 +231,7 @@ func TestCanonicalRevisionMatchesResourceHeads_AcrossAllSyncAndBroadcastPaths(t 
 						Path:        settingPath,
 						PathHash:    settingPathHash,
 						ContentHash: util.EncodeHash32(`{"tabSize":1}`),
-						Mtime:       1700000001500, // older than server mtime 1700000002000
+						Mtime:       1700000001500,
 					}},
 				})
 				require.NoError(t, err)
@@ -253,23 +276,14 @@ func TestCanonicalRevisionMatchesResourceHeads_AcrossAllSyncAndBroadcastPaths(t 
 				require.Equal(t, setHead.Revision, requireJSONDataMap(t, fSetMtime)["revision"])
 			}
 
-			// 1d. SettingDelete ACK carries tombstone revision matching ResourceHeads
-			var setDelRaw []byte
-			if pb {
-				var err error
-				setDelRaw, err = proto.Marshal(&v1.SettingDeleteRequest{
-					Vault: "v", Path: settingPath, PathHash: settingPathHash, Context: "s-del", ClientOpId: "op-s-del",
-				})
-				require.NoError(t, err)
-			} else {
-				var err error
-				setDelRaw, err = json.Marshal(dto.SettingDeleteRequest{
-					Vault: "v", Path: settingPath, PathHash: settingPathHash, Context: "s-del", ClientOpID: "op-s-del",
-				})
-				require.NoError(t, err)
-			}
-			settingH.SettingDelete(c, &pkgapp.WebSocketMessage{Type: SettingReceiveDelete, Data: setDelRaw})
-			fSetDelAck := waitActionFrame(t, h.Capture, string(SettingDeleteAck))
+			// 1d. SettingCommitDelete ACK carries tombstone revision matching ResourceHeads
+			baseH.ResourceStructureCommit(c, &pkgapp.WebSocketMessage{
+				Type: SettingReceiveCommitDelete,
+				Data: marshalStructure(dto.StructureCommitRequest{
+					Vault: "v", Path: settingPath, BaseHash: setHead.Revision, Context: "s-del", ClientOpID: "op-s-del",
+				}),
+			})
+			fSetDelAck := waitActionFrame(t, h.Capture, SettingCommitDeleteAck)
 			_ = waitActionFrame(t, peer, string(SettingSyncDelete))
 			setDelHead := queryResourceHead(t, baseH, h, pb, "setting", settingPath)
 			require.True(t, setDelHead.Deleted)
@@ -283,32 +297,24 @@ func TestCanonicalRevisionMatchesResourceHeads_AcrossAllSyncAndBroadcastPaths(t 
 			}
 
 			// =========================================================================
-			// 2. FileUploadChunkBinary (ACK & broadcast) + FileSync (server-only, newer-server,
-			//    MissingFiles, FileSyncMtime) + FileRePush + FileRename + FileDelete
+			// 2. FileCommit + FileUploadChunkBinary (ACK & broadcast) + FileSync (pull)
+			//    + FileRePush + FileCommitRename + FileCommitDelete
 			// =========================================================================
 			filePath := "assets/photo.bin"
 			filePathHash := util.EncodeHash32(filePath)
 			fileBody := []byte("hello-canonical-attachment-bytes-v1")
 			fileContentHash := util.EncodeHash32Bytes(fileBody)
-			var fCheckRaw []byte
-			if pb {
-				var err error
-				fCheckRaw, err = proto.Marshal(&v1.FileUploadCheckRequest{
-					Vault: "v", Path: filePath, PathHash: filePathHash, ContentHash: fileContentHash,
-					Size: int64(len(fileBody)), Ctime: 1700000010000, Mtime: 1700000012000,
-					Context: "f-up", ClientOpId: "op-f-up",
-				})
-				require.NoError(t, err)
-			} else {
-				var err error
-				fCheckRaw, err = json.Marshal(dto.FileUpdateCheckRequest{
-					Vault: "v", Path: filePath, PathHash: filePathHash, ContentHash: fileContentHash,
-					Size: int64(len(fileBody)), Ctime: 1700000010000, Mtime: 1700000012000,
-					Context: "f-up", ClientOpID: "op-f-up",
-				})
-				require.NoError(t, err)
-			}
-			fileH.FileUploadCheck(c, &pkgapp.WebSocketMessage{Type: FileReceiveUploadCheck, Data: fCheckRaw})
+			fileManifest := fmt.Sprintf("%d:%x", len(fileBody), sha256.Sum256(fileBody))
+
+			fileH.FileCommit(c, &pkgapp.WebSocketMessage{
+				Type: FileReceiveCommit,
+				Data: marshalCommit(dto.NoteModifyOrCreateRequest{
+					Vault: "v", Path: filePath, PathHash: filePathHash,
+					Content: fileManifest, ContentHash: fileContentHash,
+					Ctime: 1700000010000, Mtime: 1700000012000,
+					BaseHash: "absent", Context: "f-up", ClientOpID: "op-f-up",
+				}),
+			})
 			fUpReady := waitActionFrame(t, h.Capture, string(FileUpload))
 			var sessionID string
 			if pb {
@@ -319,7 +325,7 @@ func TestCanonicalRevisionMatchesResourceHeads_AcrossAllSyncAndBroadcastPaths(t 
 				sessionID = requireJSONDataMap(t, fUpReady)["sessionId"].(string)
 			}
 			fileH.FileUploadChunkBinary(c, makeBinaryChunkPacket(sessionID, 0, fileBody))
-			fUpAck := waitActionFrame(t, h.Capture, string(FileUploadAck))
+			fUpAck := waitActionFrame(t, h.Capture, FileCommitAck)
 			fUpBcast := waitActionFrame(t, peer, string(FileSyncUpdate))
 
 			fileHead := queryResourceHead(t, baseH, h, pb, "file", filePath)
@@ -343,15 +349,15 @@ func TestCanonicalRevisionMatchesResourceHeads_AcrossAllSyncAndBroadcastPaths(t 
 			}
 			require.Equal(t, fileHead.Revision, extractFileUpdateRev(fUpBcast))
 
-			// 2a. FileSync server-only file branch
+			// 2a. FileSync (pull) server-only file branch
 			var fSyncServerOnly []byte
 			if pb {
 				var err error
-				fSyncServerOnly, err = proto.Marshal(&v1.FileSyncRequest{Vault: "v", Context: "f-srvonly", LastTime: 0})
+				fSyncServerOnly, err = proto.Marshal(&v1.FileSyncRequest{Vault: "v", Context: "f-srvonly", LastTime: 0, Direction: syncPull})
 				require.NoError(t, err)
 			} else {
 				var err error
-				fSyncServerOnly, err = json.Marshal(dto.FileSyncRequest{Vault: "v", Context: "f-srvonly", LastTime: 0})
+				fSyncServerOnly, err = json.Marshal(dto.FileSyncRequest{Vault: "v", Context: "f-srvonly", LastTime: 0, Direction: syncPull})
 				require.NoError(t, err)
 			}
 			fileH.FileSync(c, &pkgapp.WebSocketMessage{Type: FileReceiveSync, Data: fSyncServerOnly})
@@ -360,12 +366,12 @@ func TestCanonicalRevisionMatchesResourceHeads_AcrossAllSyncAndBroadcastPaths(t 
 			fSyncSrvFrame := waitActionFrame(t, h.Capture, string(FileSyncUpdate))
 			require.Equal(t, fileHead.Revision, extractFileUpdateRev(fSyncSrvFrame))
 
-			// 2b. FileSync newer-server branch (file.Mtime > cFile.Mtime && file.ContentHash != cFile.ContentHash)
+			// 2b. FileSync (pull) newer-server branch
 			var fSyncNewer []byte
 			if pb {
 				var err error
 				fSyncNewer, err = proto.Marshal(&v1.FileSyncRequest{
-					Vault: "v", Context: "f-newer", LastTime: 0,
+					Vault: "v", Context: "f-newer", LastTime: 0, Direction: syncPull,
 					Files: []*v1.FileSyncCheckRequest{{
 						Path: filePath, PathHash: filePathHash,
 						ContentHash: util.EncodeHash32Bytes([]byte("older-client-bytes")),
@@ -376,7 +382,7 @@ func TestCanonicalRevisionMatchesResourceHeads_AcrossAllSyncAndBroadcastPaths(t 
 			} else {
 				var err error
 				fSyncNewer, err = json.Marshal(dto.FileSyncRequest{
-					Vault: "v", Context: "f-newer", LastTime: 0,
+					Vault: "v", Context: "f-newer", LastTime: 0, Direction: syncPull,
 					Files: []dto.FileSyncCheckRequest{{
 						Path: filePath, PathHash: filePathHash,
 						ContentHash: util.EncodeHash32Bytes([]byte("older-client-bytes")),
@@ -391,19 +397,19 @@ func TestCanonicalRevisionMatchesResourceHeads_AcrossAllSyncAndBroadcastPaths(t 
 			fSyncNewerFrame := waitActionFrame(t, h.Capture, string(FileSyncUpdate))
 			require.Equal(t, fileHead.Revision, extractFileUpdateRev(fSyncNewerFrame))
 
-			// 2c. FileSync MissingFiles branch (incremental LastTime > server LastTime)
+			// 2c. FileSync (pull) MissingFiles branch (incremental LastTime > server LastTime)
 			var fSyncMissing []byte
 			if pb {
 				var err error
 				fSyncMissing, err = proto.Marshal(&v1.FileSyncRequest{
-					Vault: "v", Context: "f-missing", LastTime: fileHead.LastTime + 60000,
+					Vault: "v", Context: "f-missing", LastTime: fileHead.LastTime + 60000, Direction: syncPull,
 					MissingFiles: []*v1.FileSyncDelFile{{Path: filePath, PathHash: filePathHash}},
 				})
 				require.NoError(t, err)
 			} else {
 				var err error
 				fSyncMissing, err = json.Marshal(dto.FileSyncRequest{
-					Vault: "v", Context: "f-missing", LastTime: fileHead.LastTime + 60000,
+					Vault: "v", Context: "f-missing", LastTime: fileHead.LastTime + 60000, Direction: syncPull,
 					MissingFiles: []dto.FileSyncDelFile{{Path: filePath, PathHash: filePathHash}},
 				})
 				require.NoError(t, err)
@@ -416,7 +422,7 @@ func TestCanonicalRevisionMatchesResourceHeads_AcrossAllSyncAndBroadcastPaths(t 
 
 			// 2d. FileSync FileSyncMtime branch (same contentHash, older client mtime)
 			fileH.doFileSync(c, &dto.FileSyncRequest{
-				Vault: "v", Context: "f-mtime", LastTime: 0,
+				Vault: "v", Context: "f-mtime", LastTime: 0, Direction: syncPull,
 				Files: []dto.FileSyncCheckRequest{{
 					Path: filePath, PathHash: filePathHash, ContentHash: fileContentHash,
 					Size: int64(len(fileBody)), Ctime: 1700000010000, Mtime: 1700000011000,
@@ -448,27 +454,16 @@ func TestCanonicalRevisionMatchesResourceHeads_AcrossAllSyncAndBroadcastPaths(t 
 			fRePushFrame := waitActionFrame(t, h.Capture, string(FileSyncUpdate))
 			require.Equal(t, fileHead.Revision, extractFileUpdateRev(fRePushFrame))
 
-			// 2f. FileRename ACK + FileSyncRename broadcast
+			// 2f. FileCommitRename ACK + FileSyncRename broadcast
 			filePath2 := "assets/photo-renamed.bin"
-			filePath2Hash := util.EncodeHash32(filePath2)
-			var fRenRaw []byte
-			if pb {
-				var err error
-				fRenRaw, err = proto.Marshal(&v1.FileRenameRequest{
-					Vault: "v", Path: filePath2, PathHash: filePath2Hash,
-					OldPath: filePath, OldPathHash: filePathHash, Context: "f-ren", ClientOpId: "op-f-ren",
-				})
-				require.NoError(t, err)
-			} else {
-				var err error
-				fRenRaw, err = json.Marshal(dto.FileRenameRequest{
-					Vault: "v", Path: filePath2, PathHash: filePath2Hash,
-					OldPath: filePath, OldPathHash: filePathHash, Context: "f-ren", ClientOpID: "op-f-ren",
-				})
-				require.NoError(t, err)
-			}
-			fileH.FileRename(c, &pkgapp.WebSocketMessage{Type: FileReceiveRename, Data: fRenRaw})
-			fRenAck := waitActionFrame(t, h.Capture, string(FileRenameAck))
+			baseH.ResourceStructureCommit(c, &pkgapp.WebSocketMessage{
+				Type: FileReceiveCommitRename,
+				Data: marshalStructure(dto.StructureCommitRequest{
+					Vault: "v", Path: filePath2, OldPath: filePath,
+					BaseHash: fileHead.Revision, Context: "f-ren", ClientOpID: "op-f-ren",
+				}),
+			})
+			fRenAck := waitActionFrame(t, h.Capture, FileCommitRenameAck)
 			fRenBcast := waitActionFrame(t, peer, string(FileSyncRename))
 			fileHead2 := queryResourceHead(t, baseH, h, pb, "file", filePath2)
 			require.True(t, fileHead2.Exists)
@@ -484,23 +479,14 @@ func TestCanonicalRevisionMatchesResourceHeads_AcrossAllSyncAndBroadcastPaths(t 
 				require.Equal(t, fileHead2.Revision, requireJSONDataMap(t, fRenBcast)["revision"])
 			}
 
-			// 2g. FileDelete ACK carries tombstone revision matching ResourceHeads
-			var fDelRaw []byte
-			if pb {
-				var err error
-				fDelRaw, err = proto.Marshal(&v1.FileDeleteRequest{
-					Vault: "v", Path: filePath2, PathHash: filePath2Hash, Context: "f-del", ClientOpId: "op-f-del",
-				})
-				require.NoError(t, err)
-			} else {
-				var err error
-				fDelRaw, err = json.Marshal(dto.FileDeleteRequest{
-					Vault: "v", Path: filePath2, PathHash: filePath2Hash, Context: "f-del", ClientOpID: "op-f-del",
-				})
-				require.NoError(t, err)
-			}
-			fileH.FileDelete(c, &pkgapp.WebSocketMessage{Type: FileReceiveDelete, Data: fDelRaw})
-			fDelAck := waitActionFrame(t, h.Capture, string(FileDeleteAck))
+			// 2g. FileCommitDelete ACK carries tombstone revision matching ResourceHeads
+			baseH.ResourceStructureCommit(c, &pkgapp.WebSocketMessage{
+				Type: FileReceiveCommitDelete,
+				Data: marshalStructure(dto.StructureCommitRequest{
+					Vault: "v", Path: filePath2, BaseHash: fileHead2.Revision, Context: "f-del", ClientOpID: "op-f-del",
+				}),
+			})
+			fDelAck := waitActionFrame(t, h.Capture, FileCommitDeleteAck)
 			_ = waitActionFrame(t, peer, string(FileSyncDelete))
 			fileDelHead := queryResourceHead(t, baseH, h, pb, "file", filePath2)
 			require.True(t, fileDelHead.Deleted)
@@ -513,7 +499,7 @@ func TestCanonicalRevisionMatchesResourceHeads_AcrossAllSyncAndBroadcastPaths(t 
 			}
 
 			// =========================================================================
-			// 3. FolderSync create broadcast + FolderRename (oldFolder == nil & existing) + FolderDeleteAck
+			// 3. FolderCommit + FolderSync (pull) + FolderCommitRename + FolderCommitDelete
 			// =========================================================================
 			extractFolderModRev := func(f capturedWSFrame) string {
 				if pb {
@@ -524,91 +510,75 @@ func TestCanonicalRevisionMatchesResourceHeads_AcrossAllSyncAndBroadcastPaths(t 
 				return requireJSONDataMap(t, f)["revision"].(string)
 			}
 
-			// 3a. FolderSync creates client-only folder and broadcasts FolderSyncModify with canonical Revision
+			// 3a. FolderCommit creates parent + child folder and broadcasts FolderSyncModify with canonical Revision
+			folderH.FolderCommit(c, &pkgapp.WebSocketMessage{
+				Type: FolderReceiveCommit,
+				Data: marshalCommit(dto.NoteModifyOrCreateRequest{
+					Vault: "v", Path: "projects", PathHash: util.EncodeHash32("projects"),
+					Ctime: 1700000015000, Mtime: 1700000015000, BaseHash: "absent",
+					Context: "d-root", ClientOpID: "op-d-root",
+				}),
+			})
+			_ = waitActionFrame(t, h.Capture, FolderCommitAck)
+			_ = waitActionFrame(t, peer, string(FolderSyncModify))
+
 			folderSyncPath := "projects/alpha"
 			folderSyncHash := util.EncodeHash32(folderSyncPath)
+			folderH.FolderCommit(c, &pkgapp.WebSocketMessage{
+				Type: FolderReceiveCommit,
+				Data: marshalCommit(dto.NoteModifyOrCreateRequest{
+					Vault: "v", Path: folderSyncPath, PathHash: folderSyncHash,
+					Ctime: 1700000016000, Mtime: 1700000016000, BaseHash: "absent",
+					Context: "d-alpha", ClientOpID: "op-d-alpha",
+				}),
+			})
+			fDirCommitAck := waitActionFrame(t, h.Capture, FolderCommitAck)
+			fDirCommitBcast := waitActionFrame(t, peer, string(FolderSyncModify))
+			dirSyncHead := queryResourceHead(t, baseH, h, pb, "folder", folderSyncPath)
+			require.True(t, dirSyncHead.Exists)
+			require.True(t, strings.HasPrefix(dirSyncHead.Revision, "sha256:"))
+			if pb {
+				var ack v1.FolderModifyAckMessage
+				require.NoError(t, proto.Unmarshal(fDirCommitAck.PBResp.Data, &ack))
+				require.Equal(t, dirSyncHead.Revision, ack.Revision)
+			} else {
+				require.Equal(t, dirSyncHead.Revision, requireJSONDataMap(t, fDirCommitAck)["revision"])
+			}
+			require.Equal(t, dirSyncHead.Revision, extractFolderModRev(fDirCommitBcast))
+
+			// 3b. FolderSync (pull) returns FolderSyncModify carrying canonical Revision
 			var dirSyncRaw []byte
 			if pb {
 				var err error
 				dirSyncRaw, err = proto.Marshal(&v1.FolderSyncRequest{
-					Vault: "v", Context: "d-sync", LastTime: 0,
-					Folders: []*v1.FolderSyncCheckRequest{{Path: folderSyncPath, PathHash: folderSyncHash}},
+					Vault: "v", Context: "d-sync", LastTime: 0, Direction: syncPull,
+					Folders: []*v1.FolderSyncCheckRequest{{Path: "projects", PathHash: util.EncodeHash32("projects")}},
 				})
 				require.NoError(t, err)
 			} else {
 				var err error
 				dirSyncRaw, err = json.Marshal(dto.FolderSyncRequest{
-					Vault: "v", Context: "d-sync", LastTime: 0,
-					Folders: []dto.FolderSyncCheckRequest{{Path: folderSyncPath, PathHash: folderSyncHash}},
+					Vault: "v", Context: "d-sync", LastTime: 0, Direction: syncPull,
+					Folders: []dto.FolderSyncCheckRequest{{Path: "projects", PathHash: util.EncodeHash32("projects")}},
 				})
 				require.NoError(t, err)
 			}
 			folderH.FolderSync(c, &pkgapp.WebSocketMessage{Type: FolderReceiveSync, Data: dirSyncRaw})
 			_ = waitActionFrame(t, h.Capture, string(FolderSyncEnd))
-			fDirSyncBcast := waitActionFrame(t, peer, string(FolderSyncModify))
-			dirSyncHead := queryResourceHead(t, baseH, h, pb, "folder", folderSyncPath)
-			require.True(t, dirSyncHead.Exists)
-			require.True(t, strings.HasPrefix(dirSyncHead.Revision, "sha256:"))
-			require.Equal(t, dirSyncHead.Revision, extractFolderModRev(fDirSyncBcast))
+			folderH.FolderSyncPageAck(c, &pkgapp.WebSocketMessage{Type: FolderSyncPageAck, Data: encodePageAck("folder", "d-sync")})
+			fDirSyncMod := waitActionFrame(t, h.Capture, string(FolderSyncModify))
+			require.Equal(t, dirSyncHead.Revision, extractFolderModRev(fDirSyncMod))
 
-			// 3b. FolderRename when oldFolder == nil broadcasts FolderSyncModify + returns FolderRenameAck with Revision
-			folderRenNewPath := "projects/created-via-rename"
-			folderRenNewHash := util.EncodeHash32(folderRenNewPath)
-			var dirRenCreateRaw []byte
-			if pb {
-				var err error
-				dirRenCreateRaw, err = proto.Marshal(&v1.FolderRenameRequest{
-					Vault: "v", Path: folderRenNewPath, PathHash: folderRenNewHash,
-					OldPath: "projects/nonexistent-old", OldPathHash: util.EncodeHash32("projects/nonexistent-old"),
-					Context: "d-ren-new", ClientOpId: "op-d-ren-new",
-				})
-				require.NoError(t, err)
-			} else {
-				var err error
-				dirRenCreateRaw, err = json.Marshal(dto.FolderRenameRequest{
-					Vault: "v", Path: folderRenNewPath, PathHash: folderRenNewHash,
-					OldPath: "projects/nonexistent-old", OldPathHash: util.EncodeHash32("projects/nonexistent-old"),
-					Context: "d-ren-new", ClientOpID: "op-d-ren-new",
-				})
-				require.NoError(t, err)
-			}
-			folderH.FolderRename(c, &pkgapp.WebSocketMessage{Type: FolderReceiveRename, Data: dirRenCreateRaw})
-			fDirRenCreateAck := waitActionFrame(t, h.Capture, string(FolderRenameAck))
-			fDirRenCreateBcast := waitActionFrame(t, peer, string(FolderSyncModify))
-			dirRenCreateHead := queryResourceHead(t, baseH, h, pb, "folder", folderRenNewPath)
-			require.True(t, dirRenCreateHead.Exists)
-			if pb {
-				var ack v1.FolderRenameAckMessage
-				require.NoError(t, proto.Unmarshal(fDirRenCreateAck.PBResp.Data, &ack))
-				require.Equal(t, dirRenCreateHead.Revision, ack.Revision)
-			} else {
-				require.Equal(t, dirRenCreateHead.Revision, requireJSONDataMap(t, fDirRenCreateAck)["revision"])
-			}
-			require.Equal(t, dirRenCreateHead.Revision, extractFolderModRev(fDirRenCreateBcast))
-
-			// 3c. FolderRename existing folder -> FolderRenameAck + FolderSyncRename broadcast carry Revision
+			// 3c. FolderCommitRename -> FolderCommitRenameAck + FolderSyncRename broadcast carry Revision
 			folderRenTarget := "projects/renamed-final"
-			folderRenTargetHash := util.EncodeHash32(folderRenTarget)
-			var dirRenRaw []byte
-			if pb {
-				var err error
-				dirRenRaw, err = proto.Marshal(&v1.FolderRenameRequest{
-					Vault: "v", Path: folderRenTarget, PathHash: folderRenTargetHash,
-					OldPath: folderRenNewPath, OldPathHash: folderRenNewHash,
-					Context: "d-ren", ClientOpId: "op-d-ren",
-				})
-				require.NoError(t, err)
-			} else {
-				var err error
-				dirRenRaw, err = json.Marshal(dto.FolderRenameRequest{
-					Vault: "v", Path: folderRenTarget, PathHash: folderRenTargetHash,
-					OldPath: folderRenNewPath, OldPathHash: folderRenNewHash,
-					Context: "d-ren", ClientOpID: "op-d-ren",
-				})
-				require.NoError(t, err)
-			}
-			folderH.FolderRename(c, &pkgapp.WebSocketMessage{Type: FolderReceiveRename, Data: dirRenRaw})
-			fDirRenAck := waitActionFrame(t, h.Capture, string(FolderRenameAck))
+			baseH.ResourceStructureCommit(c, &pkgapp.WebSocketMessage{
+				Type: FolderReceiveCommitRename,
+				Data: marshalStructure(dto.StructureCommitRequest{
+					Vault: "v", Path: folderRenTarget, OldPath: folderSyncPath,
+					BaseHash: dirSyncHead.Revision, Context: "d-ren", ClientOpID: "op-d-ren",
+				}),
+			})
+			fDirRenAck := waitActionFrame(t, h.Capture, FolderCommitRenameAck)
 			fDirRenBcast := waitActionFrame(t, peer, string(FolderSyncRename))
 			dirRenHead := queryResourceHead(t, baseH, h, pb, "folder", folderRenTarget)
 			require.True(t, dirRenHead.Exists)
@@ -624,25 +594,15 @@ func TestCanonicalRevisionMatchesResourceHeads_AcrossAllSyncAndBroadcastPaths(t 
 				require.Equal(t, dirRenHead.Revision, requireJSONDataMap(t, fDirRenBcast)["revision"])
 			}
 
-			// 3d. FolderDelete ACK carries exact DB tombstone revision matching ResourceHeads
-			var dirDelRaw []byte
-			if pb {
-				var err error
-				dirDelRaw, err = proto.Marshal(&v1.FolderDeleteRequest{
-					Vault: "v", Path: folderRenTarget, PathHash: folderRenTargetHash,
-					Context: "d-del", ClientOpId: "op-d-del",
-				})
-				require.NoError(t, err)
-			} else {
-				var err error
-				dirDelRaw, err = json.Marshal(dto.FolderDeleteRequest{
-					Vault: "v", Path: folderRenTarget, PathHash: folderRenTargetHash,
+			// 3d. FolderCommitDelete ACK carries exact DB tombstone revision matching ResourceHeads
+			baseH.ResourceStructureCommit(c, &pkgapp.WebSocketMessage{
+				Type: FolderReceiveCommitDelete,
+				Data: marshalStructure(dto.StructureCommitRequest{
+					Vault: "v", Path: folderRenTarget, BaseHash: dirRenHead.Revision,
 					Context: "d-del", ClientOpID: "op-d-del",
-				})
-				require.NoError(t, err)
-			}
-			folderH.FolderDelete(c, &pkgapp.WebSocketMessage{Type: FolderReceiveDelete, Data: dirDelRaw})
-			fDirDelAck := waitActionFrame(t, h.Capture, string(FolderDeleteAck))
+				}),
+			})
+			fDirDelAck := waitActionFrame(t, h.Capture, FolderCommitDeleteAck)
 			_ = waitActionFrame(t, peer, string(FolderSyncDelete))
 			dirDelHead := queryResourceHead(t, baseH, h, pb, "folder", folderRenTarget)
 			require.True(t, dirDelHead.Deleted)
@@ -655,39 +615,40 @@ func TestCanonicalRevisionMatchesResourceHeads_AcrossAllSyncAndBroadcastPaths(t 
 			}
 
 			// =========================================================================
-			// 4. NoteSync (NoteSyncMtime) + NoteRename (ACK & broadcast) + NoteDeleteAck
+			// 4. NoteCommit + NoteSync (NoteSyncMtime) + NoteCommitRename + NoteCommitDelete
 			// =========================================================================
 			notePath := "notes/alpha.md"
 			notePathHash := util.EncodeHash32(notePath)
 			noteBody := "# Canonical Note\nHello world"
 			noteContentHash := util.EncodeHash32(noteBody)
-			var noteModRaw []byte
-			if pb {
-				var err error
-				noteModRaw, err = proto.Marshal(&v1.NoteModifyOrCreateRequest{
+			noteH.NoteCommit(c, &pkgapp.WebSocketMessage{
+				Type: NoteReceiveCommit,
+				Data: marshalCommit(dto.NoteModifyOrCreateRequest{
 					Vault: "v", Path: notePath, PathHash: notePathHash,
 					Content: noteBody, ContentHash: noteContentHash,
-					Ctime: 1700000020000, Mtime: 1700000022000, Context: "n-mod", ClientOpId: "op-n-mod",
-				})
-				require.NoError(t, err)
-			} else {
-				var err error
-				noteModRaw, err = json.Marshal(dto.NoteModifyOrCreateRequest{
-					Vault: "v", Path: notePath, PathHash: notePathHash,
-					Content: noteBody, ContentHash: noteContentHash,
-					Ctime: 1700000020000, Mtime: 1700000022000, Context: "n-mod", ClientOpID: "op-n-mod",
-				})
-				require.NoError(t, err)
-			}
-			noteH.NoteModify(c, &pkgapp.WebSocketMessage{Type: NoteReceiveModify, Data: noteModRaw})
-			_ = waitActionFrame(t, h.Capture, string(NoteModifyAck))
-			_ = waitActionFrame(t, peer, string(NoteSyncModify))
+					Ctime: 1700000020000, Mtime: 1700000022000,
+					BaseHash: "absent", Context: "n-mod", ClientOpID: "op-n-mod",
+				}),
+			})
+			fNoteAck := waitActionFrame(t, h.Capture, NoteCommitAck)
+			fNoteBcast := waitActionFrame(t, peer, string(NoteSyncModify))
 			noteHead := queryResourceHead(t, baseH, h, pb, "note", notePath)
 			require.True(t, noteHead.Exists)
+			if pb {
+				var ack v1.NoteModifyAckMessage
+				require.NoError(t, proto.Unmarshal(fNoteAck.PBResp.Data, &ack))
+				require.Equal(t, noteHead.Revision, ack.Revision)
+				var bcast v1.NoteSyncModifyMessage
+				require.NoError(t, proto.Unmarshal(fNoteBcast.PBResp.Data, &bcast))
+				require.Equal(t, noteHead.Revision, bcast.Revision)
+			} else {
+				require.Equal(t, noteHead.Revision, requireJSONDataMap(t, fNoteAck)["revision"])
+				require.Equal(t, noteHead.Revision, requireJSONDataMap(t, fNoteBcast)["revision"])
+			}
 
-			// 4a. NoteSync mtime-only branch -> NoteSyncMtime carries canonical Revision
+			// 4a. NoteSync (pull) mtime-only branch -> NoteSyncMtime carries canonical Revision
 			noteH.doNoteSync(c, &dto.NoteSyncRequest{
-				Vault: "v", Context: "n-mtime", LastTime: 0,
+				Vault: "v", Context: "n-mtime", LastTime: 0, Direction: syncPull,
 				Notes: []dto.NoteSyncCheckRequest{{
 					Path: notePath, PathHash: notePathHash, ContentHash: noteContentHash, Mtime: 1700000021000,
 				}},
@@ -703,27 +664,16 @@ func TestCanonicalRevisionMatchesResourceHeads_AcrossAllSyncAndBroadcastPaths(t 
 				require.Equal(t, noteHead.Revision, requireJSONDataMap(t, fNoteMtime)["revision"])
 			}
 
-			// 4b. NoteRename ACK + NoteSyncRename broadcast carry canonical Revision
+			// 4b. NoteCommitRename ACK + NoteSyncRename broadcast carry canonical Revision
 			notePath2 := "notes/beta.md"
-			notePath2Hash := util.EncodeHash32(notePath2)
-			var noteRenRaw []byte
-			if pb {
-				var err error
-				noteRenRaw, err = proto.Marshal(&v1.NoteRenameRequest{
-					Vault: "v", Path: notePath2, PathHash: notePath2Hash,
-					OldPath: notePath, OldPathHash: notePathHash, Context: "n-ren", ClientOpId: "op-n-ren",
-				})
-				require.NoError(t, err)
-			} else {
-				var err error
-				noteRenRaw, err = json.Marshal(dto.NoteRenameRequest{
-					Vault: "v", Path: notePath2, PathHash: notePath2Hash,
-					OldPath: notePath, OldPathHash: notePathHash, Context: "n-ren", ClientOpID: "op-n-ren",
-				})
-				require.NoError(t, err)
-			}
-			noteH.NoteRename(c, &pkgapp.WebSocketMessage{Type: NoteReceiveRename, Data: noteRenRaw})
-			fNoteRenAck := waitActionFrame(t, h.Capture, string(NoteRenameAck))
+			noteH.NoteStructureCommit(c, &pkgapp.WebSocketMessage{
+				Type: NoteReceiveCommitRename,
+				Data: marshalStructure(dto.StructureCommitRequest{
+					Vault: "v", Path: notePath2, OldPath: notePath,
+					BaseHash: noteHead.Revision, Context: "n-ren", ClientOpID: "op-n-ren",
+				}),
+			})
+			fNoteRenAck := waitActionFrame(t, h.Capture, NoteCommitRenameAck)
 			fNoteRenBcast := waitActionFrame(t, peer, string(NoteSyncRename))
 			noteHead2 := queryResourceHead(t, baseH, h, pb, "note", notePath2)
 			require.True(t, noteHead2.Exists)
@@ -739,23 +689,15 @@ func TestCanonicalRevisionMatchesResourceHeads_AcrossAllSyncAndBroadcastPaths(t 
 				require.Equal(t, noteHead2.Revision, requireJSONDataMap(t, fNoteRenBcast)["revision"])
 			}
 
-			// 4c. NoteDelete ACK carries tombstone revision matching ResourceHeads
-			var noteDelRaw []byte
-			if pb {
-				var err error
-				noteDelRaw, err = proto.Marshal(&v1.NoteDeleteRequest{
-					Vault: "v", Path: notePath2, PathHash: notePath2Hash, Context: "n-del", ClientOpId: "op-n-del",
-				})
-				require.NoError(t, err)
-			} else {
-				var err error
-				noteDelRaw, err = json.Marshal(dto.NoteDeleteRequest{
-					Vault: "v", Path: notePath2, PathHash: notePath2Hash, Context: "n-del", ClientOpID: "op-n-del",
-				})
-				require.NoError(t, err)
-			}
-			noteH.NoteDelete(c, &pkgapp.WebSocketMessage{Type: NoteReceiveDelete, Data: noteDelRaw})
-			fNoteDelAck := waitActionFrame(t, h.Capture, string(NoteDeleteAck))
+			// 4c. NoteCommitDelete ACK carries tombstone revision matching ResourceHeads
+			noteH.NoteStructureCommit(c, &pkgapp.WebSocketMessage{
+				Type: NoteReceiveCommitDelete,
+				Data: marshalStructure(dto.StructureCommitRequest{
+					Vault: "v", Path: notePath2, BaseHash: noteHead2.Revision,
+					Context: "n-del", ClientOpID: "op-n-del",
+				}),
+			})
+			fNoteDelAck := waitActionFrame(t, h.Capture, NoteCommitDeleteAck)
 			_ = waitActionFrame(t, peer, string(NoteSyncDelete))
 			noteDelHead := queryResourceHead(t, baseH, h, pb, "note", notePath2)
 			require.True(t, noteDelHead.Deleted)

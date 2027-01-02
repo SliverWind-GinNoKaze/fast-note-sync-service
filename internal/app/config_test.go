@@ -289,9 +289,21 @@ func TestExperimentalProtocolPolicy(t *testing.T) {
 		}
 		require.NoError(t, err)
 		require.Equal(t, test.floor, cfg.Server.ProtocolFloor())
+		require.True(t, cfg.Server.NoteCommitEnabled())
+		require.True(t, cfg.Server.ResourceCommitEnabled())
+		require.True(t, cfg.Server.CommitProtocolEnabled())
 		require.True(t, cfg.Server.NoteCommitRequired())
 		require.True(t, cfg.Server.ResourceCommitRequired())
 		require.False(t, cfg.Server.RequireNoteCommit)
 		require.False(t, cfg.Server.RequireResourceCommit)
 	}
+
+	// Direct App construction without LoadConfig must also enforce strict pv3 commit-only policy.
+	directApp := NewTestApp(&Services{})
+	policy := directApp.SyncProtocolPolicy()
+	require.True(t, policy.NoteCommitEnabled)
+	require.True(t, policy.ResourceCommitEnabled)
+	require.True(t, policy.RequireNoteCommit)
+	require.True(t, policy.RequireResourceCommit)
+	require.Equal(t, 3, policy.MinProtocolVersion)
 }

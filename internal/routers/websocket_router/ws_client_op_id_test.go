@@ -2,15 +2,14 @@ package websocket_router
 
 import (
 	"bytes"
+	"crypto/sha256"
 	stdjson "encoding/json"
-	"path/filepath"
-	"sync/atomic"
+	"fmt"
+
 	"testing"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/haierkeys/fast-note-sync-service/internal/app"
-	"github.com/haierkeys/fast-note-sync-service/internal/domain"
 	"github.com/haierkeys/fast-note-sync-service/internal/dto"
 	v1 "github.com/haierkeys/fast-note-sync-service/internal/proto/v1"
 	"github.com/haierkeys/fast-note-sync-service/internal/service/mocks"
@@ -327,360 +326,161 @@ func TestClientOpID_MapperRoundTrip(t *testing.T) {
 	}
 }
 
-// TestClientOpID_HandlersJSON_AllACKs verifies every JSON ACK path echoes clientOpId,
-// including nil-guard, tombstone, conflict, and legacy no-clientOpId behavior.
+// TestClientOpID_HandlersJSON_AllACKs verifies strict *Commit* JSON ACKs echo clientOpId
+// and retired legacy WS write actions return commit-required rejections carrying clientOpId.
 func TestClientOpID_HandlersJSON_AllACKs(t *testing.T) {
-	const uid int64 = 701
-	mockNoteSvc := new(mocks.MockNoteService)
-	mockFileSvc := new(mocks.MockFileService)
-	mockSettingSvc := new(mocks.MockSettingService)
-	mockFolderSvc := new(mocks.MockFolderService)
-	mockVaultSvc := new(mocks.MockVaultService)
-
-	mockNoteSvc.On("WithClient", mock.Anything, mock.Anything, mock.Anything).Return(mockNoteSvc)
-	mockFileSvc.On("WithClient", mock.Anything, mock.Anything, mock.Anything).Return(mockFileSvc)
-	mockSettingSvc.On("WithClient", mock.Anything, mock.Anything, mock.Anything).Return(mockSettingSvc)
-	mockFolderSvc.On("WithClient", mock.Anything, mock.Anything, mock.Anything).Return(mockFolderSvc)
-	mockVaultSvc.On("GetOrCreate", mock.Anything, uid, mock.Anything).Return(&domain.Vault{ID: 1}, nil)
-
-	testApp := newTestAppWithServices(&app.Services{
-		NoteService:    mockNoteSvc,
-		FileService:    mockFileSvc,
-		SettingService: mockSettingSvc,
-		FolderService:  mockFolderSvc,
-		VaultService:   mockVaultSvc,
-	})
+	testApp, _, h := setupVNextWSFixture(t, 701, false, "p:ws c:* f:note_rw,file_rw,config_rw", "v")
+	testApp.Config().App.TempPath = t.TempDir()
 	noteH := NewNoteWSHandler(testApp)
 	fileH := NewFileWSHandler(testApp)
 	settingH := NewSettingWSHandler(testApp)
 	folderH := NewFolderWSHandler(testApp)
-	h := newTestWSHarness(t, uid, "p:ws c:* f:note_rw,file_rw,config_rw", "", false, 2)
 	c := h.ServerConn
 
-	// --- NoteModify success ---
-	mockNoteSvc.On("UpdateCheckWithNote", mock.Anything, uid, mock.MatchedBy(func(r *dto.NoteUpdateCheckRequest) bool {
-		return r.Path == "note-ok.md"
-	})).Return("Create", (*domain.Note)(nil), (*dto.NoteDTO)(nil), nil).Once()
-	mockNoteSvc.On("ModifyOrCreate", mock.Anything, uid, mock.MatchedBy(func(r *dto.NoteModifyOrCreateRequest) bool {
-		return r.Path == "note-ok.md" && r.ClientOpID == "op-note-ok"
-	}), true, mock.Anything).Return(true, &dto.NoteDTO{
-		Path: "note-ok.md", PathHash: util.EncodeHash32("note-ok.md"), UpdatedTimestamp: 111,
-	}, nil).Once()
+	// --- NoteCommit / NoteCommitRename / NoteCommitDelete ---
 	raw, _ := stdjson.Marshal(dto.NoteModifyOrCreateRequest{
-		Vault: "v1", Path: "note-ok.md", PathHash: util.EncodeHash32("note-ok.md"),
-		Content: "x", ContentHash: "ch", Ctime: 1, Mtime: 2, Context: "ctx-nm", ClientOpID: "op-note-ok",
+		Vault: "v", Path: "note-ok.md", PathHash: util.EncodeHash32("note-ok.md"),
+		Content: "x", ContentHash: util.EncodeHash32("x"), BaseHash: "absent", Ctime: 1, Mtime: 2, Context: "ctx-nm", ClientOpID: "op-note-ok",
 	})
-	noteH.NoteModify(c, &pkgapp.WebSocketMessage{Type: NoteReceiveModify, Data: raw})
+	noteH.NoteCommit(c, &pkgapp.WebSocketMessage{Type: NoteReceiveCommit, Data: raw})
 	f := h.Capture.nextFrame(t, 2*time.Second)
-	require.Equal(t, string(NoteModifyAck), f.Action)
+	require.Equal(t, string(NoteCommitAck), f.Action)
 	require.True(t, f.Res.Status)
-	require.Equal(t, "op-note-ok", requireJSONDataMap(t, f)["clientOpId"])
-	require.Equal(t, "note-ok.md", requireJSONDataMap(t, f)["path"])
+	noteAckData := requireJSONDataMap(t, f)
+	require.Equal(t, "op-note-ok", noteAckData["clientOpId"])
+	require.Equal(t, "note-ok.md", noteAckData["path"])
+	noteRev, _ := noteAckData["revision"].(string)
+	require.NotEmpty(t, noteRev)
 
-	// --- NoteModify legacy client (no clientOpId) ---
-	mockNoteSvc.On("UpdateCheckWithNote", mock.Anything, uid, mock.MatchedBy(func(r *dto.NoteUpdateCheckRequest) bool {
-		return r.Path == "note-legacy.md"
-	})).Return("Create", (*domain.Note)(nil), (*dto.NoteDTO)(nil), nil).Once()
-	mockNoteSvc.On("ModifyOrCreate", mock.Anything, uid, mock.MatchedBy(func(r *dto.NoteModifyOrCreateRequest) bool {
-		return r.Path == "note-legacy.md" && r.ClientOpID == ""
-	}), true, mock.Anything).Return(true, &dto.NoteDTO{
-		Path: "note-legacy.md", PathHash: util.EncodeHash32("note-legacy.md"), UpdatedTimestamp: 112,
-	}, nil).Once()
-	raw, _ = stdjson.Marshal(dto.NoteModifyOrCreateRequest{
-		Vault: "v1", Path: "note-legacy.md", PathHash: util.EncodeHash32("note-legacy.md"),
-		Content: "x", ContentHash: "ch", Ctime: 1, Mtime: 2, Context: "ctx-legacy",
+	raw, _ = stdjson.Marshal(dto.StructureCommitRequest{
+		Vault: "v", OldPath: "note-ok.md", Path: "note-new.md", BaseHash: noteRev, Context: "ctx-nr", ClientOpID: "op-note-ren",
 	})
-	noteH.NoteModify(c, &pkgapp.WebSocketMessage{Type: NoteReceiveModify, Data: raw})
+	noteH.NoteStructureCommit(c, &pkgapp.WebSocketMessage{Type: NoteReceiveCommitRename, Data: raw})
 	f = h.Capture.nextFrame(t, 2*time.Second)
-	legacyData := requireJSONDataMap(t, f)
-	require.NotContains(t, legacyData, "clientOpId", "legacy client ACK must not gain clientOpId key")
-	rawLegacyResp, err := stdjson.Marshal(f.Res)
-	require.NoError(t, err)
-	require.NotContains(t, string(rawLegacyResp), "clientOpId")
+	require.Equal(t, string(NoteCommitRenameAck), f.Action)
+	require.True(t, f.Res.Status)
+	renData := requireJSONDataMap(t, f)
+	require.Equal(t, "op-note-ren", renData["clientOpId"])
+	renRev, _ := renData["revision"].(string)
 
-	// --- NoteModify nil guard fallback ACK ---
-	mockNoteSvc.On("UpdateCheckWithNote", mock.Anything, uid, mock.MatchedBy(func(r *dto.NoteUpdateCheckRequest) bool {
-		return r.Path == "note-nil.md"
-	})).Return("Create", &domain.Note{Path: "note-nil.md", PathHash: "ph-nil", UpdatedTimestamp: 999}, (*dto.NoteDTO)(nil), nil).Once()
-	mockNoteSvc.On("ModifyOrCreate", mock.Anything, uid, mock.MatchedBy(func(r *dto.NoteModifyOrCreateRequest) bool {
-		return r.Path == "note-nil.md"
-	}), true, mock.Anything).Return(false, (*dto.NoteDTO)(nil), nil).Once()
-	raw, _ = stdjson.Marshal(dto.NoteModifyOrCreateRequest{
-		Vault: "v1", Path: "note-nil.md", PathHash: "ph-nil", Content: "x", ContentHash: "ch",
-		Ctime: 1, Mtime: 2, Context: "ctx-nil", ClientOpID: "op-note-nil",
+	raw, _ = stdjson.Marshal(dto.StructureCommitRequest{
+		Vault: "v", Path: "note-new.md", BaseHash: renRev, Context: "ctx-nd", ClientOpID: "op-note-del",
 	})
-	noteH.NoteModify(c, &pkgapp.WebSocketMessage{Type: NoteReceiveModify, Data: raw})
+	noteH.NoteStructureCommit(c, &pkgapp.WebSocketMessage{Type: NoteReceiveCommitDelete, Data: raw})
 	f = h.Capture.nextFrame(t, 2*time.Second)
-	require.Equal(t, string(NoteModifyAck), f.Action)
-	require.Equal(t, "op-note-nil", requireJSONDataMap(t, f)["clientOpId"])
-
-	// --- NoteModify tombstone branch ---
-	mockNoteSvc.On("UpdateCheckWithNote", mock.Anything, uid, mock.MatchedBy(func(r *dto.NoteUpdateCheckRequest) bool {
-		return r.Path == "note-tomb.md"
-	})).Return("Create", (*domain.Note)(nil), (*dto.NoteDTO)(nil), nil).Once()
-	mockNoteSvc.On("ModifyOrCreate", mock.Anything, uid, mock.MatchedBy(func(r *dto.NoteModifyOrCreateRequest) bool {
-		return r.Path == "note-tomb.md"
-	}), true, mock.Anything).Return(false, &dto.NoteDTO{
-		Action: "delete", Path: "note-tomb.md", PathHash: "ph-tomb", UpdatedTimestamp: 888,
-	}, nil).Once()
-	raw, _ = stdjson.Marshal(dto.NoteModifyOrCreateRequest{
-		Vault: "v1", Path: "note-tomb.md", PathHash: "ph-tomb", Content: "x", ContentHash: "ch",
-		Ctime: 1, Mtime: 2, Context: "ctx-tomb", ClientOpID: "op-note-tomb",
-	})
-	noteH.NoteModify(c, &pkgapp.WebSocketMessage{Type: NoteReceiveModify, Data: raw})
-	fAck := h.Capture.nextFrame(t, 2*time.Second)
-	require.Equal(t, string(NoteModifyAck), fAck.Action)
-	require.Equal(t, "op-note-tomb", requireJSONDataMap(t, fAck)["clientOpId"])
-	fDel := h.Capture.nextFrame(t, 2*time.Second)
-	require.Equal(t, string(NoteSyncDelete), fDel.Action)
-	require.NotContains(t, requireJSONDataMap(t, fDel), "clientOpId", "tombstone NoteSyncDelete must not carry opId")
-
-	// --- NoteModify conflict rejection response ---
-	mockNoteSvc.On("UpdateCheckWithNote", mock.Anything, uid, mock.MatchedBy(func(r *dto.NoteUpdateCheckRequest) bool {
-		return r.Path == "note-conflict.md"
-	})).Return("Create", (*domain.Note)(nil), (*dto.NoteDTO)(nil), nil).Once()
-	raw, _ = stdjson.Marshal(dto.NoteModifyOrCreateRequest{
-		Vault: "v1", Path: "note-conflict.md", PathHash: "ph-cf", Content: "x", ContentHash: "ch",
-		Ctime: 1, Mtime: 2, Context: "ctx-cf", IsConflictResolved: true, ClientOpID: "op-note-conflict",
-	})
-	noteH.NoteModify(c, &pkgapp.WebSocketMessage{Type: NoteReceiveModify, Data: raw})
-	fConflict := h.Capture.nextFrame(t, 2*time.Second)
-	require.Equal(t, string(NoteReceiveModify), fConflict.Action)
-	require.False(t, fConflict.Res.Status)
-	conflictData := requireJSONDataMap(t, fConflict)
-	require.Equal(t, "op-note-conflict", conflictData["clientOpId"])
-	require.Equal(t, "note-conflict.md", conflictData["path"])
-
-	// --- NoteModify validation error with clientOpId ---
-	raw, _ = stdjson.Marshal(dto.NoteModifyOrCreateRequest{
-		Vault: "v1", Path: "note-invalid.md", PathHash: "ph-inv", Content: "x", ContentHash: "",
-		Ctime: 1, Mtime: 2, Context: "ctx-inv", ClientOpID: "op-note-invalid",
-	})
-	noteH.NoteModify(c, &pkgapp.WebSocketMessage{Type: NoteReceiveModify, Data: raw})
-	fInvalid := h.Capture.nextFrame(t, 2*time.Second)
-	require.Equal(t, string(NoteReceiveModify), fInvalid.Action)
-	require.Equal(t, "op-note-invalid", requireJSONDataMap(t, fInvalid)["clientOpId"])
-
-	// --- NoteDelete ---
-	mockNoteSvc.On("Delete", mock.Anything, uid, mock.MatchedBy(func(r *dto.NoteDeleteRequest) bool {
-		return r.Path == "note-del.md" && r.ClientOpID == "op-note-del"
-	})).Return(&dto.NoteDTO{Path: "note-del.md", PathHash: "ph-del", UpdatedTimestamp: 222}, nil).Once()
-	raw, _ = stdjson.Marshal(dto.NoteDeleteRequest{Vault: "v1", Path: "note-del.md", PathHash: util.EncodeHash32("note-del.md"), Context: "ctx-nd", ClientOpID: "op-note-del"})
-	noteH.NoteDelete(c, &pkgapp.WebSocketMessage{Type: NoteReceiveDelete, Data: raw})
-	f = h.Capture.nextFrame(t, 2*time.Second)
-	require.Equal(t, string(NoteDeleteAck), f.Action)
+	require.Equal(t, string(NoteCommitDeleteAck), f.Action)
+	require.True(t, f.Res.Status)
 	require.Equal(t, "op-note-del", requireJSONDataMap(t, f)["clientOpId"])
 
-	// --- NoteRename ---
-	oldHash := util.EncodeHash32("note-old.md")
-	newHash := util.EncodeHash32("note-new.md")
-	mockNoteSvc.On("Rename", mock.Anything, uid, mock.MatchedBy(func(r *dto.NoteRenameRequest) bool {
-		return r.Path == "note-new.md" && r.ClientOpID == "op-note-ren"
-	})).Return(
-		&dto.NoteDTO{Path: "note-old.md", PathHash: oldHash},
-		&dto.NoteDTO{Path: "note-new.md", PathHash: newHash, UpdatedTimestamp: 333},
-		nil,
-	).Once()
-	raw, _ = stdjson.Marshal(dto.NoteRenameRequest{Vault: "v1", Path: "note-new.md", PathHash: newHash, OldPath: "note-old.md", OldPathHash: oldHash, Context: "ctx-nr", ClientOpID: "op-note-ren"})
-	noteH.NoteRename(c, &pkgapp.WebSocketMessage{Type: NoteReceiveRename, Data: raw})
-	f = h.Capture.nextFrame(t, 2*time.Second)
-	require.Equal(t, string(NoteRenameAck), f.Action)
-	require.Equal(t, "op-note-ren", requireJSONDataMap(t, f)["clientOpId"])
-
-	// --- FileUploadCheck no-op ACK ---
-	fileHash := util.EncodeHash32("file-noop.bin")
-	mockFileSvc.On("UploadCheck", mock.Anything, uid, mock.MatchedBy(func(r *dto.FileUpdateCheckRequest) bool {
-		return r.Path == "file-noop.bin" && r.ClientOpID == "op-file-noop"
-	})).Return("", &dto.FileDTO{Path: "file-noop.bin", PathHash: fileHash, UpdatedTimestamp: 444}, nil).Once()
-	raw, _ = stdjson.Marshal(dto.FileUpdateCheckRequest{
-		Vault: "v1", Path: "file-noop.bin", PathHash: fileHash, ContentHash: "ch",
-		Size: 4, Ctime: 1, Mtime: 2, Context: "ctx-fu", ClientOpID: "op-file-noop",
+	// --- SettingCommit / SettingCommitDelete ---
+	raw, _ = stdjson.Marshal(dto.NoteModifyOrCreateRequest{
+		Vault: "v", Path: "setting-ok.json", PathHash: util.EncodeHash32("setting-ok.json"),
+		Content: "{}", ContentHash: util.EncodeHash32("{}"), BaseHash: "absent", Ctime: 1, Mtime: 2, Context: "ctx-sm", ClientOpID: "op-set-ok",
 	})
-	fileH.FileUploadCheck(c, &pkgapp.WebSocketMessage{Type: FileReceiveUploadCheck, Data: raw})
+	settingH.SettingCommit(c, &pkgapp.WebSocketMessage{Type: SettingReceiveCommit, Data: raw})
 	f = h.Capture.nextFrame(t, 2*time.Second)
-	require.Equal(t, string(FileUploadAck), f.Action)
-	require.Equal(t, "op-file-noop", requireJSONDataMap(t, f)["clientOpId"])
+	require.Equal(t, string(SettingCommitAck), f.Action)
+	require.True(t, f.Res.Status)
+	setData := requireJSONDataMap(t, f)
+	require.Equal(t, "op-set-ok", setData["clientOpId"])
+	setRev, _ := setData["revision"].(string)
 
-	// --- FileDelete ---
-	mockFileSvc.On("Delete", mock.Anything, uid, mock.MatchedBy(func(r *dto.FileDeleteRequest) bool {
-		return r.Path == "file-del.bin" && r.ClientOpID == "op-file-del"
-	})).Return(&dto.FileDTO{Path: "file-del.bin", PathHash: util.EncodeHash32("file-del.bin"), UpdatedTimestamp: 555}, nil).Once()
-	raw, _ = stdjson.Marshal(dto.FileDeleteRequest{Vault: "v1", Path: "file-del.bin", PathHash: util.EncodeHash32("file-del.bin"), Context: "ctx-fd", ClientOpID: "op-file-del"})
-	fileH.FileDelete(c, &pkgapp.WebSocketMessage{Type: FileReceiveDelete, Data: raw})
-	f = h.Capture.nextFrame(t, 2*time.Second)
-	require.Equal(t, string(FileDeleteAck), f.Action)
-	require.Equal(t, "op-file-del", requireJSONDataMap(t, f)["clientOpId"])
-
-	// --- FileRename ---
-	fileOldHash := util.EncodeHash32("file-old.bin")
-	fileNewHash := util.EncodeHash32("file-new.bin")
-	mockFileSvc.On("Rename", mock.Anything, uid, mock.MatchedBy(func(r *dto.FileRenameRequest) bool {
-		return r.Path == "file-new.bin" && r.ClientOpID == "op-file-ren"
-	})).Return(
-		&dto.FileDTO{Path: "file-old.bin", PathHash: fileOldHash},
-		&dto.FileDTO{Path: "file-new.bin", PathHash: fileNewHash, UpdatedTimestamp: 556},
-		nil,
-	).Once()
-	raw, _ = stdjson.Marshal(dto.FileRenameRequest{Vault: "v1", Path: "file-new.bin", PathHash: fileNewHash, OldPath: "file-old.bin", OldPathHash: fileOldHash, Context: "ctx-fr", ClientOpID: "op-file-ren"})
-	fileH.FileRename(c, &pkgapp.WebSocketMessage{Type: FileReceiveRename, Data: raw})
-	f = h.Capture.nextFrame(t, 2*time.Second)
-	require.Equal(t, string(FileRenameAck), f.Action)
-	require.Equal(t, "op-file-ren", requireJSONDataMap(t, f)["clientOpId"])
-
-	// --- SettingModify success ---
-	setHash := util.EncodeHash32("setting-ok.json")
-	mockSettingSvc.On("UpdateCheck", mock.Anything, uid, mock.MatchedBy(func(r *dto.SettingUpdateCheckRequest) bool {
-		return r.Path == "setting-ok.json"
-	})).Return("Create", (*dto.SettingDTO)(nil), nil).Once()
-	mockSettingSvc.On("ModifyOrCreate", mock.Anything, uid, mock.MatchedBy(func(r *dto.SettingModifyOrCreateRequest) bool {
-		return r.Path == "setting-ok.json" && r.ClientOpID == "op-set-ok"
-	}), true).Return(true, &dto.SettingDTO{Path: "setting-ok.json", PathHash: setHash, UpdatedTimestamp: 661}, nil).Once()
-	raw, _ = stdjson.Marshal(dto.SettingModifyOrCreateRequest{
-		Vault: "v1", Path: "setting-ok.json", PathHash: setHash, Content: "{}", ContentHash: "ch",
-		Ctime: 1, Mtime: 2, Context: "ctx-sm", ClientOpID: "op-set-ok",
+	raw, _ = stdjson.Marshal(dto.StructureCommitRequest{
+		Vault: "v", Path: "setting-ok.json", BaseHash: setRev, Context: "ctx-sd", ClientOpID: "op-set-del",
 	})
-	settingH.SettingModify(c, &pkgapp.WebSocketMessage{Type: SettingReceiveModify, Data: raw})
+	settingH.ResourceStructureCommit(c, &pkgapp.WebSocketMessage{Type: SettingReceiveCommitDelete, Data: raw})
 	f = h.Capture.nextFrame(t, 2*time.Second)
-	require.Equal(t, string(SettingModifyAck), f.Action)
-	require.Equal(t, "op-set-ok", requireJSONDataMap(t, f)["clientOpId"])
-
-	// --- SettingModify SuccessNoUpdate branch ---
-	mockSettingSvc.On("UpdateCheck", mock.Anything, uid, mock.MatchedBy(func(r *dto.SettingUpdateCheckRequest) bool {
-		return r.Path == "setting-noop.json"
-	})).Return("", &dto.SettingDTO{Path: "setting-noop.json", PathHash: "sh-noop", UpdatedTimestamp: 777}, nil).Once()
-	raw, _ = stdjson.Marshal(dto.SettingModifyOrCreateRequest{
-		Vault: "v1", Path: "setting-noop.json", PathHash: "sh-noop", Content: "{}", ContentHash: "ch",
-		Ctime: 1, Mtime: 2, Context: "ctx-sn", ClientOpID: "op-set-noop",
-	})
-	settingH.SettingModify(c, &pkgapp.WebSocketMessage{Type: SettingReceiveModify, Data: raw})
-	f = h.Capture.nextFrame(t, 2*time.Second)
-	require.Equal(t, string(SettingModifyAck), f.Action)
-	require.Equal(t, code.SuccessNoUpdate.Code(), f.Res.Code)
-	require.Equal(t, "op-set-noop", requireJSONDataMap(t, f)["clientOpId"])
-
-	// --- SettingDelete ---
-	mockSettingSvc.On("Delete", mock.Anything, uid, mock.MatchedBy(func(r *dto.SettingDeleteRequest) bool {
-		return r.Path == "setting-del.json" && r.ClientOpID == "op-set-del"
-	})).Return(&dto.SettingDTO{Path: "setting-del.json", PathHash: "sh-del", UpdatedTimestamp: 662}, nil).Once()
-	raw, _ = stdjson.Marshal(dto.SettingDeleteRequest{Vault: "v1", Path: "setting-del.json", PathHash: "sh-del", Context: "ctx-sd", ClientOpID: "op-set-del"})
-	settingH.SettingDelete(c, &pkgapp.WebSocketMessage{Type: SettingReceiveDelete, Data: raw})
-	f = h.Capture.nextFrame(t, 2*time.Second)
-	require.Equal(t, string(SettingDeleteAck), f.Action)
+	require.Equal(t, string(SettingCommitDeleteAck), f.Action)
+	require.True(t, f.Res.Status)
 	require.Equal(t, "op-set-del", requireJSONDataMap(t, f)["clientOpId"])
 
-	// --- FolderModify ---
-	mockFolderSvc.On("UpdateOrCreate", mock.Anything, uid, mock.MatchedBy(func(r *dto.FolderCreateRequest) bool {
-		return r.Path == "folder-ok" && r.ClientOpID == "op-folder-add"
-	})).Return(&dto.FolderDTO{Path: "folder-ok", PathHash: "fh-ok", UpdatedTimestamp: 771}, nil).Once()
-	raw, _ = stdjson.Marshal(dto.FolderCreateRequest{Vault: "v1", Path: "folder-ok", PathHash: "fh-ok", Context: "ctx-fa", ClientOpID: "op-folder-add"})
-	folderH.FolderModify(c, &pkgapp.WebSocketMessage{Type: FolderReceiveModify, Data: raw})
+	// --- FolderCommit / FolderCommitRename / FolderCommitDelete ---
+	raw, _ = stdjson.Marshal(dto.NoteModifyOrCreateRequest{
+		Vault: "v", Path: "folder-ok", PathHash: util.EncodeHash32("folder-ok"),
+		BaseHash: "absent", Ctime: 1, Mtime: 2, Context: "ctx-fa", ClientOpID: "op-folder-add",
+	})
+	folderH.FolderCommit(c, &pkgapp.WebSocketMessage{Type: FolderReceiveCommit, Data: raw})
 	f = h.Capture.nextFrame(t, 2*time.Second)
-	require.Equal(t, string(FolderModifyAck), f.Action)
-	require.Equal(t, "op-folder-add", requireJSONDataMap(t, f)["clientOpId"])
+	require.Equal(t, string(FolderCommitAck), f.Action)
+	require.True(t, f.Res.Status)
+	dirData := requireJSONDataMap(t, f)
+	require.Equal(t, "op-folder-add", dirData["clientOpId"])
+	dirRev, _ := dirData["revision"].(string)
 
-	// --- FolderDelete ---
-	mockFolderSvc.On("Delete", mock.Anything, uid, mock.MatchedBy(func(r *dto.FolderDeleteRequest) bool {
-		return r.Path == "folder-del" && r.ClientOpID == "op-folder-del"
-	})).Return(&dto.FolderDTO{Path: "folder-del", PathHash: "fh-del", UpdatedTimestamp: 772}, nil).Once()
-	raw, _ = stdjson.Marshal(dto.FolderDeleteRequest{Vault: "v1", Path: "folder-del", PathHash: "fh-del", Context: "ctx-fd", ClientOpID: "op-folder-del"})
-	folderH.FolderDelete(c, &pkgapp.WebSocketMessage{Type: FolderReceiveDelete, Data: raw})
+	raw, _ = stdjson.Marshal(dto.StructureCommitRequest{
+		Vault: "v", OldPath: "folder-ok", Path: "folder-new", BaseHash: dirRev, Context: "ctx-fr", ClientOpID: "op-folder-ren",
+	})
+	folderH.ResourceStructureCommit(c, &pkgapp.WebSocketMessage{Type: FolderReceiveCommitRename, Data: raw})
 	f = h.Capture.nextFrame(t, 2*time.Second)
-	require.Equal(t, string(FolderDeleteAck), f.Action)
+	require.Equal(t, string(FolderCommitRenameAck), f.Action)
+	require.True(t, f.Res.Status)
+	dirRenData := requireJSONDataMap(t, f)
+	require.Equal(t, "op-folder-ren", dirRenData["clientOpId"])
+	dirRenRev, _ := dirRenData["revision"].(string)
+
+	raw, _ = stdjson.Marshal(dto.StructureCommitRequest{
+		Vault: "v", Path: "folder-new", BaseHash: dirRenRev, Context: "ctx-fd", ClientOpID: "op-folder-del",
+	})
+	folderH.ResourceStructureCommit(c, &pkgapp.WebSocketMessage{Type: FolderReceiveCommitDelete, Data: raw})
+	f = h.Capture.nextFrame(t, 2*time.Second)
+	require.Equal(t, string(FolderCommitDeleteAck), f.Action)
+	require.True(t, f.Res.Status)
 	require.Equal(t, "op-folder-del", requireJSONDataMap(t, f)["clientOpId"])
 
-	// --- FolderRename ---
-	mockFolderSvc.On("Rename", mock.Anything, uid, mock.MatchedBy(func(r *dto.FolderRenameRequest) bool {
-		return r.Path == "folder-new" && r.ClientOpID == "op-folder-ren"
-	})).Return(
-		&dto.FolderDTO{Path: "folder-old", PathHash: "fh-old"},
-		&dto.FolderDTO{Path: "folder-new", PathHash: "fh-new", UpdatedTimestamp: 773},
-		nil,
-	).Once()
-	raw, _ = stdjson.Marshal(dto.FolderRenameRequest{Vault: "v1", Path: "folder-new", PathHash: "fh-new", OldPath: "folder-old", OldPathHash: "fh-old", Context: "ctx-fr", ClientOpID: "op-folder-ren"})
-	folderH.FolderRename(c, &pkgapp.WebSocketMessage{Type: FolderReceiveRename, Data: raw})
-	f = h.Capture.nextFrame(t, 2*time.Second)
-	require.Equal(t, string(FolderRenameAck), f.Action)
-	require.Equal(t, "op-folder-ren", requireJSONDataMap(t, f)["clientOpId"])
+	// --- Legacy handlers reject with echoed clientOpId ---
+	rawLegacy, _ := stdjson.Marshal(dto.NoteModifyOrCreateRequest{
+		Vault: "v", Path: "legacy.md", PathHash: util.EncodeHash32("legacy.md"),
+		Content: "x", ContentHash: "ch", Ctime: 1, Mtime: 2, Context: "ctx-legacy", ClientOpID: "op-legacy-note",
+	})
+	noteH.NoteModify(c, &pkgapp.WebSocketMessage{Type: NoteReceiveModify, Data: rawLegacy})
+	fLegacy := h.Capture.nextFrame(t, 2*time.Second)
+	require.Equal(t, string(NoteModifyAck), fLegacy.Action)
+	require.False(t, fLegacy.Res.Status)
+	require.Equal(t, "NOTE_COMMIT_REQUIRED", fLegacy.Res.Details)
+	require.Equal(t, "op-legacy-note", requireJSONDataMap(t, fLegacy)["clientOpId"])
 
-	mockNoteSvc.AssertExpectations(t)
-	mockFileSvc.AssertExpectations(t)
-	mockSettingSvc.AssertExpectations(t)
-	mockFolderSvc.AssertExpectations(t)
+	rawLegacyFile, _ := stdjson.Marshal(dto.FileUpdateCheckRequest{
+		Vault: "v", Path: "legacy.bin", PathHash: util.EncodeHash32("legacy.bin"),
+		ContentHash: "ch", Size: 4, Ctime: 1, Mtime: 2, Context: "ctx-lf", ClientOpID: "op-legacy-file",
+	})
+	fileH.FileUploadCheck(c, &pkgapp.WebSocketMessage{Type: FileReceiveUploadCheck, Data: rawLegacyFile})
+	fLegacyFile := h.Capture.nextFrame(t, 2*time.Second)
+	require.Equal(t, string(FileUploadAck), fLegacyFile.Action)
+	require.False(t, fLegacyFile.Res.Status)
+	require.Equal(t, "FILE_COMMIT_REQUIRED", fLegacyFile.Res.Details)
+	require.Equal(t, "op-legacy-file", requireJSONDataMap(t, fLegacyFile)["clientOpId"])
 }
 
-// TestClientOpID_HandlersProtobuf_MainPaths verifies Protobuf main paths end-to-end
-// (request decode -> ACK encode) and legacy empty clientOpId compatibility.
+// TestClientOpID_HandlersProtobuf_MainPaths verifies Protobuf strict commit paths end-to-end
+// (request decode -> ACK encode) and legacy rejection with clientOpId echo.
 func TestClientOpID_HandlersProtobuf_MainPaths(t *testing.T) {
-	const uid int64 = 702
-	mockNoteSvc := new(mocks.MockNoteService)
-	mockFileSvc := new(mocks.MockFileService)
-	mockVaultSvc := new(mocks.MockVaultService)
-	mockNoteSvc.On("WithClient", mock.Anything, mock.Anything, mock.Anything).Return(mockNoteSvc)
-	mockFileSvc.On("WithClient", mock.Anything, mock.Anything, mock.Anything).Return(mockFileSvc)
-	mockVaultSvc.On("GetOrCreate", mock.Anything, uid, mock.Anything).Return(&domain.Vault{ID: 1}, nil)
-
-	testApp := newTestAppWithServices(&app.Services{
-		NoteService:  mockNoteSvc,
-		FileService:  mockFileSvc,
-		VaultService: mockVaultSvc,
-	})
+	testApp, _, h := setupVNextWSFixture(t, 702, true, "p:ws c:* f:note_rw,file_rw,config_rw", "v")
+	testApp.Config().App.TempPath = t.TempDir()
 	noteH := NewNoteWSHandler(testApp)
 	fileH := NewFileWSHandler(testApp)
-	h := newTestWSHarness(t, uid, "p:ws c:* f:note_rw,file_rw,config_rw", "", true, 2)
 	c := h.ServerConn
 	require.True(t, c.UseProtobuf())
 
-	// --- Protobuf NoteModify success ---
-	mockNoteSvc.On("UpdateCheckWithNote", mock.Anything, uid, mock.MatchedBy(func(r *dto.NoteUpdateCheckRequest) bool {
-		return r.Path == "pb-note.md"
-	})).Return("Create", (*domain.Note)(nil), (*dto.NoteDTO)(nil), nil).Once()
-	mockNoteSvc.On("ModifyOrCreate", mock.Anything, uid, mock.MatchedBy(func(r *dto.NoteModifyOrCreateRequest) bool {
-		return r.Path == "pb-note.md" && r.ClientOpID == "op-pb-note"
-	}), true, mock.Anything).Return(true, &dto.NoteDTO{
-		Path: "pb-note.md", PathHash: util.EncodeHash32("pb-note.md"), UpdatedTimestamp: 111,
-	}, nil).Once()
+	// --- Protobuf NoteCommit success ---
 	pbReq, err := proto.Marshal(&v1.NoteModifyOrCreateRequest{
-		Vault: "v1", Path: "pb-note.md", PathHash: util.EncodeHash32("pb-note.md"),
-		Content: "x", ContentHash: "ch", Ctime: 1, Mtime: 2, Context: "ctx-pb", ClientOpId: "op-pb-note",
+		Vault: "v", Path: "pb-note.md", PathHash: util.EncodeHash32("pb-note.md"),
+		Content: "x", ContentHash: util.EncodeHash32("x"), BaseHash: "absent",
+		Ctime: 1, Mtime: 2, Context: "ctx-pb", ClientOpId: "op-pb-note",
 	})
 	require.NoError(t, err)
-	noteH.NoteModify(c, &pkgapp.WebSocketMessage{Type: NoteReceiveModify, Data: pbReq})
+	noteH.NoteCommit(c, &pkgapp.WebSocketMessage{Type: NoteReceiveCommit, Data: pbReq})
 	f := h.Capture.nextFrame(t, 2*time.Second)
 	require.True(t, f.IsBinary)
-	require.Equal(t, string(NoteModifyAck), f.Action)
+	require.Equal(t, string(NoteCommitAck), f.Action)
 	var noteAck v1.NoteModifyAckMessage
 	require.NoError(t, proto.Unmarshal(f.PBResp.Data, &noteAck))
 	require.Equal(t, "pb-note.md", noteAck.GetPath())
 	require.Equal(t, "op-pb-note", noteAck.GetClientOpId())
 
-	// --- Protobuf legacy NoteModify (no clientOpId) ---
-	mockNoteSvc.On("UpdateCheckWithNote", mock.Anything, uid, mock.MatchedBy(func(r *dto.NoteUpdateCheckRequest) bool {
-		return r.Path == "pb-legacy.md"
-	})).Return("Create", (*domain.Note)(nil), (*dto.NoteDTO)(nil), nil).Once()
-	mockNoteSvc.On("ModifyOrCreate", mock.Anything, uid, mock.MatchedBy(func(r *dto.NoteModifyOrCreateRequest) bool {
-		return r.Path == "pb-legacy.md" && r.ClientOpID == ""
-	}), true, mock.Anything).Return(true, &dto.NoteDTO{
-		Path: "pb-legacy.md", PathHash: util.EncodeHash32("pb-legacy.md"), UpdatedTimestamp: 112,
-	}, nil).Once()
-	pbReq, err = proto.Marshal(&v1.NoteModifyOrCreateRequest{
-		Vault: "v1", Path: "pb-legacy.md", PathHash: util.EncodeHash32("pb-legacy.md"),
-		Content: "x", ContentHash: "ch", Ctime: 1, Mtime: 2, Context: "ctx-pb-legacy",
-	})
-	require.NoError(t, err)
-	noteH.NoteModify(c, &pkgapp.WebSocketMessage{Type: NoteReceiveModify, Data: pbReq})
-	f = h.Capture.nextFrame(t, 2*time.Second)
-	var legacyAck v1.NoteModifyAckMessage
-	require.NoError(t, proto.Unmarshal(f.PBResp.Data, &legacyAck))
-	require.Equal(t, "pb-legacy.md", legacyAck.GetPath())
-	require.Empty(t, legacyAck.GetClientOpId())
-
-	// --- Protobuf FileUploadCheck no-op ACK ---
+	// --- Protobuf legacy FileUploadCheck rejection preserves clientOpId ---
 	pbFileHash := util.EncodeHash32("pb-file.bin")
-	mockFileSvc.On("UploadCheck", mock.Anything, uid, mock.MatchedBy(func(r *dto.FileUpdateCheckRequest) bool {
-		return r.Path == "pb-file.bin" && r.ClientOpID == "op-pb-file"
-	})).Return("", &dto.FileDTO{Path: "pb-file.bin", PathHash: pbFileHash, UpdatedTimestamp: 445}, nil).Once()
 	pbReq, err = proto.Marshal(&v1.FileUploadCheckRequest{
-		Vault: "v1", Path: "pb-file.bin", PathHash: pbFileHash, ContentHash: "ch",
+		Vault: "v", Path: "pb-file.bin", PathHash: pbFileHash, ContentHash: "ch",
 		Size: 4, Ctime: 1, Mtime: 2, Context: "ctx-pb-file", ClientOpId: "op-pb-file",
 	})
 	require.NoError(t, err)
@@ -688,40 +488,38 @@ func TestClientOpID_HandlersProtobuf_MainPaths(t *testing.T) {
 	f = h.Capture.nextFrame(t, 2*time.Second)
 	require.True(t, f.IsBinary)
 	require.Equal(t, string(FileUploadAck), f.Action)
+	require.False(t, f.PBResp.Status)
 	var fileAck v1.FileUploadAckMessage
 	require.NoError(t, proto.Unmarshal(f.PBResp.Data, &fileAck))
 	require.Equal(t, "pb-file.bin", fileAck.GetPath())
 	require.Equal(t, "op-pb-file", fileAck.GetClientOpId())
-
-	mockNoteSvc.AssertExpectations(t)
-	mockFileSvc.AssertExpectations(t)
 }
 
 // TestClientOpID_InterceptorEchoesBothProtocols verifies vault/permission interception error
 // ACKs echo clientOpId in JSON and Protobuf, while compensating messages never leak it.
 func TestClientOpID_InterceptorEchoesBothProtocols(t *testing.T) {
 	// --- JSON vault-scope rejection ---
-	h := newTestWSHarness(t, 703, "p:ws c:* f:note_r", "vault-a", false, 2)
+	h := newTestWSHarness(t, 703, "p:ws c:* f:note_r", "vault-a", false, 3)
 	c := h.ServerConn
 	require.False(t, checkVaultAccess(c, &pkgapp.WebSocketMessage{
-		Type: FileReceiveUploadCheck,
+		Type: FileReceiveCommit,
 		Data: []byte(`{"vault":"vault-b","path":"image.jpg","context":"ctx-v","clientOpId":"op-vault-json"}`),
 	}, zap.NewNop()))
 	f := h.Capture.nextFrame(t, 2*time.Second)
-	require.Equal(t, string(FileUploadAck), f.Action)
+	require.Equal(t, string(FileCommitAck), f.Action)
 	require.Equal(t, code.ErrorAuthTokenScopeRestricted.Code(), f.Res.Code)
 	require.Equal(t, "op-vault-json", requireJSONDataMap(t, f)["clientOpId"])
 	require.Equal(t, "image.jpg", requireJSONDataMap(t, f)["path"])
 
-	// Legacy JSON vault rejection keeps the exact path-only data map.
+	// Legacy JSON vault rejection keeps the exact path-only data map when clientOpId is absent.
 	require.False(t, checkVaultAccess(c, &pkgapp.WebSocketMessage{
-		Type: FileReceiveUploadCheck,
+		Type: FileReceiveCommit,
 		Data: []byte(`{"vault":"vault-b","path":"legacy.jpg","context":"ctx-v"}`),
 	}, zap.NewNop()))
 	legacyFrame := h.Capture.nextFrame(t, 2*time.Second)
 	require.Equal(t, map[string]any{"path": "legacy.jpg"}, legacyFrame.Res.Data)
 
-	// --- JSON permission denial (does not leak opId into compensating NoteSyncModify) ---
+	// --- JSON permission denial on NoteCommit (does not leak opId into compensating NoteSyncModify) ---
 	mockNoteSvc := new(mocks.MockNoteService)
 	mockNoteSvc.On("WithClient", mock.Anything, mock.Anything, mock.Anything).Return(mockNoteSvc)
 	mockNoteSvc.On("Get", mock.Anything, int64(704), mock.MatchedBy(func(r *dto.NoteGetRequest) bool {
@@ -732,17 +530,22 @@ func TestClientOpID_InterceptorEchoesBothProtocols(t *testing.T) {
 	}, nil).Once()
 	appContainer := newTestAppWithServices(&app.Services{NoteService: mockNoteSvc})
 	interceptor := NewMessageInterceptor(appContainer)
-	hRBAC := newTestWSHarness(t, 704, "p:ws c:* f:note_r", "", false, 2)
+	hRBAC := newTestWSHarness(t, 704, "p:ws c:* f:note_r", "", false, 3)
 	cRBAC := hRBAC.ServerConn
 	raw, _ := stdjson.Marshal(dto.NoteModifyOrCreateRequest{
 		Vault: "v1", Path: "doc.md", PathHash: "ph-doc", Context: "ctx-rbac", ClientOpID: "op-rbac-json",
 	})
-	require.False(t, interceptor(cRBAC, &pkgapp.WebSocketMessage{Type: NoteReceiveModify, Data: raw}))
+	require.False(t, interceptor(cRBAC, &pkgapp.WebSocketMessage{Type: NoteReceiveCommit, Data: raw}))
 	fAck := hRBAC.Capture.nextFrame(t, 2*time.Second)
-	require.Equal(t, string(NoteModifyAck), fAck.Action)
+	require.Equal(t, string(NoteCommitAck), fAck.Action)
 	require.False(t, fAck.Res.Status)
 	require.Equal(t, "op-rbac-json", requireJSONDataMap(t, fAck)["clientOpId"])
 	require.Equal(t, "doc.md", requireJSONDataMap(t, fAck)["path"])
+	// Strict commits never trigger rollback. Only a denied legacy write
+	// from a reader should receive a separate, uncorrelated correction.
+	require.Empty(t, hRBAC.Capture.drainFrames(20*time.Millisecond))
+	require.False(t, interceptor(cRBAC, &pkgapp.WebSocketMessage{Type: NoteReceiveModify, Data: raw}))
+	require.Equal(t, NoteModifyAck, hRBAC.Capture.nextFrame(t, time.Second).Action)
 	fRePush := hRBAC.Capture.nextFrame(t, 2*time.Second)
 	require.Equal(t, string(NoteSyncModify), fRePush.Action)
 	require.NotContains(t, requireJSONDataMap(t, fRePush), "clientOpId")
@@ -752,34 +555,34 @@ func TestClientOpID_InterceptorEchoesBothProtocols(t *testing.T) {
 	mockNoteSvc.AssertExpectations(t)
 
 	// --- Protobuf vault-scope rejection ---
-	hPB := newTestWSHarness(t, 705, "p:ws c:* f:note_rw", "vault-a", true, 2)
+	hPB := newTestWSHarness(t, 705, "p:ws c:* f:note_rw", "vault-a", true, 3)
 	cPB := hPB.ServerConn
 	pbReq, err := proto.Marshal(&v1.NoteModifyOrCreateRequest{
 		Vault: "vault-b", Path: "secret.md", PathHash: "ph-s", Context: "ctx-pb-v", ClientOpId: "op-vault-pb",
 	})
 	require.NoError(t, err)
-	require.False(t, checkVaultAccess(cPB, &pkgapp.WebSocketMessage{Type: NoteReceiveModify, Data: pbReq}, zap.NewNop()))
+	require.False(t, checkVaultAccess(cPB, &pkgapp.WebSocketMessage{Type: NoteReceiveCommit, Data: pbReq}, zap.NewNop()))
 	fPB := hPB.Capture.nextFrame(t, 2*time.Second)
 	require.True(t, fPB.IsBinary)
-	require.Equal(t, string(NoteModifyAck), fPB.Action)
+	require.Equal(t, string(NoteCommitAck), fPB.Action)
 	var deniedAck v1.NoteModifyAckMessage
 	require.NoError(t, proto.Unmarshal(fPB.PBResp.Data, &deniedAck))
 	require.Equal(t, "secret.md", deniedAck.GetPath())
 	require.Equal(t, "op-vault-pb", deniedAck.GetClientOpId())
 
-	// Legacy Protobuf rejection leaves clientOpId empty.
+	// Protobuf rejection leaves clientOpId empty when request omits it.
 	pbLegacy, err := proto.Marshal(&v1.NoteModifyOrCreateRequest{
 		Vault: "vault-b", Path: "legacy-secret.md", PathHash: "ph-ls", Context: "ctx-pb-l",
 	})
 	require.NoError(t, err)
-	require.False(t, checkVaultAccess(cPB, &pkgapp.WebSocketMessage{Type: NoteReceiveModify, Data: pbLegacy}, zap.NewNop()))
+	require.False(t, checkVaultAccess(cPB, &pkgapp.WebSocketMessage{Type: NoteReceiveCommit, Data: pbLegacy}, zap.NewNop()))
 	fPBLegacy := hPB.Capture.nextFrame(t, 2*time.Second)
 	var legacyDenied v1.NoteModifyAckMessage
 	require.NoError(t, proto.Unmarshal(fPBLegacy.PBResp.Data, &legacyDenied))
 	require.Equal(t, "legacy-secret.md", legacyDenied.GetPath())
 	require.Empty(t, legacyDenied.GetClientOpId())
 
-	// --- Protobuf permission denial (error ACK echoes; NoteSyncModify re-push does not) ---
+	// --- Protobuf permission denial on NoteCommit ---
 	mockNoteSvcPB := new(mocks.MockNoteService)
 	mockNoteSvcPB.On("WithClient", mock.Anything, mock.Anything, mock.Anything).Return(mockNoteSvcPB)
 	mockNoteSvcPB.On("Get", mock.Anything, int64(706), mock.MatchedBy(func(r *dto.NoteGetRequest) bool {
@@ -790,20 +593,23 @@ func TestClientOpID_InterceptorEchoesBothProtocols(t *testing.T) {
 	}, nil).Once()
 	appContainerPB := newTestAppWithServices(&app.Services{NoteService: mockNoteSvcPB})
 	interceptorPB := NewMessageInterceptor(appContainerPB)
-	hRBACPB := newTestWSHarness(t, 706, "p:ws c:* f:note_r", "", true, 2)
+	hRBACPB := newTestWSHarness(t, 706, "p:ws c:* f:note_r", "", true, 3)
 	cRBACPB := hRBACPB.ServerConn
 	pbReq, err = proto.Marshal(&v1.NoteModifyOrCreateRequest{
 		Vault: "v1", Path: "doc.md", PathHash: "ph-doc", Context: "ctx-rbac-pb", ClientOpId: "op-rbac-pb",
 	})
 	require.NoError(t, err)
-	require.False(t, interceptorPB(cRBACPB, &pkgapp.WebSocketMessage{Type: NoteReceiveModify, Data: pbReq}))
+	require.False(t, interceptorPB(cRBACPB, &pkgapp.WebSocketMessage{Type: NoteReceiveCommit, Data: pbReq}))
 	fPBAck := hRBACPB.Capture.nextFrame(t, 2*time.Second)
-	require.Equal(t, string(NoteModifyAck), fPBAck.Action)
+	require.Equal(t, string(NoteCommitAck), fPBAck.Action)
 	require.False(t, fPBAck.PBResp.Status)
 	var rbacDenied v1.NoteModifyAckMessage
 	require.NoError(t, proto.Unmarshal(fPBAck.PBResp.Data, &rbacDenied))
 	require.Equal(t, "op-rbac-pb", rbacDenied.GetClientOpId())
 	require.Equal(t, "doc.md", rbacDenied.GetPath())
+	require.Empty(t, hRBACPB.Capture.drainFrames(20*time.Millisecond))
+	require.False(t, interceptorPB(cRBACPB, &pkgapp.WebSocketMessage{Type: NoteReceiveModify, Data: pbReq}))
+	require.Equal(t, NoteModifyAck, hRBACPB.Capture.nextFrame(t, time.Second).Action)
 	fPBMod := hRBACPB.Capture.nextFrame(t, 2*time.Second)
 	require.Equal(t, string(NoteSyncModify), fPBMod.Action)
 	require.False(t, bytes.Contains(fPBMod.Raw, []byte("op-rbac-pb")), "compensating NoteSyncModify must not carry clientOpId")
@@ -811,162 +617,45 @@ func TestClientOpID_InterceptorEchoesBothProtocols(t *testing.T) {
 	mockNoteSvcPB.AssertExpectations(t)
 }
 
-// TestClientOpID_FileUploadDelayedAckAndTombstone verifies clientOpId survives
-// FileUploadCheck -> upload session -> delayed FileUploadAck, including tombstone ACK.
-func TestClientOpID_FileUploadDelayedAckAndTombstone(t *testing.T) {
-	const uid int64 = 707
-	tempDir := t.TempDir()
-	mockFileSvc := new(mocks.MockFileService)
-	mockVaultSvc := new(mocks.MockVaultService)
-	mockFileSvc.On("WithClient", mock.Anything, mock.Anything, mock.Anything).Return(mockFileSvc)
-	mockVaultSvc.On("GetOrCreate", mock.Anything, uid, mock.Anything).Return(&domain.Vault{ID: 1}, nil)
-
-	pathHash := util.EncodeHash32("tomb.bin")
-	mockFileSvc.On("UploadCheck", mock.Anything, uid, mock.MatchedBy(func(r *dto.FileUpdateCheckRequest) bool {
-		return r.Path == "tomb.bin" && r.ClientOpID == "op-upload-tomb"
-	})).Return("Create", (*dto.FileDTO)(nil), nil).Once()
-	mockFileSvc.On("UploadComplete", mock.Anything, uid, mock.MatchedBy(func(r *dto.FileUpdateRequest) bool {
-		return r.Path == "tomb.bin"
-	})).Return(true, &dto.FileDTO{
-		Action: "delete", Path: "tomb.bin", PathHash: pathHash, UpdatedTimestamp: 999,
-	}, nil).Once()
-
-	testApp := newTestAppWithServices(&app.Services{
-		FileService:  mockFileSvc,
-		VaultService: mockVaultSvc,
-	})
-	testApp.Config().App.TempPath = tempDir
+// TestClientOpID_FileCommitDelayedAck verifies clientOpId survives
+// FileCommit -> upload session -> binary chunks -> FileCommitAck.
+func TestClientOpID_FileCommitDelayedAck(t *testing.T) {
+	testApp, _, h := setupVNextWSFixture(t, 707, false, "p:ws c:* f:file_rw", "v")
+	testApp.Config().App.TempPath = t.TempDir()
 	fileH := NewFileWSHandler(testApp)
-	h := newTestWSHarness(t, uid, "p:ws c:* f:file_rw", "", false, 2)
 	c := h.ServerConn
 
-	raw, _ := stdjson.Marshal(dto.FileUpdateCheckRequest{
-		Vault: "v1", Path: "tomb.bin", PathHash: pathHash, ContentHash: "ch-tomb",
-		Size: 4, Ctime: 1, Mtime: 2, Context: "ctx-up-tomb", ClientOpID: "op-upload-tomb",
+	payload := []byte("data")
+	pathHash := util.EncodeHash32("commit.bin")
+	sum := sha256.Sum256(payload)
+	manifest := fmt.Sprintf("%d:%x", len(payload), sum)
+	raw, _ := stdjson.Marshal(dto.NoteModifyOrCreateRequest{
+		Vault: "v", Path: "commit.bin", PathHash: pathHash, Content: manifest,
+		ContentHash: util.EncodeHash32(string(payload)), BaseHash: "absent",
+		Ctime: 1, Mtime: 2, Context: "ctx-up-commit", ClientOpID: "op-upload-commit",
 	})
-	fileH.FileUploadCheck(c, &pkgapp.WebSocketMessage{Type: FileReceiveUploadCheck, Data: raw})
+	fileH.FileCommit(c, &pkgapp.WebSocketMessage{Type: FileReceiveCommit, Data: raw})
 	uploadFrame := h.Capture.nextFrame(t, 2*time.Second)
 	require.Equal(t, string(FileUpload), uploadFrame.Action)
-	sessionID, ok := requireJSONDataMap(t, uploadFrame)["sessionId"].(string)
+	uploadData := requireJSONDataMap(t, uploadFrame)
+	sessionID, ok := uploadData["sessionId"].(string)
 	require.True(t, ok)
 	require.NotEmpty(t, sessionID)
+	require.Equal(t, "op-upload-commit", uploadData["clientOpId"])
 
 	sessRaw := c.Server.GetSession(c.UserID(), sessionID)
 	require.NotNil(t, sessRaw)
 	sess := sessRaw.(*FileUploadBinaryChunkSession)
 	sess.mu.Lock()
-	require.Equal(t, "op-upload-tomb", sess.ClientOpID)
+	require.Equal(t, "op-upload-commit", sess.ClientOpID)
 	sess.mu.Unlock()
 
-	fileH.FileUploadChunkBinary(c, makeBinaryChunkPacket(sessionID, 0, []byte("data")))
+	fileH.FileUploadChunkBinary(c, makeBinaryChunkPacket(sessionID, 0, payload))
 	fAck := h.Capture.nextFrame(t, 2*time.Second)
-	require.Equal(t, string(FileUploadAck), fAck.Action)
+	require.Equal(t, string(FileCommitAck), fAck.Action)
+	require.True(t, fAck.Res.Status)
 	ackData := requireJSONDataMap(t, fAck)
-	require.Equal(t, "tomb.bin", ackData["path"])
-	require.Equal(t, "op-upload-tomb", ackData["clientOpId"])
-	fDelete := h.Capture.nextFrame(t, 2*time.Second)
-	require.Equal(t, string(FileSyncDelete), fDelete.Action)
-	require.NotContains(t, requireJSONDataMap(t, fDelete), "clientOpId")
+	require.Equal(t, "commit.bin", ackData["path"])
+	require.Equal(t, "op-upload-commit", ackData["clientOpId"])
 	require.Nil(t, c.Server.GetSession(c.UserID(), sessionID))
-	mockFileSvc.AssertExpectations(t)
-}
-
-// TestClientOpID_FileUploadCompensatingRename verifies the delayed FileUploadAck after a
-// compensating rename keeps the upload's clientOpId, while FileRenameAck keeps the rename's.
-func TestClientOpID_FileUploadCompensatingRename(t *testing.T) {
-	const uid int64 = 708
-	tempDir := t.TempDir()
-	mockFileSvc := new(mocks.MockFileService)
-	mockVaultSvc := new(mocks.MockVaultService)
-	mockFileSvc.On("WithClient", mock.Anything, mock.Anything, mock.Anything).Return(mockFileSvc)
-	mockVaultSvc.On("GetOrCreate", mock.Anything, uid, mock.Anything).Return(&domain.Vault{ID: 1}, nil)
-
-	oldHash := util.EncodeHash32("old.png")
-	newHash := util.EncodeHash32("new.png")
-	inUploadComplete := make(chan struct{})
-	releaseUploadComplete := make(chan struct{})
-
-	mockFileSvc.On("UploadComplete", mock.Anything, uid, mock.MatchedBy(func(r *dto.FileUpdateRequest) bool {
-		return r.Vault == "vault-a" && r.Path == "old.png"
-	})).Run(func(args mock.Arguments) {
-		close(inUploadComplete)
-		<-releaseUploadComplete
-	}).Return(true, &dto.FileDTO{
-		Path: "old.png", PathHash: oldHash, ContentHash: "ch1", Size: 4, UpdatedTimestamp: 1000,
-	}, nil).Once()
-
-	// FileRename handler arrives while UploadComplete is in flight: DB record not committed yet.
-	mockFileSvc.On("Rename", mock.Anything, uid, mock.MatchedBy(func(r *dto.FileRenameRequest) bool {
-		return r.Vault == "vault-a" && r.OldPath == "old.png" && r.Path == "new.png"
-	})).Return((*dto.FileDTO)(nil), (*dto.FileDTO)(nil), code.ErrorFileNotFound).Once()
-
-	// Compensating Rename triggered by UploadComplete succeeds.
-	var compensatingCalled atomic.Bool
-	mockFileSvc.On("Rename", mock.Anything, uid, mock.MatchedBy(func(r *dto.FileRenameRequest) bool {
-		return r.Vault == "vault-a" && r.OldPath == "old.png" && r.Path == "new.png"
-	})).Run(func(args mock.Arguments) {
-		compensatingCalled.Store(true)
-	}).Return(
-		&dto.FileDTO{Path: "old.png", PathHash: oldHash},
-		&dto.FileDTO{Path: "new.png", PathHash: newHash, ContentHash: "ch1", Size: 4, UpdatedTimestamp: 2000},
-		nil,
-	).Once()
-
-	testApp := newTestAppWithServices(&app.Services{
-		FileService:  mockFileSvc,
-		VaultService: mockVaultSvc,
-	})
-	fileH := NewFileWSHandler(testApp)
-	h := newTestWSHarness(t, uid, "p:ws c:* f:file_rw", "", false, 2)
-	c := h.ServerConn
-
-	sessID := uuid.New().String()
-	sess := &FileUploadBinaryChunkSession{
-		ID:             sessID,
-		Vault:          "vault-a",
-		Path:           "old.png",
-		PathHash:       oldHash,
-		ContentHash:    "ch1",
-		Size:           4,
-		ChunkSize:      4,
-		TotalChunks:    1,
-		SavePath:       filepath.Join(tempDir, "old.tmp"),
-		CreatedAt:      time.Now(),
-		inflightChunks: make(map[uint32]struct{}),
-		uploadedChunks: make(map[uint32]struct{}),
-		Context:        "ctx-up-comp",
-		ClientOpID:     "op-upload-comp",
-	}
-	c.Server.SetSession(c.UserID(), sessID, sess)
-
-	uploadDone := make(chan struct{})
-	go func() {
-		defer close(uploadDone)
-		fileH.FileUploadChunkBinary(c, makeBinaryChunkPacket(sessID, 0, []byte("data")))
-	}()
-	<-inUploadComplete
-
-	rawRename, _ := stdjson.Marshal(dto.FileRenameRequest{
-		Vault: "vault-a", Path: "new.png", PathHash: newHash,
-		OldPath: "old.png", OldPathHash: oldHash, Context: "ctx-rn", ClientOpID: "op-rename",
-	})
-	fileH.FileRename(c, &pkgapp.WebSocketMessage{Type: FileReceiveRename, Data: rawRename})
-	fRenameAck := h.Capture.nextFrame(t, 2*time.Second)
-	require.Equal(t, string(FileRenameAck), fRenameAck.Action)
-	renameData := requireJSONDataMap(t, fRenameAck)
-	require.Equal(t, "new.png", renameData["path"])
-	require.Equal(t, "op-rename", renameData["clientOpId"])
-
-	close(releaseUploadComplete)
-	<-uploadDone
-	require.True(t, compensatingCalled.Load(), "UploadComplete must run compensating Rename")
-
-	fUploadAck := h.Capture.nextFrame(t, 2*time.Second)
-	require.Equal(t, string(FileUploadAck), fUploadAck.Action)
-	uploadData := requireJSONDataMap(t, fUploadAck)
-	require.Equal(t, "new.png", uploadData["path"])
-	require.Equal(t, "op-upload-comp", uploadData["clientOpId"], "delayed ACK must keep upload clientOpId, not rename's")
-	require.NotEqual(t, "op-rename", uploadData["clientOpId"])
-
-	mockFileSvc.AssertExpectations(t)
 }

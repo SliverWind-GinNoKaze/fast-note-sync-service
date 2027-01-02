@@ -3,6 +3,7 @@ package websocket_router
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -174,10 +175,10 @@ func newTestWSHarness(t *testing.T, uid int64, scope, vaults string, useProtobuf
 	if useProtobuf {
 		wsURL += "&protocol=protobuf"
 		if protoVersion >= 2 {
-			wsURL += "&pv=2&pb=1"
+			wsURL += fmt.Sprintf("&pv=%d&pb=1", protoVersion)
 		}
 	} else if protoVersion >= 2 {
-		wsURL += "&pv=2&pb=0"
+		wsURL += fmt.Sprintf("&pv=%d&pb=0", protoVersion)
 	}
 
 	capH := newCaptureClientHandler()

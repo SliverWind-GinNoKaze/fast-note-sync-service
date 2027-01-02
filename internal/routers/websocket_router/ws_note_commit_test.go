@@ -12,6 +12,7 @@ import (
 	v1 "github.com/haierkeys/fast-note-sync-service/internal/proto/v1"
 	"github.com/haierkeys/fast-note-sync-service/internal/service"
 	pkgapp "github.com/haierkeys/fast-note-sync-service/pkg/app"
+	"github.com/haierkeys/fast-note-sync-service/pkg/code"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 )
@@ -40,7 +41,7 @@ func TestNoteCommitWire(t *testing.T) {
 			stub := new(commitStub)
 			a := newTestAppWithServices(&app.Services{NoteService: stub})
 			h := NewNoteWSHandler(a)
-			ws := newTestWSHarness(t, 517, "p:ws c:* f:note_w", "", pb, 2)
+			ws := newTestWSHarness(t, 517, "p:ws c:* f:note_w", "", pb, 3)
 			p := &v1.NoteModifyOrCreateRequest{Vault: "v", Path: "a.md", BaseHash: "absent", ClientOpId: "dev.1", Context: "ctx"}
 			raw, err := json.Marshal(p)
 			if pb {
@@ -77,19 +78,42 @@ func TestNoteCommitWire(t *testing.T) {
 					}
 				}
 			}
-			h.NoteCommit(ws.ServerConn, msg)
-			read(NoteCommitAck, false, "NOTE_COMMIT_DISABLED")
-			a.Config().Server.RequireNoteCommit = true
+
+			// Legacy NoteModify is always rejected without mutating NoteService.
 			h.NoteModify(ws.ServerConn, &pkgapp.WebSocketMessage{Type: NoteReceiveModify, Data: raw})
 			read(NoteModifyAck, false, "NOTE_COMMIT_REQUIRED")
 			require.Zero(t, stub.calls)
+
+			// Strict NoteCommit succeeds on first call and reports REVISION_CHANGED on second.
 			h.NoteCommit(ws.ServerConn, msg)
 			read(NoteCommitAck, true, "")
 			h.NoteCommit(ws.ServerConn, msg)
 			read(NoteCommitAck, false, "REVISION_CHANGED")
-			denied := newTestWSHarness(t, 518, "p:ws c:* f:note_r", "", pb, 2)
+
+			// Read-only pv=3 token is denied by RBAC on NoteCommitAck.
+			denied := newTestWSHarness(t, 518, "p:ws c:* f:note_r", "", pb, 3)
 			require.False(t, NewMessageInterceptor(a)(denied.ServerConn, msg))
-			require.Equal(t, NoteCommitAck, denied.Capture.nextFrame(t, time.Second).Action)
+			deniedFrame := denied.Capture.nextFrame(t, time.Second)
+			require.Equal(t, NoteCommitAck, deniedFrame.Action)
+			if pb {
+				require.Equal(t, int32(code.ErrorAuthTokenScopeRestricted.Code()), deniedFrame.PBResp.Code)
+			} else {
+				require.Equal(t, code.ErrorAuthTokenScopeRestricted.Code(), deniedFrame.Res.Code)
+			}
+
+			// Outdated pv=2 client is rejected by version gate with code 316.
+			oldPV := newTestWSHarness(t, 519, "p:ws c:* f:note_w", "", pb, 2)
+			require.False(t, NewMessageInterceptor(a)(oldPV.ServerConn, msg))
+			oldFrame := oldPV.Capture.nextFrame(t, time.Second)
+			require.Equal(t, NoteCommitAck, oldFrame.Action)
+			if pb {
+				require.Equal(t, int32(code.ErrorClientVersionTooOld.Code()), oldFrame.PBResp.Code)
+				require.Equal(t, "PROTOCOL_VERSION_TOO_OLD", oldFrame.PBResp.Details)
+			} else {
+				require.Equal(t, code.ErrorClientVersionTooOld.Code(), oldFrame.Res.Code)
+				require.Equal(t, "PROTOCOL_VERSION_TOO_OLD", oldFrame.Res.Details)
+			}
+
 			require.True(t, isVaultScopedAction(NoteReceiveCommit))
 		})
 	}

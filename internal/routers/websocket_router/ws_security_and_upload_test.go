@@ -47,19 +47,21 @@ func TestTriggerRePush_DoesNotLeakWithoutReadPerm(t *testing.T) {
 	require.NoError(t, err)
 
 	// file_r-only token has neither note_w nor note_r: must receive denial only, never NoteSyncModify
-	hFileOnly := newTestWSHarness(t, 1, "p:ws c:* f:file_r", "v", false, 2)
+	hFileOnly := newTestWSHarness(t, 1, "p:ws c:* f:file_r", "v", false, 3)
 	interceptor := NewMessageInterceptor(a)
 	rawMod, _ := json.Marshal(dto.NoteModifyOrCreateRequest{
 		Vault: "v", Path: "secret.md", PathHash: util.EncodeHash32("secret.md"),
-		Content: "x", ContentHash: util.EncodeHash32("x"),
+		Content: "x", ContentHash: util.EncodeHash32("x"), BaseHash: "absent", ClientOpID: "op-sec-1",
 	})
-	require.False(t, interceptor(hFileOnly.ServerConn, &pkgapp.WebSocketMessage{Type: "NoteModify", Data: rawMod}))
-	f1 := hFileOnly.Capture.nextFrame(t, time.Second)
-	require.False(t, f1.Res.Status)
-	select {
-	case unexpected := <-hFileOnly.Capture.frames:
-		t.Fatalf("token without note_r must not receive triggerRePush frame, got %s", unexpected.Action)
-	case <-time.After(150 * time.Millisecond):
+	for _, action := range []string{NoteReceiveCommit, NoteReceiveModify} {
+		require.False(t, interceptor(hFileOnly.ServerConn, &pkgapp.WebSocketMessage{Type: action, Data: rawMod}))
+		f1 := hFileOnly.Capture.nextFrame(t, time.Second)
+		require.False(t, f1.Res.Status)
+		select {
+		case unexpected := <-hFileOnly.Capture.frames:
+			t.Fatalf("token without note_r must not receive triggerRePush frame for %s, got %s", action, unexpected.Action)
+		case <-time.After(150 * time.Millisecond):
+		}
 	}
 }
 
@@ -70,7 +72,7 @@ func TestFileUploadSessionCreate_EvictsClosedOwnerButBlocksLiveConcurrent(t *tes
 	a.Config().App.UploadSessionTimeout = "1d"
 	a.Config().App.TempPath = "storage/temp"
 
-	h1 := newTestWSHarness(t, 1, "p:ws c:* f:file_rw", "v", false, 2)
+	h1 := newTestWSHarness(t, 1, "p:ws c:* f:file_rw", "v", false, 3)
 	fileH := NewFileWSHandler(a)
 	cmd1 := &dto.NoteModifyOrCreateRequest{
 		Vault: "v", Path: "big.bin", PathHash: util.EncodeHash32("big.bin"),

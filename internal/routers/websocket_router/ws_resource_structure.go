@@ -19,10 +19,6 @@ func (h *WSHandler) ResourceStructureCommit(c *pkgapp.WebsocketClient, msg *pkga
 		fail(code.ErrorInvalidParams)
 		return
 	}
-	if cfg := h.App.Config(); cfg == nil || !cfg.Server.ResourceCommitEnabled() {
-		fail(code.ErrorInvalidParams.WithDetails("RESOURCE_COMMIT_DISABLED"))
-		return
-	}
 	var backend any
 	switch msg.Type {
 	case FileReceiveCommitDelete, FileReceiveCommitRename:
