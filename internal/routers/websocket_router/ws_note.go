@@ -77,7 +77,7 @@ func (h *NoteWSHandler) NoteModify(c *pkgapp.WebsocketClient, msg *pkgapp.WebSoc
 		h.respondErrorWithData(c, code.ErrorInvalidParams.WithDetails(errs.ErrorsToString()), errs, errs.MapsToString(), "websocket_router.note.NoteModify.BindAndValid", msg)
 		return
 	}
-	if cfg := h.App.Config(); cfg != nil && cfg.Server.RequireNoteCommit {
+	if cfg := h.App.Config(); cfg != nil && cfg.Server.NoteCommitRequired() {
 		c.ToResponse(code.ErrorInvalidParams.WithDetails("NOTE_COMMIT_REQUIRED").WithVault(params.Vault).WithContext(params.Context).WithPath(params.Path).WithClientOpID(params.ClientOpID), NoteModifyAck)
 		return
 	}
@@ -833,7 +833,7 @@ func (h *NoteWSHandler) NoteSync(c *pkgapp.WebsocketClient, msg *pkgapp.WebSocke
 		h.respondErrorWithData(c, code.ErrorInvalidParams.WithDetails(errs.ErrorsToString()), errs, errs.MapsToString(), "websocket_router.note.NoteSync.BindAndValid", msg)
 		return
 	}
-	if cfg := h.App.Config(); cfg != nil && cfg.Server.RequireNoteCommit && params.Direction != syncPull {
+	if cfg := h.App.Config(); cfg != nil && cfg.Server.NoteCommitRequired() && params.Direction != syncPull {
 		c.ToResponse(code.ErrorInvalidParams.WithDetails("STRICT_SYNC_READ_ONLY").WithContext(params.Context).WithVault(params.Vault), msg.Type)
 		return
 	}

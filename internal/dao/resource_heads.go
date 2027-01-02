@@ -22,23 +22,27 @@ func (d *Dao) GetResourceHeads(ctx context.Context, uid, vaultID int64, kind str
 		return nil, nil
 	}
 	var table schema.Tabler
-	var keyPrefix string
+	var keyPrefix, modelName string
 	var location func(int64) string
 
 	switch kind {
 	case "note":
+		modelName = "Note"
 		table = &model.Note{}
 		keyPrefix = "user_"
 		location = func(id int64) string { return filepath.Join(d.GetNoteFolderPath(uid, id), "content.txt") }
 	case "setting":
+		modelName = "Setting"
 		table = &model.Setting{}
 		keyPrefix = "user_setting_"
 		location = func(id int64) string { return filepath.Join(d.GetSettingFolderPath(uid, id), "content.txt") }
 	case "file":
+		modelName = "File"
 		table = &model.File{}
 		keyPrefix = "user_file_"
 		location = func(id int64) string { return filepath.Join(d.GetFileFolderPath(uid, id), "file.dat") }
 	case "folder":
+		modelName = "Folder"
 		table = &model.Folder{}
 		keyPrefix = "user_folder_"
 	default:
@@ -46,20 +50,9 @@ func (d *Dao) GetResourceHeads(ctx context.Context, uid, vaultID int64, kind str
 	}
 
 	key := fmt.Sprintf("%s%d", keyPrefix, uid)
-	db := d.ResolveDB(key)
-	if db == nil {
-		return nil, fmt.Errorf("failed to resolve database for %s", key)
-	}
-	// Ensure base table exists so querying a fresh tenant returns "absent" rather than SQL no-such-table.
-	switch kind {
-	case "note":
-		NewNoteRepository(d).(*noteRepository).note(uid)
-	case "setting":
-		NewSettingRepository(d).(*settingRepository).setting(uid)
-	case "file":
-		NewFileRepository(d).(*fileRepository).file(uid)
-	case "folder":
-		NewFolderRepository(d).(*folderRepository).folder(uid)
+	db := d.modelDB(key, modelName)
+	if db.Error != nil {
+		return nil, db.Error
 	}
 
 	heads := make([]domain.ResourceHead, len(paths))
@@ -128,6 +121,21 @@ func lookupHeadRows(db *gorm.DB, table schema.Tabler, vaultID int64, kind string
 		columns += ", size, content_hash"
 	}
 	const predicate = "vault_id = ? AND (path_hash = ? OR path = ?)"
+	// MySQL can scan both prefix indexes for a single OR predicate.
+	// Split the probes just as in a batch, excluding the same row twice.
+	if len(heads) == 1 && kind == "setting" && db.Name() == "mysql" {
+		h := heads[0]
+		base := "SELECT " + columns + " FROM " + db.Statement.Quote(table.TableName()) + " WHERE vault_id = ? AND "
+		var candidates []resourceHead
+		err := db.Raw(base+"path_hash = ? UNION ALL "+base+"path = ? AND (path_hash IS NULL OR path_hash <> ?) LIMIT 2", vaultID, h.PathHash, vaultID, h.Path, h.PathHash).Find(&candidates).Error
+		if err != nil {
+			return nil, err
+		}
+		for i := range candidates {
+			match(0, &candidates[i])
+		}
+		return rows, nil
+	}
 	if len(heads) > 1 && len(heads) <= domain.MaxResourceHeadsBatch {
 		limit := 2*len(heads) + 1 // A truncated result cannot prove that a key is unique.
 		switch db.Dialector.Name() {

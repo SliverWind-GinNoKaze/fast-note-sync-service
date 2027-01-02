@@ -85,8 +85,12 @@ func LoadConfig(f string) (*AppConfig, string, error) {
 	if c.Database.Type == "" {
 		c.Database.Type = "sqlite"
 	}
-	// Enable vNext commit protocol in hybrid transition mode by default on loaded configs,
-	// while preserving legacy client compatibility unless require-*-commit is explicitly enabled.
+	// Production entry point on the experiment branch. Keep the legacy
+	// settings intact so switching binaries does not persist a protocol change.
+	if c.Server.EnableCommitProtocol != nil && !*c.Server.EnableCommitProtocol {
+		return nil, realpath, errors.New("experimental sync requires server.enable-commit-protocol, use the previous build for legacy sync")
+	}
+	c.Server.CommitOnly = true
 	if c.Server.EnableCommitProtocol == nil {
 		c.Server.EnableCommitProtocol = util.Ptr(true)
 	}

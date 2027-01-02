@@ -885,7 +885,7 @@ func (h *FileWSHandler) FileSync(c *pkgapp.WebsocketClient, msg *pkgapp.WebSocke
 		h.respondErrorWithData(c, code.ErrorInvalidParams.WithDetails(errs.ErrorsToString()), errs, errs.MapsToString(), "websocket_router.file.FileSync.BindAndValid", msg)
 		return
 	}
-	if cfg := h.App.Config(); cfg != nil && cfg.Server.RequireResourceCommit && params.Direction != syncPull {
+	if cfg := h.App.Config(); cfg != nil && cfg.Server.ResourceCommitRequired() && params.Direction != syncPull {
 		c.ToResponse(code.ErrorInvalidParams.WithDetails("STRICT_SYNC_READ_ONLY").WithContext(params.Context).WithVault(params.Vault), msg.Type)
 		return
 	}
@@ -1328,7 +1328,7 @@ func (h *FileWSHandler) handleFileUploadSessionCreate(c *pkgapp.WebsocketClient,
 	if len(strict) > 0 {
 		cmd = strict[0]
 	}
-	if cfg := h.App.Config(); cfg != nil && cfg.Server.RequireResourceCommit && cmd == nil {
+	if cfg := h.App.Config(); cfg != nil && cfg.Server.ResourceCommitRequired() && cmd == nil {
 		return nil, code.ErrorInvalidParams.WithDetails("FILE_COMMIT_REQUIRED")
 	}
 	uidStr := c.UserID()

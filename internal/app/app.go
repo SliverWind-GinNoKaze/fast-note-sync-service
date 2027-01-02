@@ -374,10 +374,10 @@ func (a *App) SyncProtocolPolicy() pkgapp.SyncProtocolPolicy {
 	return pkgapp.SyncProtocolPolicy{
 		NoteCommitEnabled:     srv.NoteCommitEnabled(),
 		ResourceCommitEnabled: srv.ResourceCommitEnabled(),
-		RequireNoteCommit:     srv.RequireNoteCommit,
-		RequireResourceCommit: srv.RequireResourceCommit,
+		RequireNoteCommit:     srv.NoteCommitRequired(),
+		RequireResourceCommit: srv.ResourceCommitRequired(),
 		MinClientVersion:      srv.MinClientVersion,
-		MinProtocolVersion:    srv.MinProtocolVersion,
+		MinProtocolVersion:    srv.ProtocolFloor(),
 	}
 }
 

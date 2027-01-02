@@ -270,3 +270,28 @@ func TestLoadConfigPasswordLoginDefaultsAndExplicitFalse(t *testing.T) {
 		require.True(t, cfg.User.PasswordLoginEnabled())
 	})
 }
+
+func TestExperimentalProtocolPolicy(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	for _, test := range []struct {
+		config string
+		floor  int
+	}{
+		{"server: {}", 3},
+		{"server: {min-protocol-version: 5}", 5},
+		{"server: {enable-commit-protocol: false}", 0},
+	} {
+		require.NoError(t, os.WriteFile(path, []byte(test.config), 0600))
+		cfg, _, err := LoadConfig(path)
+		if test.floor == 0 {
+			require.ErrorContains(t, err, "enable-commit-protocol")
+			continue
+		}
+		require.NoError(t, err)
+		require.Equal(t, test.floor, cfg.Server.ProtocolFloor())
+		require.True(t, cfg.Server.NoteCommitRequired())
+		require.True(t, cfg.Server.ResourceCommitRequired())
+		require.False(t, cfg.Server.RequireNoteCommit)
+		require.False(t, cfg.Server.RequireResourceCommit)
+	}
+}

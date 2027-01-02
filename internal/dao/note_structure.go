@@ -27,7 +27,9 @@ func (r *noteRepository) CommitStructure(ctx context.Context, uid int64, opID, e
 	var source *domain.Note
 	var replay bool
 	err := r.dao.ExecuteWriteWithRetry(ctx, uid, r, func(db *gorm.DB) error {
-		r.note(uid)
+		if err := r.dao.ensureModel(db, r.GetKey(uid), "Note"); err != nil {
+			return err
+		}
 		attemptTarget := target
 		attemptReceipt := receipt
 		var attemptSource *domain.Note

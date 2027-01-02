@@ -575,12 +575,12 @@ func allowLegacyAction(a *app.App, c *pkgapp.WebsocketClient, msg *pkgapp.WebSoc
 	}
 	cfg := a.Config().Server
 	switch msg.Type {
-	case NoteReceiveDelete, NoteReceiveRename:
-		if !cfg.RequireNoteCommit {
+	case NoteReceiveModify, NoteReceiveDelete, NoteReceiveRename:
+		if !cfg.NoteCommitRequired() {
 			return true
 		}
 	case FileReceiveUploadCheck, SettingReceiveModify, FolderReceiveModify, FileReceiveDelete, FileReceiveRename, FolderReceiveDelete, FolderReceiveRename, SettingReceiveDelete, SettingReceiveClear:
-		if !cfg.RequireResourceCommit {
+		if !cfg.ResourceCommitRequired() {
 			return true
 		}
 	default:

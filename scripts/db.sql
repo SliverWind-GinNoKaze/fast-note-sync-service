@@ -158,13 +158,13 @@ CREATE TABLE "setting" (
     "updated_at" datetime DEFAULT NULL
 );
 
-CREATE INDEX "idx_setting_id_path_hash" ON "setting" ("id", "path_hash" DESC);
+CREATE INDEX "idx_setting_vault_path_hash" ON "setting" ("vault_id", "path_hash");
 
 CREATE INDEX "idx_setting_id_updated_at" ON "setting" ("id", "updated_at" DESC);
 
 CREATE INDEX "idx_setting_id_updated_timestamp" ON "setting" ("id", "updated_timestamp" DESC);
 
-CREATE INDEX `idx_setting_id_path` ON `setting`(`id`, `path`);
+CREATE INDEX `idx_setting_vault_path` ON `setting`(`vault_id`, `path`);
 
 DROP TABLE IF EXISTS "user_share";
 

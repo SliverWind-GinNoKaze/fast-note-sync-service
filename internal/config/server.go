@@ -3,6 +3,9 @@ package config
 // ServerConfig server configuration
 // ServerConfig 服务器配置
 type ServerConfig struct {
+	// Runtime policy of the experimental binary. Never overwrite a previous
+	// release's on-disk compatibility settings when saving unrelated changes.
+	CommitOnly bool `yaml:"-" json:"-"`
 	// EnableCommitProtocol enables vNext conditional commit actions (NoteCommit, SettingCommit,
 	// FileCommit, FolderCommit, and structural *Delete/*Rename) alongside legacy actions during
 	// transition windows. LoadConfig defaults this to true when omitted; explicit false disables it.
@@ -63,15 +66,24 @@ type ServerConfig struct {
 
 // NoteCommitEnabled reports whether vNext note commit actions are accepted on this server.
 func (c ServerConfig) NoteCommitEnabled() bool {
-	return c.RequireNoteCommit || (c.EnableCommitProtocol != nil && *c.EnableCommitProtocol)
+	return c.NoteCommitRequired() || (c.EnableCommitProtocol != nil && *c.EnableCommitProtocol)
 }
 
 // ResourceCommitEnabled reports whether vNext setting/file/folder commit actions are accepted on this server.
 func (c ServerConfig) ResourceCommitEnabled() bool {
-	return c.RequireResourceCommit || (c.EnableCommitProtocol != nil && *c.EnableCommitProtocol)
+	return c.ResourceCommitRequired() || (c.EnableCommitProtocol != nil && *c.EnableCommitProtocol)
 }
 
 // CommitProtocolEnabled reports whether any vNext commit protocol domain is enabled.
 func (c ServerConfig) CommitProtocolEnabled() bool {
 	return c.NoteCommitEnabled() || c.ResourceCommitEnabled()
+}
+
+func (c ServerConfig) NoteCommitRequired() bool     { return c.CommitOnly || c.RequireNoteCommit }
+func (c ServerConfig) ResourceCommitRequired() bool { return c.CommitOnly || c.RequireResourceCommit }
+func (c ServerConfig) ProtocolFloor() int {
+	if c.CommitOnly {
+		return max(3, c.MinProtocolVersion)
+	}
+	return c.MinProtocolVersion
 }

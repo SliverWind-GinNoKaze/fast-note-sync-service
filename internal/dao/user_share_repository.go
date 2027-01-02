@@ -42,10 +42,7 @@ func init() {
 // userShare gets the share query object
 // userShare 获取分享查询对象
 func (r *userShareRepository) userShare(uid int64) *query.Query {
-	key := r.GetKey(uid)
-	return r.dao.QueryWithOnceInit(func(g *gorm.DB) {
-		model.AutoMigrate(g, "UserShare")
-	}, key+"#userShare", key)
+	return query.Use(r.dao.modelDB(r.GetKey(uid), "UserShare"))
 }
 
 // toDomain converts database model to domain model

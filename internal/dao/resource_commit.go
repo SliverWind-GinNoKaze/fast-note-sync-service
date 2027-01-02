@@ -17,7 +17,7 @@ import (
 
 type resourceMutation func(*gorm.DB, *resourceWrite, *domain.CommittedResource) error
 
-func (d *Dao) commitResource(ctx context.Context, uid int64, repo daoDBCustomKey, action string, p domain.ResourceCommit, prepare func(), mutate resourceMutation) (domain.CommittedResource, error) {
+func (d *Dao) commitResource(ctx context.Context, uid int64, repo daoDBCustomKey, action string, p domain.ResourceCommit, modelName string, mutate resourceMutation) (domain.CommittedResource, error) {
 	fields := []string{p.Path, p.Expected, p.Content, p.ContentHash}
 	if p.OldPath != "" {
 		fields = append(fields, p.OldPath)
@@ -28,8 +28,8 @@ func (d *Dao) commitResource(ctx context.Context, uid int64, repo daoDBCustomKey
 	receipt := operationReceipt(uid, p.VaultID, p.OpID, action, p.Ctime, p.Mtime, fields...)
 	var result domain.CommittedResource
 	err := d.ExecuteWriteWithRetry(ctx, uid, repo, func(db *gorm.DB) error {
-		if prepare != nil {
-			prepare()
+		if err := d.ensureModel(db, repo.GetKey(uid), modelName); err != nil {
+			return err
 		}
 		attemptReceipt := receipt
 		var attemptResult domain.CommittedResource
@@ -191,7 +191,7 @@ func conditionalHead(tx *gorm.DB, table any, kind string, p domain.ResourceCommi
 }
 
 func (r *settingRepository) CommitResource(ctx context.Context, uid int64, p domain.ResourceCommit) (domain.CommittedResource, error) {
-	return r.dao.commitResource(ctx, uid, r, "SettingCommit/1", p, func() { r.setting(uid) }, func(tx *gorm.DB, w *resourceWrite, res *domain.CommittedResource) error {
+	return r.dao.commitResource(ctx, uid, r, "SettingCommit/1", p, "Setting", func(tx *gorm.DB, w *resourceWrite, res *domain.CommittedResource) error {
 		location := func(id int64) string { return filepath.Join(r.dao.GetSettingFolderPath(uid, id), "content.txt") }
 		old, err := conditionalHead(tx, &model.Setting{}, "setting", p, location, true)
 		if err != nil {
@@ -221,7 +221,7 @@ func (r *settingRepository) CommitResource(ctx context.Context, uid int64, p dom
 }
 
 func (r *fileRepository) CommitResource(ctx context.Context, uid int64, p domain.ResourceCommit) (domain.CommittedResource, error) {
-	return r.dao.commitResource(ctx, uid, r, "FileCommit/1", p, func() { r.file(uid) }, func(tx *gorm.DB, w *resourceWrite, res *domain.CommittedResource) error {
+	return r.dao.commitResource(ctx, uid, r, "FileCommit/1", p, "File", func(tx *gorm.DB, w *resourceWrite, res *domain.CommittedResource) error {
 		location := func(id int64) string { return filepath.Join(r.dao.GetFileFolderPath(uid, id), "file.dat") }
 		// Validate precondition BEFORE requesting attachment chunks so stale revisions
 		// fail fast with ConflictSnapshot instead of wasting upload bandwidth.
@@ -259,7 +259,7 @@ func (r *fileRepository) CommitResource(ctx context.Context, uid int64, p domain
 }
 
 func (r *folderRepository) CommitResource(ctx context.Context, uid int64, p domain.ResourceCommit) (domain.CommittedResource, error) {
-	return r.Dao.commitResource(ctx, uid, r, "FolderCommit/1", p, func() { r.folder(uid) }, func(tx *gorm.DB, _ *resourceWrite, res *domain.CommittedResource) error {
+	return r.Dao.commitResource(ctx, uid, r, "FolderCommit/1", p, "Folder", func(tx *gorm.DB, _ *resourceWrite, res *domain.CommittedResource) error {
 		_, isTombExpected := domain.ParseTombstoneRevision(p.Expected)
 		if p.Expected != "absent" && !isTombExpected {
 			return &domain.PreconditionError{Cause: "invalid_target", Kind: "folder", Path: p.Path, PathHash: p.PathHash}

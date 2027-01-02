@@ -11,7 +11,6 @@ import (
 	"github.com/haierkeys/fast-note-sync-service/internal/query"
 	"github.com/haierkeys/fast-note-sync-service/pkg/timex"
 	"gorm.io/gen/field"
-	"gorm.io/gorm"
 )
 
 // userRepository implements domain.UserRepository interface
@@ -40,9 +39,7 @@ func init() {
 // user gets the user query object
 // user 获取用户查询对象
 func (r *userRepository) user() *query.Query {
-	return r.dao.QueryWithOnceInit(func(g *gorm.DB) {
-		model.AutoMigrate(g, "User")
-	}, "user#user")
+	return query.Use(r.dao.modelDB("", "User"))
 }
 
 // toDomain converts database model to domain model

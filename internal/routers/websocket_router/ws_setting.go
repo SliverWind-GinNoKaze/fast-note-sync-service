@@ -255,7 +255,7 @@ func (h *SettingWSHandler) SettingSync(c *pkgapp.WebsocketClient, msg *pkgapp.We
 		h.respondErrorWithData(c, code.ErrorInvalidParams.WithDetails(errs.ErrorsToString()), errs, errs.MapsToString(), "websocket_router.setting.SettingSync.BindAndValid", msg)
 		return
 	}
-	if cfg := h.App.Config(); cfg != nil && cfg.Server.RequireResourceCommit && len(params.DelSettings) > 0 {
+	if cfg := h.App.Config(); cfg != nil && cfg.Server.ResourceCommitRequired() && len(params.DelSettings) > 0 {
 		c.ToResponse(code.ErrorInvalidParams.WithDetails("STRICT_SYNC_READ_ONLY").WithContext(params.Context).WithVault(params.Vault), msg.Type)
 		return
 	}
@@ -285,7 +285,7 @@ func (h *SettingWSHandler) doSettingSync(c *pkgapp.WebsocketClient, params *dto.
 	pkgapp.NoteModifyLog(c.TraceID, c.User.UID, "SettingSync", "", params.Vault)
 
 	resolveVault := h.App.VaultService.GetOrCreate
-	if cfg := h.App.Config(); cfg != nil && cfg.Server.RequireResourceCommit {
+	if cfg := h.App.Config(); cfg != nil && cfg.Server.ResourceCommitRequired() {
 		resolveVault = h.App.VaultService.GetByName
 	}
 	if _, err := resolveVault(ctx, c.User.UID, params.Vault); err != nil {

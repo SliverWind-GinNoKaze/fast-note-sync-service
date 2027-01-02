@@ -226,3 +226,26 @@ func BenchmarkHeadRows(b *testing.B) {
 		})
 	}
 }
+
+func TestSettingLookupIndexes(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			db := openHeadEngine(t, dialect)
+			name := fmt.Sprintf("fns_setting_%d", time.Now().UnixNano())
+			require.NoError(t, db.Table(name).Migrator().CreateTable(&model.Setting{}))
+			t.Cleanup(func() { require.NoError(t, db.Exec("DROP TABLE "+name).Error) })
+			for _, field := range []string{"path", "path_hash"} {
+				require.True(t, db.Table(name).Migrator().HasIndex(&model.Setting{}, "idx_setting_vault_"+field))
+			}
+			for _, vault := range []int64{7, 8} {
+				require.NoError(t, db.Table(name).Create(&model.Setting{VaultID: vault, Path: "x.json", PathHash: util.EncodeHash32("x.json")}).Error)
+			}
+			for _, paths := range [][]string{{"x.json"}, {"x.json", "other.json"}} {
+				rows, err := lookupHeadRows(db, headTestTable(name), 7, "setting", testHeads(paths))
+				require.NoError(t, err)
+				require.NotNil(t, rows[0])
+				require.Equal(t, "x.json", rows[0].Path)
+			}
+		})
+	}
+}
