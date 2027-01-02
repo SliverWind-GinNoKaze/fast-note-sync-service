@@ -1,6 +1,6 @@
 [简体中文](docs/README.zh-CN.md) / [English](README.md) / [日本語](docs/README.ja.md) / [한국어](docs/README.ko.md) / [繁體中文](docs/README.zh-TW.md)
 
-<h1 align="center">Fast Note Sync Service (Altered v4.0.0 · next development build)</h1>
+<h1 align="center">Fast Note Sync Service (Altered 4.0.0 · next-master Beta)</h1>
 
 <p align="center">
   <strong>High-performance, low-latency note synchronization, WebGUI administration, REST API, and native MCP server platform</strong>
@@ -9,24 +9,19 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/SliverWind-GinNoKaze/fast-note-sync-service/releases"><img src="https://img.shields.io/github/release/SliverWind-GinNoKaze/fast-note-sync-service?style=flat-square" alt="release"></a>
+  <a href="https://github.com/SliverWind-GinNoKaze/fast-note-sync-service/releases/tag/4.0.0-preview.1"><img src="https://img.shields.io/badge/Preview-4.0.0--preview.1-16a34a?style=flat-square" alt="4.0.0-preview.1"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/SliverWind-GinNoKaze/fast-note-sync-service?style=flat-square" alt="license"></a>
-  <a href="https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync/releases"><img src="https://img.shields.io/badge/Companion_Plugin-v3.3.256-16a34a?style=flat-square" alt="Plugin v3.3.256"></a>
+  <a href="https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync/releases/tag/4.0.0-preview.1"><img src="https://img.shields.io/badge/Companion_Plugin-4.0.0_Preview-16a34a?style=flat-square" alt="Plugin 4.0.0 Preview"></a>
   <img src="https://img.shields.io/badge/Language-Go-00ADD8?style=flat-square" alt="Go">
 </p>
 
 <p align="center">
-  Companion plugin: <a href="https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync">Fast Note Sync Altered (v3.3.256)</a> · Derived from <a href="https://github.com/haierkeys/fast-note-sync-service">haierkeys/fast-note-sync-service</a>
+  Companion plugin: <a href="https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync/releases/tag/4.0.0-preview.1">Fast Note Sync Altered (4.0.0 Preview)</a> · Derived from <a href="https://github.com/haierkeys/fast-note-sync-service">haierkeys/fast-note-sync-service</a>
 </p>
 
-> **Stability Milestone (`v3.10.256` + Client `v3.3.256`)**
->
-> `3.10.256` (server) and `3.3.256` (client) represent a thoroughly verified **stability milestone** with **no known obvious bugs**, validated across full Go unit tests, `-race` concurrency detection, cross-end Protobuf protocol tests, multi-peer chaos & journal-recovery tests, and live browser WebGUI verification.
-
-> **Altered Fork Quick Guide & Compatibility**
-> - **New users**: Deploy this Altered server (`v3.10.256`) alongside the companion plugin ([`SliverWind-GinNoKaze/obsidian-fast-note-sync`](https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync) `v3.3.256`).
-> - **Upgrading from `3.7.x` / `3.9.x` / `3.10.0`**: In-place upgrades keep your database, notes, attachments, and device tokens intact. Hybrid mode is enabled by default so legacy (`<= 3.2.18`) and vNext (`3.3.x`) clients can coexist smoothly during rollout. Back up your config, database, and storage before major upgrades.
-> - **Two-way transition friendly**: If upstream resumes updates and you prefer the upstream server, your vault and storage layout remain compatible.
+> **Testing 4.0.0** · `next-master` is the Beta integration branch. The [server](https://github.com/SliverWind-GinNoKaze/fast-note-sync-service/releases/tag/4.0.0-preview.1) and [plugin](https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync/releases/tag/4.0.0-preview.1) are available as separate GitHub pre-releases tagged `4.0.0-preview.1`.
+> - Pause sync on every device. Stop the server and back up all vaults, server configuration, databases and attachment storage. Upgrade the server and every plugin together before resuming sync. Versions 3.x and 4.x cannot sync with each other.
+> - Remove `enable-commit-protocol: false` from older server configurations before starting 4.0.0. To roll back, restore both components and their matching backups.
 > - **Open to contributions**: GitHub Issues and PRs are welcome. Update checks support `pull-source: "altered"` (this repo) alongside upstream `github` and `cnb`.
 > - **Docs & Architecture**: [vNext Protocol Contract](docs/vNext-protocol.md) · [Mechanism Design Report](docs/MECHANISM_DESIGN.md) · [Public Test Report](docs/PUBLIC_TEST_REPORT.md) · [Excalidraw Architecture Diagram](docs/architecture/fns-sync-architecture.excalidraw)
 
@@ -43,13 +38,13 @@
 
 ---
 
-## ✨ What's New in Altered `v3.10.256`
+## ✨ Release history · Altered `v3.10.256`
 
 - **Stability Milestone Verification**: Fully tested end-to-end with client `v3.3.256` via Go unit & `-race` tests, cross-end Protobuf suites, multi-peer chaos & crash-recovery drills, and live browser WebGUI testing — **no known obvious bugs**.
 - **vNext Conditional Sync Protocol ([`docs/vNext-protocol.md`](docs/vNext-protocol.md))**:
   - Authoritative revisions and conditional commits across **notes, settings, attachments, and folders**, with idempotent `operation_receipt` recovery, structural conflict detection, and structured conflict snapshots.
   - Durable `sync_journal` replay, resource-head lookups (powering single-file push & integrity checks), and safe inventory fallback when journal history or page caches expire.
-  - Hybrid rollout by default (`enable-commit-protocol: true`, strict mode opt-in) plus optional minimum client/protocol version gates (`316` / close `4426`).
+  - The 3.x hybrid rollout ended with 4.0.0, which requires conditional commits and a plugin version of at least `4.0.0`.
 - **Synced Upstream WebGUI + Fork Enhancements**:
   - Synchronized with the latest upstream frontend assets including **Russian (`ru`) locale** support.
   - Preserves and adapts fork WebGUI patches for **sync-direction controls**, **device/client columns**, and **sync-log search**.
@@ -110,7 +105,7 @@ Before deploying on a host or managed container platform, verify these runtime r
 
 ---
 
-### Method 1: Docker Deployment (Recommended for Altered Fork)
+### Method 1: Docker Deployment (Stable releases only)
 
 Pre-built multi-arch images (`linux/amd64`, `linux/arm64`, `linux/arm/v7`) are published to GitHub Container Registry:
 
@@ -155,7 +150,7 @@ docker compose up -d
 
 ### Method 2: Manual Binary / fnOS Package Installation
 
-Download the latest archive (`darwin`, `linux`, `windows`) or fnOS `.fpk` package from the [Altered Releases page](https://github.com/SliverWind-GinNoKaze/fast-note-sync-service/releases), extract it, and run:
+Download the archive for your platform (`darwin`, `linux`, or `windows`) from [4.0.0-preview.1](https://github.com/SliverWind-GinNoKaze/fast-note-sync-service/releases/tag/4.0.0-preview.1), extract it and run the following command. For upgrades, keep your existing configuration.
 
 ```bash
 ./fast-note-sync-service run -c config/config.yaml
@@ -165,7 +160,7 @@ Download the latest archive (`darwin`, `linux`, `windows`) or fnOS `.fpk` packag
 
 ### Method 3: Upstream One-Click Script (Upstream Builds)
 
-> Note: `scripts/quest_install.sh` targets the upstream `haierkeys/fast-note-sync-service` releases. To run Altered `v3.10.256`, use Docker or the Altered release binaries above.
+> The installer downloads upstream builds. Use the archive in Method 2 for the Altered preview.
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/haierkeys/fast-note-sync-service/master/scripts/quest_install.sh)

@@ -1,6 +1,6 @@
 [简体中文](README.zh-CN.md) / [English](../README.md) / [日本語](README.ja.md) / [한국어](README.ko.md) / [繁體中文](README.zh-TW.md)
 
-<h1 align="center">Fast Note Sync Service（Altered v4.0.0 · next 开发版）</h1>
+<h1 align="center">Fast Note Sync Service（Altered 4.0.0 · next-master Beta）</h1>
 
 <p align="center">
   <strong>高性能、低延迟的笔记同步、在线管理、远端 REST API 与原生 MCP 服务平台</strong>
@@ -9,24 +9,19 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/SliverWind-GinNoKaze/fast-note-sync-service/releases"><img src="https://img.shields.io/github/release/SliverWind-GinNoKaze/fast-note-sync-service?style=flat-square" alt="release"></a>
+  <a href="https://github.com/SliverWind-GinNoKaze/fast-note-sync-service/releases/tag/4.0.0-preview.1"><img src="https://img.shields.io/badge/Preview-4.0.0--preview.1-16a34a?style=flat-square" alt="4.0.0-preview.1"></a>
   <a href="../LICENSE"><img src="https://img.shields.io/github/license/SliverWind-GinNoKaze/fast-note-sync-service?style=flat-square" alt="license"></a>
-  <a href="https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync/releases"><img src="https://img.shields.io/badge/配套插件-v3.3.256-16a34a?style=flat-square" alt="Plugin v3.3.256"></a>
+  <a href="https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync/releases/tag/4.0.0-preview.1"><img src="https://img.shields.io/badge/配套插件-4.0.0_Preview-16a34a?style=flat-square" alt="Plugin 4.0.0 Preview"></a>
   <img src="https://img.shields.io/badge/Language-Go-00ADD8?style=flat-square" alt="Go">
 </p>
 
 <p align="center">
-  配套客户端插件：<a href="https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync">Fast Note Sync Altered（v3.3.256）</a> · 基于 <a href="https://github.com/haierkeys/fast-note-sync-service">haierkeys/fast-note-sync-service</a> 衍生
+  配套客户端插件：<a href="https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync/releases/tag/4.0.0-preview.1">Fast Note Sync Altered（4.0.0 Preview）</a> · 基于 <a href="https://github.com/haierkeys/fast-note-sync-service">haierkeys/fast-note-sync-service</a> 衍生
 </p>
 
-> **稳定性里程碑（`v3.10.256` + 客户端 `v3.3.256`）**
->
-> `3.10.256`（服务端）与 `3.3.256`（客户端）是经过全面验收的**稳定性里程碑版本**：已完成全量 Go 单元测试、`-race` 并发竞态检测、跨端 Protobuf 协议联调、多端混沌与日志恢复演练，以及真实浏览器 WebGUI 实测，**当前无已知明显缺陷**。
-
-> **Altered 分支使用与兼容说明**
-> - **新用户**：直接部署本 Altered 服务端（`v3.10.256`），搭配配套插件（[`SliverWind-GinNoKaze/obsidian-fast-note-sync`](https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync) `v3.3.256`）即可开箱使用。
-> - **老用户升级（`3.7.x` / `3.9.x` / `3.10.0`）**：支持原地平滑升级，原有数据库、笔记、附件和设备令牌全部保留；默认开启混合模式（Hybrid），兼容旧版（`<= 3.2.18`）与 vNext（`3.3.x`）客户端共同在线。重大升级前建议先备份配置、数据库与存储目录。
-> - **支持双向版本过渡**：不排除原作者后续恢复更新；如果你觉得原作者版本更合适，数据结构保持兼容。
+> **试用 4.0.0** · `next-master` 是 Beta 集成分支。[服务端](https://github.com/SliverWind-GinNoKaze/fast-note-sync-service/releases/tag/4.0.0-preview.1)与[插件](https://github.com/SliverWind-GinNoKaze/obsidian-fast-note-sync/releases/tag/4.0.0-preview.1)在 GitHub 各自独立发布预览版，标签均为 `4.0.0-preview.1`。
+> - 暂停所有设备同步并停止服务端，备份各设备的笔记库、服务端配置、数据库及附件存储。服务端和所有设备的插件需配套升级后再恢复同步。3.x 与 4.x 无法混用。
+> - 旧服务端配置如有 `enable-commit-protocol: false`，请先移除该项，否则 4.0.0 将拒绝启动。回退时请同时恢复两端旧版本及对应备份。
 > - **开放社区贡献**：本 GitHub 仓库完全开放贡献，欢迎提交 Issue 和 PR；更新源支持配置 `pull-source: "altered"`（本仓库）或切换回上游 `github` / `cnb`。
 > - **协议与实测文档**：[vNext 协议契约](vNext-protocol.md) · [机制设计报告](MECHANISM_DESIGN.md) · [公开测试报告](PUBLIC_TEST_REPORT.md) · [Excalidraw 架构图](architecture/fns-sync-architecture.excalidraw)
 
@@ -43,13 +38,13 @@
 
 ---
 
-## ✨ Altered `v3.10.256` 更新亮点
+## ✨ 历史版本 · Altered `v3.10.256` 更新亮点
 
 - **全链路稳定性里程碑**：与客户端 `v3.3.256` 联合通过全量单元与 `-race` 并发测试、跨端 Protobuf 测试、多端混沌与中断恢复演练及真实浏览器 WebGUI 验证，**无已知明显 Bug**。
 - **vNext 条件同步协议（[协议文档](vNext-protocol.md)）**：
   - 覆盖**笔记、配置、附件、目录**四域的权威版本号与条件提交，内置幂等 `operation_receipt` 断线恢复、结构性冲突检测与结构化冲突快照。
   - 持久化 `sync_journal` 增量回放、资源头查询（支撑客户端单文件推送与核对），以及日志或分页缓存过期后的安全清单回退。
-  - 默认启用混合过渡模式（`enable-commit-protocol: true`，严格模式按需开启），并支持可选的最低客户端/协议版本门槛（错误码 `316` / 关闭码 `4426`）。
+  - 3.x 的混合过渡模式已在 4.0.0 中移除。4.0.0 要求使用条件提交，最低插件版本为 `4.0.0`。
 - **同步上游 WebGUI 并保留分支增强补丁**：
   - 同步最新上游前端静态资源，新增**俄语（`ru`）**界面语言支持。
   - 完整适配并保留分支增强补丁：**同步方向控制**、**设备/客户端信息列**与**同步日志关键词搜索**。
@@ -109,7 +104,7 @@
 
 ---
 
-### 方式一：Docker 部署（推荐 Altered 分支使用）
+### 方式一：Docker 部署（仅适用于稳定版）
 
 多架构镜像（`linux/amd64`、`linux/arm64`、`linux/arm/v7`）自动发布至 GitHub Container Registry：
 
@@ -154,7 +149,7 @@ docker compose up -d
 
 ### 方式二：手动二进制 / 飞牛 fnOS 应用包安装
 
-从 [Altered Releases 页面](https://github.com/SliverWind-GinNoKaze/fast-note-sync-service/releases) 下载对应平台（`darwin` / `linux` / `windows`）的压缩包或 fnOS `.fpk` 安装包，解压后运行：
+从 [4.0.0-preview.1](https://github.com/SliverWind-GinNoKaze/fast-note-sync-service/releases/tag/4.0.0-preview.1) 下载对应平台（`darwin` / `linux` / `windows`）的压缩包，解压后运行以下命令。原地升级时请保留现有配置。
 
 ```bash
 ./fast-note-sync-service run -c config/config.yaml
@@ -164,7 +159,7 @@ docker compose up -d
 
 ### 方式三：上游一键安装脚本（安装原版构建）
 
-> 提示：`scripts/quest_install.sh` 默认拉取上游 `haierkeys/fast-note-sync-service` 发布包；如需运行 Altered `v3.10.256`，请使用上方的 Docker 镜像或 Altered Release 二进制包。
+> 此脚本安装上游版本。试用 Altered 预览版请使用方式二的压缩包。
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/haierkeys/fast-note-sync-service/master/scripts/quest_install.sh)

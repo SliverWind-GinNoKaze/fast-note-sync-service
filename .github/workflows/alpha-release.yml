@@ -5,6 +5,7 @@ on:
   push:
     branches-ignore:
       - "master"
+      - "next-master" # Beta integration only. Previews use a dedicated release tag.
     paths:
       - "internal/app/version.go"
 # 权限配置：允许脚本写入仓库内容（用于发布 Release）
